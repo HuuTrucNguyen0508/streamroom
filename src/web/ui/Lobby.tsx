@@ -3,6 +3,7 @@ import type { RoomId, RoomPeek } from "../../shared/protocol.ts";
 import { getMic, listMics } from "../rtc/media.ts";
 import { Notice } from "./App.tsx";
 import { MicIcon } from "./icons.tsx";
+import { rememberRoom } from "./YourRooms.tsx";
 
 export interface JoinChoice {
   name: string;
@@ -127,6 +128,8 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
     } catch {
       // Not remembered; fine.
     }
+    // The start page lists kept rooms this browser has joined, so the installed app can reopen them.
+    if (peek?.permanent) rememberRoom({ id: roomId, seats: peek.max, name: peek.name ?? null });
     const stream = withMic && mic.kind === "ready" ? mic.stream : null;
     if (stream) handedOff.current = true;
     else if (mic.kind === "ready") mic.stream.getTracks().forEach((t) => t.stop());
@@ -151,7 +154,7 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
     <main class="lobby" data-screen="lobby">
       <section class="lobby-intro">
         <p class="wordmark">Streamroom</p>
-        <h1 class="lobby-title">Pull up a seat.</h1>
+        <h1 class="lobby-title">{peek?.name ?? "Pull up a seat."}</h1>
         <div class="seat-row" aria-label={`${inside} of ${max} seats taken`}>
           {Array.from({ length: max }, (_, i) => (
             <span key={i} class={`seat-dot${i < inside ? " is-taken" : ""}`} />

@@ -63,36 +63,39 @@ describe("invite lifetime", () => {
   });
   it("keeps a permanent room forever, idle or not, until the host deletes it", () => {
     const invites = new RoomInvites(), id = newRoomId(), other = newRoomId();
-    invites.create(id, 5, 0, true);
+    invites.create(id, 5, 0, true, "Friday games");
     invites.create(other, 3, 0);
     invites.touch(id, 10);
     invites.prune(() => false);
     expect(invites.exists(id, false, ROOM_IDLE_MS * 1000)).toBe(true);
     expect(invites.exists(other, false, ROOM_IDLE_MS * 1000)).toBe(false);
-    expect(invites.permanent()).toEqual([{ id, seats: 5 }]);
+    expect(invites.permanent()).toEqual([{ id, seats: 5, name: "Friday games" }]);
+    expect(invites.name(other)).toBeNull();
     expect(invites.remove(id)).toBe(true);
     expect(invites.exists(id, false, 0)).toBe(false);
     expect(invites.permanent()).toEqual([]);
   });
   it("restores permanent rooms saved before a restart", () => {
     const id = newRoomId();
-    const saved = JSON.parse(JSON.stringify(new RoomInvites([{ id, seats: 4 }]).permanent()));
+    const saved = JSON.parse(JSON.stringify(new RoomInvites([{ id, seats: 4, name: "Movie night" }]).permanent()));
     const restarted = new RoomInvites(parsePermanentRooms(saved));
     expect(restarted.exists(id, false, ROOM_IDLE_MS * 1000)).toBe(true);
     expect(restarted.seats(id)).toBe(4);
     expect(restarted.isPermanent(id)).toBe(true);
+    expect(restarted.name(id)).toBe("Movie night");
   });
 });
 describe("saved permanent rooms and room requests", () => {
   it("drops saved entries that aren't valid rooms", () => {
     const id = newRoomId();
-    expect(parsePermanentRooms([{ id, seats: 4 }, { id: "nope", seats: 4 }, { id, seats: 99 }, null, "x"])).toEqual([{ id, seats: 4 }]);
+    expect(parsePermanentRooms([{ id, seats: 4 }, { id: "nope", seats: 4 }, { id, seats: 99 }, null, "x"])).toEqual([{ id, seats: 4, name: null }]);
     expect(parsePermanentRooms({ id })).toEqual([]);
   });
   it("reads seats and the permanent flag, defaulting both", () => {
-    expect(parseRoomRequest("")).toEqual({ seats: 3, permanent: false });
-    expect(parseRoomRequest('{"seats":6,"permanent":true}')).toEqual({ seats: 6, permanent: true });
-    expect(parseRoomRequest('{"permanent":"yes"}')).toEqual({ seats: 3, permanent: false });
+    expect(parseRoomRequest("")).toEqual({ seats: 3, permanent: false, name: null });
+    expect(parseRoomRequest('{"seats":6,"permanent":true,"name":"  Friday\\n games "}')).toEqual({ seats: 6, permanent: true, name: "Friday games" });
+    expect(parseRoomRequest('{"permanent":"yes","name":"x"}')).toEqual({ seats: 3, permanent: false, name: null });
+    expect(parseRoomRequest('{"permanent":true,"name":"   "}')).toEqual({ seats: 3, permanent: true, name: null });
     expect(parseRoomRequest('{"seats":40}')).toBe("Seats must be a whole number from 2 to 10.");
     expect(parseRoomRequest("{")).toBe("Invalid JSON");
   });

@@ -148,6 +148,8 @@ export interface RoomPeek {
   locked: boolean;
   /** The host kept this room: its link never expires. */
   permanent?: boolean;
+  /** A kept room's optional name. */
+  name?: string | null;
 }
 
 // ---------------------------------------------------------------------------

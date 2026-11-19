@@ -326,76 +326,111 @@ textarea {
   box-shadow: 0 0 0 3px var(--tungsten-soft), 0 0 12px rgb(244 184 96 / 0.7);
 }
 
-.kept {
+.rooms {
   padding: 1.25rem 1.75rem;
   gap: 0.75rem;
 }
 
-.kept-list {
+.rooms-list {
   display: grid;
-  gap: 0.5rem;
   list-style: none;
   margin: 0;
   padding: 0;
 }
 
-/* A kept room: its seats as small dots, its code, then what you can do with it. */
-.kept-room {
+/* A kept room: its name, who's inside right now, and a way in. */
+.room-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 0.35rem 0.75rem;
-  padding: 0.6rem 0;
+  gap: 0.25rem 0.75rem;
+  padding: 0.85rem 0;
   border-top: 1px solid var(--seam);
 }
 
-.kept-room:first-child {
+.room-row:first-child {
   border-top: 0;
-  padding-top: 0;
+  padding-top: 0.25rem;
 }
 
-.kept-dots {
+.room-who {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.room-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 1.125rem;
+  font-weight: 650;
+}
+
+.room-live {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.875rem;
+  color: var(--dust);
+}
+
+.room-dots {
   display: flex;
   gap: 4px;
 }
 
-.kept-dots > span {
+.room-dots > span {
   width: 10px;
   height: 10px;
   border-radius: 50%;
   border: 1.5px solid var(--dust);
 }
 
-.kept-code {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--mono);
-  font-size: 0.8125rem;
-  color: var(--dust);
+/* Someone's in there: the same warm glow as a taken seat in the lobby. */
+.room-dots > .is-taken {
+  border-color: var(--tungsten);
+  background: var(--tungsten);
+  box-shadow: 0 0 8px rgb(244 184 96 / 0.6);
 }
 
-.kept-actions,
-.kept-confirm {
+.room-join {
+  border-color: var(--tungsten);
+  color: var(--tungsten);
+}
+
+.room-join:hover:not(:disabled) {
+  border-color: var(--tungsten);
+  background: var(--tungsten-soft);
+}
+
+.room-more {
   grid-column: 1 / -1;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.25rem;
+  margin-left: -0.55rem;
 }
 
-.kept-confirm > span {
+.room-warn {
   flex-basis: 100%;
+  padding-left: 0.55rem;
   font-size: 0.875rem;
 }
 
-.kept-delete {
+.room-delete {
   border-color: var(--flare);
   color: var(--flare);
 }
 
-.kept-delete:hover {
+.room-delete:hover:not(:disabled) {
+  border-color: var(--flare);
   background: var(--flare-soft);
+}
+
+.host-reveal {
+  justify-self: start;
 }
 
 .field {

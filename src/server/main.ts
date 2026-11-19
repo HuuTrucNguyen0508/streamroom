@@ -153,7 +153,7 @@ async function route(req: Request, server: Server<SocketData>): Promise<Response
     if (path === "/api/rooms") {
       const request = parseRoomRequest(body);
       if (typeof request === "string") return send(400, request);
-      const id = newRoomId(); invites.create(id, request.seats, Date.now(), request.permanent);
+      const id = newRoomId(); invites.create(id, request.seats, Date.now(), request.permanent, request.name);
       if (request.permanent) {
         try { savePermanentRooms(); }
         catch (err) { invites.remove(id); console.error("couldn't save permanent rooms", err); return send(500, `Couldn't save the room to ${ROOMS_FILE}.`); }
@@ -181,7 +181,7 @@ async function route(req: Request, server: Server<SocketData>): Promise<Response
   const peek = /^\/api\/rooms\/([^/]+)$/.exec(path);
   if (peek) {
     const id = peek[1];
-    return isRoomId(id) && existing(id) ? sendJson({ ...rooms.peek(id), permanent: invites.isPermanent(id) }) : send(404, "Unknown room");
+    return isRoomId(id) && existing(id) ? sendJson({ ...rooms.peek(id), permanent: invites.isPermanent(id), name: invites.name(id) }) : send(404, "Unknown room");
   }
 
   if (path === "/") {

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { DEFAULT_SEATS, MAX_SEATS, MIN_SEATS, isRoomId, parseSeats, roomIdFromInvite, type RoomId } from "../../shared/protocol.ts";
+import { DEFAULT_SEATS, MAX_NAME_LENGTH, MAX_SEATS, MIN_SEATS, isRoomId, parseSeats, roomIdFromInvite, type RoomId } from "../../shared/protocol.ts";
 import { Call } from "../rtc/call.ts";
 import { CallScreen } from "./CallScreen.tsx";
 import { useCallView } from "./hooks.ts";
 import { Lobby, type JoinChoice } from "./Lobby.tsx";
+import { YourRooms, savedRooms } from "./YourRooms.tsx";
 
 function roomFromLocation(): RoomId | null {
   const m = /^\/r\/([^/]+)\/?$/.exec(location.pathname);
@@ -101,6 +102,9 @@ function HostGate() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [keep, setKeep] = useState(false);
+  const [roomName, setRoomName] = useState("");
+  const [hosting, setHosting] = useState(false);
+  const hasRooms = useMemo(() => savedRooms().length > 0, []);
 
   useEffect(() => {
     fetch("/api/host-session")
@@ -126,7 +130,7 @@ function HostGate() {
         const login = await fetch("/api/host-session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ passphrase }) });
         if (!login.ok) { setError(await login.text()); return; }
       }
-      const room = await fetch("/api/rooms", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seats, permanent: keep }) });
+      const room = await fetch("/api/rooms", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seats, permanent: keep, name: roomName }) });
       if (room.status === 403) { setHost(false); setError("Enter the host passphrase again."); return; }
       if (!room.ok) throw new Error("Room creation failed");
       const body: unknown = await room.json();
@@ -137,12 +141,7 @@ function HostGate() {
   };
 
   const needsPassphrase = host === false;
-  return <main class="lobby" data-screen="host">
-    <section class="lobby-intro"><p class="wordmark">Streamroom</p><h1 class="lobby-title">Settle in.</h1>
-      <div class="seat-row" aria-hidden="true">{Array.from({ length: seats }, (_, i) => <span key={i} class="seat-dot" />)}</div>
-      <p class="lobby-lede">{needsPassphrase ? "Enter the host passphrase to start a room. Joining friends? Paste their room code below." : "Choose how many seats, then send the link to your friends."}</p></section>
-    <div class="lobby-side">
-    <form class="lobby-panel" onSubmit={(e) => { e.preventDefault(); void enter(); }}>
+  const form = <form class="lobby-panel" onSubmit={(e) => { e.preventDefault(); void enter(); }}>
       {needsPassphrase && <label class="field"><span class="field-label">Host passphrase</span><input class="input" type="password" autocomplete="current-password" required value={passphrase} onInput={(e) => setPassphrase(e.currentTarget.value)} /></label>}
       <div class="field">
         <span class="field-label" id="seats-label">Seats</span>
@@ -154,72 +153,35 @@ function HostGate() {
       </div>
       <button type="button" role="switch" aria-checked={keep} class="keep-switch" data-testid="keep-room" onClick={() => setKeep(!keep)}>
         <span class="keep-switch-title">Keep this room</span>
-        <span class="keep-switch-hint">The link never expires, so friends can bookmark it.</span>
+        <span class="keep-switch-hint">The link never expires, and it shows up on everyone's start page once they've joined.</span>
         <span class="menu-lamp" aria-hidden="true" />
       </button>
+      {keep && <label class="field"><span class="field-label">Room name</span><input class="input" name="room-name" maxLength={MAX_NAME_LENGTH} placeholder="Friday games" autocomplete="off" value={roomName} onInput={(e) => setRoomName(e.currentTarget.value)} /></label>}
       {error && <p class="field-error" role="alert">{error}</p>}
       <p class="field-hint">
         {seats > 4 ? `Whoever shares their screen sends a copy to each viewer: ${seats - 1} copies here, so they need fast upload.` : "Up to 10 seats. "}
         {needsPassphrase && "This browser remembers you for 90 days."}
       </p>
       <button class="btn btn-primary btn-lg" disabled={busy || host === null || (needsPassphrase && !passphrase)}>{busy ? "Opening room…" : keep ? "Start a kept room" : "Start a room"}</button>
-    </form>
-    {host && <KeptRooms />}
-    <JoinByCode />
+    </form>;
+  // A friend who already joined a kept room comes here to get back in, so their rooms lead and hosting folds away.
+  const guest = needsPassphrase && hasRooms;
+  return <main class="lobby" data-screen="host">
+    <section class="lobby-intro"><p class="wordmark">Streamroom</p><h1 class="lobby-title">{guest ? "Welcome back." : "Settle in."}</h1>
+      <div class="seat-row" aria-hidden="true">{Array.from({ length: seats }, (_, i) => <span key={i} class="seat-dot" />)}</div>
+      <p class="lobby-lede">{guest ? "Pick a room to jump back in. Only the host can start a new one." : needsPassphrase ? "Enter the host passphrase to start a room. Joining friends? Paste their room code below." : "Choose how many seats, then send the link to your friends."}</p></section>
+    <div class="lobby-side">
+    {guest ? <>
+      <YourRooms host={false} />
+      <JoinByCode />
+      {hosting ? form : <button class="btn btn-ghost host-reveal" onClick={() => setHosting(true)}>Start a room as host</button>}
+    </> : <>
+      {form}
+      {host !== null && <YourRooms host={host} />}
+      <JoinByCode />
+    </>}
     </div>
   </main>;
-}
-
-interface KeptRoom { id: RoomId; seats: number }
-
-/** The host's permanent rooms: same link every time, until deleted here. */
-function KeptRooms() {
-  const [rooms, setRooms] = useState<KeptRoom[] | null>(null);
-  const [confirming, setConfirming] = useState<RoomId | null>(null);
-  const [copied, setCopied] = useState<RoomId | null>(null);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    fetch("/api/rooms")
-      .then((r) => (r.ok ? (r.json() as Promise<{ rooms?: unknown }>) : { rooms: [] }))
-      .then((b) => setRooms(Array.isArray(b.rooms) ? b.rooms.filter((r: KeptRoom) => isRoomId(r.id) && parseSeats(r.seats) !== null) : []))
-      .catch(() => setRooms([]));
-  }, []);
-
-  if (!rooms || rooms.length === 0) return null;
-
-  const link = (id: RoomId) => `${location.origin}/r/${id}`;
-  const copy = async (id: RoomId) => {
-    try { await navigator.clipboard.writeText(link(id)); setCopied(id); setTimeout(() => setCopied((c) => (c === id ? null : c)), 2000); }
-    catch { window.prompt("Copy this invite link", link(id)); }
-  };
-  const remove = async (id: RoomId) => {
-    setError("");
-    const r = await fetch(`/api/rooms/${id}`, { method: "DELETE" }).catch(() => null);
-    if (!r || (!r.ok && r.status !== 404)) { setError(r ? await r.text() : "Couldn't reach the server. Try again."); return; }
-    setConfirming(null);
-    setRooms(rooms.filter((room) => room.id !== id));
-  };
-
-  return <section class="lobby-panel kept" aria-labelledby="kept-label">
-    <h2 class="field-label" id="kept-label">Your kept rooms</h2>
-    <ul class="kept-list">
-      {rooms.map((room) => <li key={room.id} class="kept-room" data-testid="kept-room">
-        <span class="kept-dots" aria-label={`${room.seats} seats`}>{Array.from({ length: room.seats }, (_, i) => <span key={i} />)}</span>
-        <code class="kept-code" title={room.id}>{room.id}</code>
-        {confirming === room.id ? <div class="kept-confirm" role="group" aria-label="Confirm delete">
-          <span>Delete it? The link stops working.</span>
-          <button class="btn btn-sm kept-delete" onClick={() => void remove(room.id)}>Delete room</button>
-          <button class="btn btn-ghost btn-sm" onClick={() => setConfirming(null)}>Cancel</button>
-        </div> : <div class="kept-actions">
-          <a class="btn btn-sm" href={`/r/${room.id}${location.search}`}>Open</a>
-          <button class="btn btn-ghost btn-sm" onClick={() => void copy(room.id)}>{copied === room.id ? "Link copied" : "Copy link"}</button>
-          <button class="btn btn-ghost btn-sm" onClick={() => setConfirming(room.id)}>Delete</button>
-        </div>}
-      </li>)}
-    </ul>
-    {error && <p class="field-error" role="alert">{error}</p>}
-  </section>;
 }
 
 /** Joining from somewhere that opens this page instead of the invite, like a desktop app's tab. */

@@ -1,4 +1,4 @@
-import { DEFAULT_SEATS, PING_INTERVAL_MS, SILENT_DROP_MS, isRoomId, newRoomId, parseSeats, randomId, type RoomId } from "../shared/protocol.ts";
+import { DEFAULT_SEATS, PING_INTERVAL_MS, SILENT_DROP_MS, cleanName, isRoomId, newRoomId, parseSeats, randomId, type RoomId } from "../shared/protocol.ts";
 import { Rooms, type Effect } from "../server/rooms.ts";
 import { SignalingSession, closeCode } from "../server/signaling.ts";
 import { cloudflareIce, type TurnSecrets } from "./turn.ts";
@@ -33,10 +33,13 @@ async function route(request: Request, env: Env): Promise<Response> {
   const host = await isHost(request.headers.get("Cookie"), secret);
   const stub = (id: string) => env.ROOMS.get(env.ROOMS.idFromName(id));
   const exists = async (id: string) => isRoomId(id) && (await stub(id).fetch(new Request(`${url.origin}/api/rooms/${id}`))).ok;
-  const create = async (seats: number, permanent = false) => {
+  const create = async (seats: number, permanent = false, name: string | null = null) => {
     const id = newRoomId();
-    await stub(id).fetch(new Request(`${url.origin}/create/${id}?seats=${seats}${permanent ? "&permanent=1" : ""}`, { method: "POST" }));
-    if (permanent) await index().fetch(new Request(`${url.origin}/add/${id}?seats=${seats}`, { method: "POST" }));
+    const query = new URLSearchParams({ seats: String(seats) });
+    if (permanent) query.set("permanent", "1");
+    if (permanent && name) query.set("name", name);
+    await stub(id).fetch(new Request(`${url.origin}/create/${id}?${query}`, { method: "POST" }));
+    if (permanent) await index().fetch(new Request(`${url.origin}/add/${id}?${query}`, { method: "POST" }));
     return id;
   };
   // Durable Objects can't be listed, so one object keeps the list of permanent rooms.
@@ -59,7 +62,7 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (text.length > 4096) return new Response("Too large", { status: 413 });
       const body = parseRoomRequest(text);
       if (typeof body === "string") return new Response(body, { status: 400 });
-      return json({ id: await create(body.seats, body.permanent), ...body });
+      return json({ id: await create(body.seats, body.permanent, body.name), ...body });
     }
     if (!attempts.allow(request.headers.get("CF-Connecting-IP") ?? "unknown")) return new Response("Too many attempts. Try again in a minute.", { status: 429 });
     if (Number(request.headers.get("Content-Length")) > 4096) return new Response("Too large", { status: 413 });
@@ -150,7 +153,11 @@ export class Room {
     if (url.pathname.startsWith("/create/") && request.method === "POST") {
       this.seats = parseSeats(url.searchParams.get("seats")) ?? DEFAULT_SEATS;
       await this.ctx.storage.put("seats", this.seats);
-      if (url.searchParams.get("permanent") === "1") await this.ctx.storage.put("permanent", true);
+      if (url.searchParams.get("permanent") === "1") {
+        await this.ctx.storage.put("permanent", true);
+        const name = cleanName(url.searchParams.get("name"));
+        if (name) await this.ctx.storage.put("name", name);
+      }
       await this.touch();
       return json({ id: room });
     }
@@ -164,7 +171,7 @@ export class Room {
     const permanent = (await this.ctx.storage.get<boolean>("permanent")) === true;
     this.seats = (await this.ctx.storage.get<number>("seats")) ?? DEFAULT_SEATS;
     if (!permanent && (!expires || (expires <= Date.now() && this.sockets.size === 0))) return new Response("Unknown room", { status: 404 });
-    if (url.pathname !== "/ws") return json({ ...this.rooms.peek(room), permanent });
+    if (url.pathname !== "/ws") return json({ ...this.rooms.peek(room), permanent, name: (await this.ctx.storage.get<string>("name")) ?? null });
     await this.touch();
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -241,7 +248,7 @@ export class PermanentRooms {
     if (action === "list") return json({ rooms: await this.list() });
     if (request.method !== "POST" || !isRoomId(id)) return new Response("Not found", { status: 404 });
     if (action === "add") {
-      await this.ctx.storage.put(`room:${id}`, parseSeats(url.searchParams.get("seats")) ?? DEFAULT_SEATS);
+      await this.ctx.storage.put(`room:${id}`, { seats: parseSeats(url.searchParams.get("seats")) ?? DEFAULT_SEATS, name: cleanName(url.searchParams.get("name")) });
       return new Response(null, { status: 204 });
     }
     if (action === "remove") return new Response(null, { status: await this.ctx.storage.delete(`room:${id}`) ? 204 : 404 });
@@ -249,7 +256,7 @@ export class PermanentRooms {
   }
 
   private async list(): Promise<PermanentRoom[]> {
-    const stored = await this.ctx.storage.list<number>({ prefix: "room:" });
-    return parsePermanentRooms([...stored].map(([key, seats]) => ({ id: key.slice(5) as RoomId, seats })));
+    const stored = await this.ctx.storage.list<{ seats: number; name: string | null }>({ prefix: "room:" });
+    return parsePermanentRooms([...stored].map(([key, room]) => ({ id: key.slice(5) as RoomId, ...room })));
   }
 }

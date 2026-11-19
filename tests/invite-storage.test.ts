@@ -28,7 +28,7 @@ it("DO invite exists before any host joins and survives a new object instance ha
   expect(f.alarm()).toBe(1000 + ROOM_IDLE_MS);
   vi.setSystemTime(1000 + ROOM_IDLE_MS / 2);
   const restarted = new Room(f.ctx);
-  expect(await (await restarted.fetch(new Request(`http://localhost/api/rooms/${id}`))).json()).toEqual({ members: 0, max: 3, locked: false, permanent: false });
+  expect(await (await restarted.fetch(new Request(`http://localhost/api/rooms/${id}`))).json()).toEqual({ members: 0, max: 3, locked: false, permanent: false, name: null });
 });
 it("DO rejects expired invite before alarm delivery, and alarm deletes storage", async () => {
   vi.useFakeTimers(); vi.setSystemTime(1000);
@@ -51,7 +51,7 @@ it("DO keeps the seat count chosen at creation across object restarts", async ()
   const f = fixture(), id = newRoomId();
   await new Room(f.ctx).fetch(new Request(`http://localhost/create/${id}?seats=7`, { method: "POST" }));
   const restarted = new Room(f.ctx);
-  expect(await (await restarted.fetch(new Request(`http://localhost/api/rooms/${id}`))).json()).toEqual({ members: 0, max: 7, locked: false, permanent: false });
+  expect(await (await restarted.fetch(new Request(`http://localhost/api/rooms/${id}`))).json()).toEqual({ members: 0, max: 7, locked: false, permanent: false, name: null });
   const bad = newRoomId();
   await new Room(f.ctx).fetch(new Request(`http://localhost/create/${bad}?seats=40`, { method: "POST" }));
   expect(f.records.get("seats")).toBe(3);
@@ -59,11 +59,11 @@ it("DO keeps the seat count chosen at creation across object restarts", async ()
 it("a permanent DO room outlives its idle deadline and alarms, until deleted", async () => {
   vi.useFakeTimers(); vi.setSystemTime(1000);
   const f = fixture(), id = newRoomId();
-  await new Room(f.ctx).fetch(new Request(`http://localhost/create/${id}?seats=5&permanent=1`, { method: "POST" }));
+  await new Room(f.ctx).fetch(new Request(`http://localhost/create/${id}?seats=5&permanent=1&name=Friday%20games`, { method: "POST" }));
   vi.setSystemTime(1000 + ROOM_IDLE_MS * 100);
   const restarted = new Room(f.ctx);
   await restarted.alarm();
-  expect(await (await restarted.fetch(new Request(`http://localhost/api/rooms/${id}`))).json()).toEqual({ members: 0, max: 5, locked: false, permanent: true });
+  expect(await (await restarted.fetch(new Request(`http://localhost/api/rooms/${id}`))).json()).toEqual({ members: 0, max: 5, locked: false, permanent: true, name: "Friday games" });
   expect((await restarted.fetch(new Request(`http://localhost/delete/${id}`, { method: "POST" }))).status).toBe(204);
   expect(f.records.size).toBe(0);
   expect((await restarted.fetch(new Request(`http://localhost/api/rooms/${id}`))).status).toBe(404);
@@ -71,12 +71,12 @@ it("a permanent DO room outlives its idle deadline and alarms, until deleted", a
 it("the permanent room list adds, lists, and removes rooms", async () => {
   const f = fixture(), a = newRoomId(), b = newRoomId();
   const list = new PermanentRooms(f.ctx);
-  await list.fetch(new Request(`http://localhost/add/${a}?seats=4`, { method: "POST" }));
+  await list.fetch(new Request(`http://localhost/add/${a}?seats=4&name=Movie%20night`, { method: "POST" }));
   await list.fetch(new Request(`http://localhost/add/${b}?seats=2`, { method: "POST" }));
   const rooms = (await (await list.fetch(new Request("http://localhost/list"))).json() as { rooms: unknown[] }).rooms;
   expect(rooms).toHaveLength(2);
-  expect(rooms).toContainEqual({ id: a, seats: 4 });
+  expect(rooms).toContainEqual({ id: a, seats: 4, name: "Movie night" });
   expect((await list.fetch(new Request(`http://localhost/remove/${a}`, { method: "POST" }))).status).toBe(204);
   expect((await list.fetch(new Request(`http://localhost/remove/${a}`, { method: "POST" }))).status).toBe(404);
-  expect(await (await list.fetch(new Request("http://localhost/list"))).json()).toEqual({ rooms: [{ id: b, seats: 2 }] });
+  expect(await (await list.fetch(new Request("http://localhost/list"))).json()).toEqual({ rooms: [{ id: b, seats: 2, name: null }] });
 });
