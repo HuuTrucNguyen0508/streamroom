@@ -37,7 +37,7 @@ Without `HOST_PASSPHRASE`, anyone who can reach the server can create rooms, and
 HOST_PASSPHRASE='a long private phrase' pnpm start
 ```
 
-The start page then asks for the passphrase. Friends who open an invite link don't need it.
+The start page then asks for the passphrase. Friends who open an invite link don't need it. The start page also lists your kept rooms, so without a passphrase anyone who can reach the server can see their links.
 
 Bun also reads a `.env` file in the project folder, so you can put `HOST_PASSPHRASE`, `PORT` and other settings there. Copy [`.env.example`](../.env.example) to start one.
 
@@ -57,7 +57,7 @@ tailscale serve --bg 8080
 ## Limits of the local setup
 
 - Without a TURN server, calls only connect when the browsers can reach each other directly: on the same machine, the same network, or the same tailnet. For friends on other networks, run the [Docker setup](../README.md#docker), which includes coturn.
-- Invite links, rooms and chat live in memory, so they disappear when you stop the server.
+- Invite links, rooms and chat live in memory, so they disappear when you stop the server. Kept rooms are the exception: the server saves them to `data/rooms.json` in the project folder (set `ROOMS_FILE` to use another path), so their links still work after a restart.
 - After you pull new code, run `pnpm build` again before `pnpm start`, because the server serves the built files in `dist/web`.
 
 To change the code with live reload, see [Develop and test](../README.md#develop-and-test).

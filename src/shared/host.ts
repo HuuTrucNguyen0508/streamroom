@@ -1,4 +1,4 @@
-import { DEFAULT_SEATS, type RoomId } from "./protocol.ts";
+import { DEFAULT_SEATS, cleanName, isRoomId, parseSeats, type RoomId } from "./protocol.ts";
 const encoder = new TextEncoder();
 export const HOST_MAX_AGE = 90 * 24 * 3600;
 export const ROOM_IDLE_MS = 3600 * 1000;
@@ -47,14 +47,52 @@ export class HostAttempts {
     return ++entry.count <= 8;
   }
 }
+/** A room the host chose to keep: its link never expires. The name is optional, for telling rooms apart. */
+export interface PermanentRoom { id: RoomId; seats: number; name: string | null }
+
+/** Saved permanent rooms, dropping any entry that isn't a valid room. */
+export function parsePermanentRooms(value: unknown): PermanentRoom[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry: unknown) => {
+    if (typeof entry !== "object" || entry === null || !("id" in entry) || !isRoomId(entry.id)) return [];
+    const seats = "seats" in entry ? parseSeats(entry.seats) : null;
+    return seats === null ? [] : [{ id: entry.id, seats, name: "name" in entry ? cleanName(entry.name) : null }];
+  });
+}
+
+/** The optional body of POST /api/rooms: { seats?, permanent?, name? }. A string is the error to send back with a 400. */
+export function parseRoomRequest(text: string): { seats: number; permanent: boolean; name: string | null } | string {
+  if (!text.trim()) return { seats: DEFAULT_SEATS, permanent: false, name: null };
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { return "Invalid JSON"; }
+  if (typeof body !== "object" || body === null) return "Invalid JSON";
+  const seats = "seats" in body ? parseSeats(body.seats) : DEFAULT_SEATS;
+  if (seats === null) return "Seats must be a whole number from 2 to 10.";
+  const permanent = "permanent" in body && body.permanent === true;
+  // Only kept rooms are named: an ordinary room is gone within the hour.
+  return { seats, permanent, name: permanent && "name" in body ? cleanName(body.name) : null };
+}
+
 export class RoomInvites {
-  private readonly records = new Map<RoomId, { expires: number; seats: number }>();
-  create(id: RoomId, seats = DEFAULT_SEATS, now = Date.now()): void { this.records.set(id, { expires: now + ROOM_IDLE_MS, seats }); }
+  private readonly records = new Map<RoomId, { expires: number; seats: number; permanent: boolean; name: string | null }>();
+  constructor(saved: PermanentRoom[] = []) {
+    for (const room of saved) this.records.set(room.id, { expires: Infinity, seats: room.seats, permanent: true, name: room.name });
+  }
+  create(id: RoomId, seats = DEFAULT_SEATS, now = Date.now(), permanent = false, name: string | null = null): void {
+    this.records.set(id, { expires: permanent ? Infinity : now + ROOM_IDLE_MS, seats, permanent, name: permanent ? name : null });
+  }
   touch(id: RoomId, now = Date.now()): void {
     const record = this.records.get(id);
-    if (record) record.expires = now + ROOM_IDLE_MS;
+    if (record && !record.permanent) record.expires = now + ROOM_IDLE_MS;
   }
   seats(id: RoomId): number | undefined { return this.records.get(id)?.seats; }
+  isPermanent(id: RoomId): boolean { return this.records.get(id)?.permanent ?? false; }
+  name(id: RoomId): string | null { return this.records.get(id)?.name ?? null; }
+  permanent(): PermanentRoom[] {
+    return [...this.records].filter(([, r]) => r.permanent).map(([id, r]) => ({ id, seats: r.seats, name: r.name }));
+  }
+  /** Revokes the link. People already inside keep their call; nobody new can join. */
+  remove(id: RoomId): boolean { return this.records.delete(id); }
   exists(id: RoomId, active = false, now = Date.now()): boolean {
     const expires = this.records.get(id)?.expires;
     if (expires === undefined) return false;

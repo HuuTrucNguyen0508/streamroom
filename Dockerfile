@@ -24,6 +24,8 @@ COPY --from=build --chown=bun:bun /app/dist/web ./dist/web
 COPY --from=build --chown=bun:bun /app/src/server ./src/server
 COPY --from=build --chown=bun:bun /app/src/shared ./src/shared
 COPY --chown=bun:bun package.json ./
+# Permanent rooms are saved here; compose mounts a volume so they survive rebuilds.
+RUN mkdir -p /app/data && chown bun:bun /app/data
 USER bun
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s CMD ["bun", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]

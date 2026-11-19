@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { DEFAULT_SEATS, MAX_SEATS, MIN_SEATS, isRoomId, parseSeats, roomIdFromInvite, type RoomId } from "../../shared/protocol.ts";
+import { DEFAULT_SEATS, MAX_NAME_LENGTH, MAX_SEATS, MIN_SEATS, isRoomId, parseSeats, roomIdFromInvite, type RoomId } from "../../shared/protocol.ts";
 import { Call } from "../rtc/call.ts";
 import { CallScreen } from "./CallScreen.tsx";
 import { useCallView } from "./hooks.ts";
 import { Lobby, type JoinChoice } from "./Lobby.tsx";
+import { YourRooms, savedRooms } from "./YourRooms.tsx";
 
 function roomFromLocation(): RoomId | null {
   const m = /^\/r\/([^/]+)\/?$/.exec(location.pathname);
@@ -14,6 +15,7 @@ export function App() {
   const roomId = useMemo(roomFromLocation, []);
   const relayOnly = useMemo(() => new URLSearchParams(location.search).get("relay") === "1", []);
   const [call, setCall] = useState<Call | null>(null);
+  const [permanent, setPermanent] = useState(false);
 
   if (location.pathname === "/") return <HostGate />;
 
@@ -30,14 +32,15 @@ export function App() {
       const c = new Call(roomId, { relayOnly });
       (window as unknown as { __streamroom: Call }).__streamroom = c;
       c.join(choice.name, choice.mic, choice.deviceId);
+      setPermanent(choice.permanent);
       setCall(c);
     };
     return <Lobby roomId={roomId} relayOnly={relayOnly} onJoin={join} />;
   }
-  return <InCall call={call} />;
+  return <InCall call={call} permanent={permanent} />;
 }
 
-function InCall({ call }: { call: Call }) {
+function InCall({ call, permanent }: { call: Call; permanent: boolean }) {
   const view = useCallView(call);
   if (view.phase === "full") {
     return (
@@ -57,7 +60,7 @@ function InCall({ call }: { call: Call }) {
   }
   if (view.phase === "left") {
     return (
-      <Notice title="You left the room." body="Your invite stays valid for 1 hour after everyone leaves.">
+      <Notice title="You left the room." body={permanent ? "This is a kept room: the link works until the host deletes it." : "Your invite stays valid for 1 hour after everyone leaves."}>
         <button class="btn btn-primary" onClick={() => location.reload()}>Rejoin</button>
         <a class="btn" href="/">Start a new room</a>
       </Notice>
@@ -98,6 +101,10 @@ function HostGate() {
   const [host, setHost] = useState<boolean | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [keep, setKeep] = useState(false);
+  const [roomName, setRoomName] = useState("");
+  const [hosting, setHosting] = useState(false);
+  const hasRooms = useMemo(() => savedRooms().length > 0, []);
 
   useEffect(() => {
     fetch("/api/host-session")
@@ -123,7 +130,7 @@ function HostGate() {
         const login = await fetch("/api/host-session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ passphrase }) });
         if (!login.ok) { setError(await login.text()); return; }
       }
-      const room = await fetch("/api/rooms", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seats }) });
+      const room = await fetch("/api/rooms", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seats, permanent: keep, name: roomName }) });
       if (room.status === 403) { setHost(false); setError("Enter the host passphrase again."); return; }
       if (!room.ok) throw new Error("Room creation failed");
       const body: unknown = await room.json();
@@ -134,12 +141,7 @@ function HostGate() {
   };
 
   const needsPassphrase = host === false;
-  return <main class="lobby" data-screen="host">
-    <section class="lobby-intro"><p class="wordmark">Streamroom</p><h1 class="lobby-title">Settle in.</h1>
-      <div class="seat-row" aria-hidden="true">{Array.from({ length: seats }, (_, i) => <span key={i} class="seat-dot" />)}</div>
-      <p class="lobby-lede">{needsPassphrase ? "Enter the host passphrase to start a room. Joining friends? Paste their room code below." : "Choose how many seats, then send the link to your friends."}</p></section>
-    <div class="lobby-side">
-    <form class="lobby-panel" onSubmit={(e) => { e.preventDefault(); void enter(); }}>
+  const form = <form class="lobby-panel" onSubmit={(e) => { e.preventDefault(); void enter(); }}>
       {needsPassphrase && <label class="field"><span class="field-label">Host passphrase</span><input class="input" type="password" autocomplete="current-password" required value={passphrase} onInput={(e) => setPassphrase(e.currentTarget.value)} /></label>}
       <div class="field">
         <span class="field-label" id="seats-label">Seats</span>
@@ -149,14 +151,35 @@ function HostGate() {
           <button type="button" class="btn stepper-btn" aria-label="More seats" disabled={seats >= MAX_SEATS} onClick={() => pick(seats + 1)}>+</button>
         </div>
       </div>
+      <button type="button" role="switch" aria-checked={keep} class="keep-switch" data-testid="keep-room" onClick={() => setKeep(!keep)}>
+        <span class="keep-switch-title">Keep this room</span>
+        <span class="keep-switch-hint">The link never expires, and it shows up on everyone's start page once they've joined.</span>
+        <span class="menu-lamp" aria-hidden="true" />
+      </button>
+      {keep && <label class="field"><span class="field-label">Room name</span><input class="input" name="room-name" maxLength={MAX_NAME_LENGTH} placeholder="Friday games" autocomplete="off" value={roomName} onInput={(e) => setRoomName(e.currentTarget.value)} /></label>}
       {error && <p class="field-error" role="alert">{error}</p>}
       <p class="field-hint">
         {seats > 4 ? `Whoever shares their screen sends a copy to each viewer: ${seats - 1} copies here, so they need fast upload.` : "Up to 10 seats. "}
         {needsPassphrase && "This browser remembers you for 90 days."}
       </p>
-      <button class="btn btn-primary btn-lg" disabled={busy || host === null || (needsPassphrase && !passphrase)}>{busy ? "Opening room…" : "Start a room"}</button>
-    </form>
-    <JoinByCode />
+      <button class="btn btn-primary btn-lg" disabled={busy || host === null || (needsPassphrase && !passphrase)}>{busy ? "Opening room…" : keep ? "Start a kept room" : "Start a room"}</button>
+    </form>;
+  // A friend who already joined a kept room comes here to get back in, so their rooms lead and hosting folds away.
+  const guest = needsPassphrase && hasRooms;
+  return <main class="lobby" data-screen="host">
+    <section class="lobby-intro"><p class="wordmark">Streamroom</p><h1 class="lobby-title">{guest ? "Welcome back." : "Settle in."}</h1>
+      <div class="seat-row" aria-hidden="true">{Array.from({ length: seats }, (_, i) => <span key={i} class="seat-dot" />)}</div>
+      <p class="lobby-lede">{guest ? "Pick a room to jump back in. Only the host can start a new one." : needsPassphrase ? "Enter the host passphrase to start a room. Joining friends? Paste their room code below." : "Choose how many seats, then send the link to your friends."}</p></section>
+    <div class="lobby-side">
+    {guest ? <>
+      <YourRooms host={false} />
+      <JoinByCode />
+      {hosting ? form : <button class="btn btn-ghost host-reveal" onClick={() => setHosting(true)}>Start a room as host</button>}
+    </> : <>
+      {form}
+      {host !== null && <YourRooms host={host} />}
+      <JoinByCode />
+    </>}
     </div>
   </main>;
 }

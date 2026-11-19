@@ -3,11 +3,14 @@ import type { RoomId, RoomPeek } from "../../shared/protocol.ts";
 import { getMic, listMics } from "../rtc/media.ts";
 import { Notice } from "./App.tsx";
 import { MicIcon } from "./icons.tsx";
+import { rememberRoom } from "./YourRooms.tsx";
 
 export interface JoinChoice {
   name: string;
   mic: MediaStream | null;
   deviceId: string | null;
+  /** The host kept this room: its link never expires. */
+  permanent: boolean;
 }
 
 type MicStatus = { kind: "asking" } | { kind: "ready"; stream: MediaStream } | { kind: "blocked"; message: string };
@@ -125,10 +128,12 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
     } catch {
       // Not remembered; fine.
     }
+    // The start page lists kept rooms this browser has joined, so the installed app can reopen them.
+    if (peek?.permanent) rememberRoom({ id: roomId, seats: peek.max, name: peek.name ?? null });
     const stream = withMic && mic.kind === "ready" ? mic.stream : null;
     if (stream) handedOff.current = true;
     else if (mic.kind === "ready") mic.stream.getTracks().forEach((t) => t.stop());
-    onJoin({ name: trimmed, mic: stream, deviceId: stream?.getAudioTracks()[0]?.getSettings().deviceId ?? deviceId });
+    onJoin({ name: trimmed, mic: stream, deviceId: stream?.getAudioTracks()[0]?.getSettings().deviceId ?? deviceId, permanent: peek?.permanent === true });
   };
 
   const inside = peek?.members ?? 0;
@@ -140,14 +145,16 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
       : peek.locked
         ? "The host locked this room. You can join once they unlock it."
         : inside === 0
-          ? "Nobody's here yet. Join first, then send the link to your friends."
+          ? peek.permanent
+            ? "Nobody's here yet. This link always works, so friends can bookmark it."
+            : "Nobody's here yet. Join first, then send the link to your friends."
           : `${inside === 1 ? "One person is" : `${inside} people are`} inside. ${free === 1 ? "Yours is the last seat." : `There's room for ${free} more.`}`;
 
   return (
     <main class="lobby" data-screen="lobby">
       <section class="lobby-intro">
         <p class="wordmark">Streamroom</p>
-        <h1 class="lobby-title">Pull up a seat.</h1>
+        <h1 class="lobby-title">{peek?.name ?? "Pull up a seat."}</h1>
         <div class="seat-row" aria-label={`${inside} of ${max} seats taken`}>
           {Array.from({ length: max }, (_, i) => (
             <span key={i} class={`seat-dot${i < inside ? " is-taken" : ""}`} />
