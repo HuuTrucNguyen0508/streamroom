@@ -16,6 +16,9 @@ services:
       STUN_URLS: ${STUN_URLS:-}
     ports:
       - "${APP_BIND:-0.0.0.0}:${PORT:-8080}:${PORT:-8080}"
+    volumes:
+      # Permanent rooms (data/rooms.json). Ordinary rooms stay in memory.
+      - app-data:/app/data
 
   # Host networking: TURN needs a large UDP port range, and Docker's per-port proxying of
   # thousands of ports is slow and fragile. On Linux this is the reliable choice.
@@ -54,5 +57,6 @@ services:
       - caddy-config:/config
 
 volumes:
+  app-data:
   caddy-data:
   caddy-config:

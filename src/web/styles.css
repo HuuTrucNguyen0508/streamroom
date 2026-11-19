@@ -106,6 +106,7 @@ textarea {
   border: 1px solid var(--seam);
   border-radius: 999px;
   background: var(--velvet);
+  color: inherit;
   font-weight: 560;
   text-decoration: none;
   cursor: pointer;
@@ -283,6 +284,118 @@ textarea {
 .join-row .input {
   flex: 1;
   min-width: 0;
+}
+
+/* "Keep this room" uses the same pilot lamp as the call menu's switches. */
+.keep-switch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 0.9rem;
+  row-gap: 0.15rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--seam);
+  background: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.keep-switch:hover {
+  background: var(--velvet);
+}
+
+.keep-switch > :not(.menu-lamp) {
+  grid-column: 1;
+}
+
+.keep-switch-title {
+  font-weight: 650;
+}
+
+.keep-switch-hint {
+  font-size: 0.8125rem;
+  color: var(--dust);
+}
+
+.keep-switch[aria-checked="true"] {
+  border-color: rgb(244 184 96 / 0.45);
+}
+
+.keep-switch[aria-checked="true"] .menu-lamp {
+  background: radial-gradient(circle at 40% 35%, #ffe2b0, var(--tungsten) 60%);
+  box-shadow: 0 0 0 3px var(--tungsten-soft), 0 0 12px rgb(244 184 96 / 0.7);
+}
+
+.kept {
+  padding: 1.25rem 1.75rem;
+  gap: 0.75rem;
+}
+
+.kept-list {
+  display: grid;
+  gap: 0.5rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+/* A kept room: its seats as small dots, its code, then what you can do with it. */
+.kept-room {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.35rem 0.75rem;
+  padding: 0.6rem 0;
+  border-top: 1px solid var(--seam);
+}
+
+.kept-room:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.kept-dots {
+  display: flex;
+  gap: 4px;
+}
+
+.kept-dots > span {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--dust);
+}
+
+.kept-code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+  color: var(--dust);
+}
+
+.kept-actions,
+.kept-confirm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.kept-confirm > span {
+  flex-basis: 100%;
+  font-size: 0.875rem;
+}
+
+.kept-delete {
+  border-color: var(--flare);
+  color: var(--flare);
+}
+
+.kept-delete:hover {
+  background: var(--flare-soft);
 }
 
 .field {

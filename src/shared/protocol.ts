@@ -146,6 +146,8 @@ export interface RoomPeek {
   members: number;
   max: number;
   locked: boolean;
+  /** The host kept this room: its link never expires. */
+  permanent?: boolean;
 }
 
 // ---------------------------------------------------------------------------

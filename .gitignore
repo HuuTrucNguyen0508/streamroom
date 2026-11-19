@@ -4,6 +4,7 @@ dist/
 .env.bak.*
 *.log
 test-results/
+data/
 
 .wrangler/
 .dev.vars

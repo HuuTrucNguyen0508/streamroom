@@ -1,6 +1,6 @@
 # Streamroom
 
-A temporary room for screen sharing and voice. The host picks the number of seats, from 2 to 10 (3 by default), when starting a room; open the link, choose a name, and invite your friends. Calls are peer-to-peer, so whoever shares their screen uploads one copy per viewer: big rooms need fast upload. Multiple people can share at once, chat, and send each other files. Invite links expire after 1 hour without a call. Cloudflare stores invites durably; Bun keeps them in memory until restart. There are no accounts or recordings.
+A temporary room for screen sharing and voice. The host picks the number of seats, from 2 to 10 (3 by default), when starting a room; open the link, choose a name, and invite your friends. Calls are peer-to-peer, so whoever shares their screen uploads one copy per viewer: big rooms need fast upload. Multiple people can share at once, chat, and send each other files. Invite links expire after 1 hour without a call, unless the host turns on **Keep this room** when starting it: a kept room keeps the same link until the host deletes it from the start page. Cloudflare stores invites durably. Bun keeps ordinary invites in memory until restart and saves kept rooms to `data/rooms.json` (a Docker volume in the compose setup). There are no accounts or recordings.
 
 ## Quick start
 

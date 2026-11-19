@@ -2,17 +2,21 @@
 // All room behavior lives in rooms.ts; this file only moves bytes.
 
 import type { Server, ServerWebSocket } from "bun";
-import { type RoomId, DEFAULT_SEATS, MAX_MESSAGE_BYTES, isRoomId, newRoomId, parseSeats, randomId } from "../shared/protocol.ts";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { type RoomId, MAX_MESSAGE_BYTES, isRoomId, newRoomId, parseSeats, randomId } from "../shared/protocol.ts";
 import { Rooms, type ConnId, type Effect } from "./rooms.ts";
 import { SignalingSession, closeCode } from "./signaling.ts";
 import { iceServers } from "./turn.ts";
 
-import { HostAttempts, RoomInvites, hostCookie, hostToken, isHost, passphraseMatches, sameOrigin } from "../shared/host.ts";
+import { HostAttempts, RoomInvites, hostCookie, hostToken, isHost, parsePermanentRooms, parseRoomRequest, passphraseMatches, sameOrigin } from "../shared/host.ts";
 const env = Bun.env;
 const hostSecret = env.HOST_PASSPHRASE ?? "";
 if (!hostSecret) console.warn("HOST_PASSPHRASE is unset: room creation and ICE access are open.");
 const attempts = new HostAttempts();
-const invites = new RoomInvites();
+// Ordinary rooms live in memory. Permanent rooms are also written here so they survive restarts.
+const ROOMS_FILE = resolve(env.ROOMS_FILE || "data/rooms.json");
+const invites = new RoomInvites(loadPermanentRooms());
 const PORT = Number(env.PORT ?? 8080);
 const HOST = env.HOST ?? "0.0.0.0";
 const TURN_SECRET = env.TURN_SECRET ?? "";
@@ -60,6 +64,20 @@ const MIME: Record<string, string> = {
   ".wasm": "application/wasm",
   ".webmanifest": "application/manifest+json",
 };
+
+function loadPermanentRooms() {
+  let text: string;
+  try { text = readFileSync(ROOMS_FILE, "utf8"); } catch { return []; }
+  try { return parsePermanentRooms(JSON.parse(text)); }
+  catch { throw new Error(`${ROOMS_FILE} isn't valid JSON. Fix or remove it, then restart.`); }
+}
+
+/** Write the whole list, then swap it in, so a crash never leaves a half-written file. */
+function savePermanentRooms(): void {
+  mkdirSync(dirname(ROOMS_FILE), { recursive: true });
+  writeFileSync(`${ROOMS_FILE}.tmp`, JSON.stringify(invites.permanent(), null, 2));
+  renameSync(`${ROOMS_FILE}.tmp`, ROOMS_FILE);
+}
 
 function send(status: number, body: string, headers: Record<string, string> = {}): Response {
   return new Response(status === 204 ? null : body, { status, headers: {
@@ -109,6 +127,15 @@ async function route(req: Request, server: Server<SocketData>): Promise<Response
   const path = url.pathname;
   const host = await isHost(req.headers.get("cookie"), hostSecret);
   const existing = (id: string) => isRoomId(id) && invites.exists(id, rooms.peek(id).members > 0);
+  const deleting = req.method === "DELETE" ? /^\/api\/rooms\/([^/]+)$/.exec(path)?.[1] : undefined;
+  if (deleting !== undefined) {
+    if (!sameOrigin(req.headers.get("origin"), url)) return send(403, "Forbidden origin");
+    if (!host) return send(403, "Host session required");
+    if (!isRoomId(deleting) || !invites.isPermanent(deleting)) return send(404, "Unknown room");
+    invites.remove(deleting);
+    try { savePermanentRooms(); } catch (err) { console.error("couldn't save permanent rooms", err); return send(500, "The room is deleted until the server restarts, but the change couldn't be saved."); }
+    return send(204, "");
+  }
   if (req.method === "POST" && ["/api/host-session", "/api/rooms"].includes(path)) {
     if (!sameOrigin(req.headers.get("origin"), url)) return send(403, "Forbidden origin");
     if (path === "/api/rooms" && !host) return send(403, "Host session required");
@@ -124,14 +151,14 @@ async function route(req: Request, server: Server<SocketData>): Promise<Response
       }
     }
     if (path === "/api/rooms") {
-      // Optional body: { seats }. No body keeps the default size.
-      let seats: number | null = DEFAULT_SEATS;
-      if (body.trim()) {
-        try { const parsed: unknown = JSON.parse(body); seats = typeof parsed === "object" && parsed !== null && "seats" in parsed ? parseSeats(parsed.seats) : DEFAULT_SEATS; }
-        catch { return send(400, "Invalid JSON"); }
+      const request = parseRoomRequest(body);
+      if (typeof request === "string") return send(400, request);
+      const id = newRoomId(); invites.create(id, request.seats, Date.now(), request.permanent);
+      if (request.permanent) {
+        try { savePermanentRooms(); }
+        catch (err) { invites.remove(id); console.error("couldn't save permanent rooms", err); return send(500, `Couldn't save the room to ${ROOMS_FILE}.`); }
       }
-      if (seats === null) return send(400, "Seats must be a whole number from 2 to 10.");
-      const id = newRoomId(); invites.create(id, seats); return sendJson({ id, seats });
+      return sendJson({ id, ...request });
     }
     let candidate: unknown;
     try { candidate = JSON.parse(body); } catch { return send(400, "Invalid JSON"); }
@@ -149,10 +176,12 @@ async function route(req: Request, server: Server<SocketData>): Promise<Response
     return handleIce(req);
   }
 
+  // The start screen lists the host's permanent rooms.
+  if (path === "/api/rooms") return host ? sendJson({ rooms: invites.permanent() }) : send(403, "Host session required");
   const peek = /^\/api\/rooms\/([^/]+)$/.exec(path);
   if (peek) {
     const id = peek[1];
-    return isRoomId(id) && existing(id) ? sendJson(rooms.peek(id)) : send(404, "Unknown room");
+    return isRoomId(id) && existing(id) ? sendJson({ ...rooms.peek(id), permanent: invites.isPermanent(id) }) : send(404, "Unknown room");
   }
 
   if (path === "/") {
@@ -253,7 +282,7 @@ const server = Bun.serve<SocketData>({
   },
 });
 
-console.log(`streamroom listening on http://${HOST}:${PORT} (static: ${PUBLIC_DIR}, turn: ${TURN_SECRET ? "on" : "off"})`);
+console.log(`streamroom listening on http://${HOST}:${PORT} (static: ${PUBLIC_DIR}, turn: ${TURN_SECRET ? "on" : "off"}, permanent rooms: ${invites.permanent().length} in ${ROOMS_FILE})`);
 
 function shutdown(): void {
   for (const ws of sockets.values()) ws.close(1001, "server restarting");

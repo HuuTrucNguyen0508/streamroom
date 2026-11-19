@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HOST_MAX_AGE, ROOM_IDLE_MS, HostAttempts, RoomInvites, hostCookie, hostToken, isHost, passphraseMatches, sameOrigin } from "../src/shared/host.ts";
+import { HOST_MAX_AGE, ROOM_IDLE_MS, HostAttempts, RoomInvites, hostCookie, hostToken, isHost, parsePermanentRooms, parseRoomRequest, passphraseMatches, sameOrigin } from "../src/shared/host.ts";
 import { newRoomId } from "../src/shared/protocol.ts";
 
 describe("host sessions", () => {
@@ -60,5 +60,40 @@ describe("invite lifetime", () => {
     invites.create(id, 7, 0);
     invites.touch(id, 1000);
     expect(invites.seats(id)).toBe(7);
+  });
+  it("keeps a permanent room forever, idle or not, until the host deletes it", () => {
+    const invites = new RoomInvites(), id = newRoomId(), other = newRoomId();
+    invites.create(id, 5, 0, true);
+    invites.create(other, 3, 0);
+    invites.touch(id, 10);
+    invites.prune(() => false);
+    expect(invites.exists(id, false, ROOM_IDLE_MS * 1000)).toBe(true);
+    expect(invites.exists(other, false, ROOM_IDLE_MS * 1000)).toBe(false);
+    expect(invites.permanent()).toEqual([{ id, seats: 5 }]);
+    expect(invites.remove(id)).toBe(true);
+    expect(invites.exists(id, false, 0)).toBe(false);
+    expect(invites.permanent()).toEqual([]);
+  });
+  it("restores permanent rooms saved before a restart", () => {
+    const id = newRoomId();
+    const saved = JSON.parse(JSON.stringify(new RoomInvites([{ id, seats: 4 }]).permanent()));
+    const restarted = new RoomInvites(parsePermanentRooms(saved));
+    expect(restarted.exists(id, false, ROOM_IDLE_MS * 1000)).toBe(true);
+    expect(restarted.seats(id)).toBe(4);
+    expect(restarted.isPermanent(id)).toBe(true);
+  });
+});
+describe("saved permanent rooms and room requests", () => {
+  it("drops saved entries that aren't valid rooms", () => {
+    const id = newRoomId();
+    expect(parsePermanentRooms([{ id, seats: 4 }, { id: "nope", seats: 4 }, { id, seats: 99 }, null, "x"])).toEqual([{ id, seats: 4 }]);
+    expect(parsePermanentRooms({ id })).toEqual([]);
+  });
+  it("reads seats and the permanent flag, defaulting both", () => {
+    expect(parseRoomRequest("")).toEqual({ seats: 3, permanent: false });
+    expect(parseRoomRequest('{"seats":6,"permanent":true}')).toEqual({ seats: 6, permanent: true });
+    expect(parseRoomRequest('{"permanent":"yes"}')).toEqual({ seats: 3, permanent: false });
+    expect(parseRoomRequest('{"seats":40}')).toBe("Seats must be a whole number from 2 to 10.");
+    expect(parseRoomRequest("{")).toBe("Invalid JSON");
   });
 });
