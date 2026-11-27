@@ -727,7 +727,8 @@ select.input {
   align-items: center;
   gap: 0.6rem;
   padding: 0.2rem 0.3rem 0.2rem 0.85rem;
-  border-radius: 999px;
+  /* A pill on one row; still clean corners when the controls wrap to two. */
+  border-radius: 1.1rem;
   background: rgb(21 19 42 / 0.82);
   backdrop-filter: blur(8px);
   font-size: 0.875rem;

@@ -104,14 +104,18 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   };
   const shareKey = shares.map((s) => s.id).join(",");
   const prevKey = useRef(shareKey);
+  /** Friends' shares in the order they started; members are listed in join order instead. */
+  const started = useRef<Share["id"][]>(shares.flatMap((s) => (s.id === "self" ? [] : [s.id])));
   useEffect(() => {
     const before = new Set(prevKey.current.split(","));
-    const added = shares.find((s) => !before.has(s.id) && s.id !== "self");
+    const fresh = shares.filter((s) => !before.has(s.id) && s.id !== "self");
+    const added = fresh[0];
+    started.current = [...started.current.filter((id) => shares.some((s) => s.id === id)), ...fresh.map((s) => s.id)];
     let next = stageId;
     if (!shares.some((s) => s.id === stageId)) {
       // The screen you chose stopped: follow the newest again.
       pinned.current = false;
-      next = shares.findLast((s) => s.id !== "self")?.id ?? null;
+      next = started.current.at(-1) ?? null;
     }
     if (added && pinned.current) {
       setToast(`${added.name} started sharing`);

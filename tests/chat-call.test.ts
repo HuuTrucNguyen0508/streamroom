@@ -9,15 +9,21 @@ vi.mock("../src/web/rtc/signaling.ts", () => ({ Signaling: class {
   send(msg: ClientMessage) { signal.sent.push(msg); }
   close() {}
 } }));
-vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { stop() {} setVolume() {} play() {} close() {} } }));
+vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { stop() {} setVolume() {} play() {} close() {} meter() { return { level: () => 0, dispose() {} }; } } }));
 const cues = vi.hoisted(() => [] as string[]);
 vi.mock("../src/web/rtc/cues.ts", () => ({ Cues: class { prepare() {} play(cue: string) { cues.push(cue); } } }));
-const capture = vi.hoisted(() => ({ resolve: null as ((s: MediaStream) => void) | null }));
+const capture = vi.hoisted(() => ({ resolve: null as ((s: MediaStream) => void) | null, asked: [] as (string | null)[] }));
 vi.mock("../src/web/rtc/media.ts", async (real) => ({
   ...(await real<typeof import("../src/web/rtc/media.ts")>()),
-  getMic: () => new Promise<MediaStream>((resolve) => { capture.resolve = resolve; }),
+  getMic: (deviceId: string | null) => new Promise<MediaStream>((resolve) => { capture.asked.push(deviceId); capture.resolve = resolve; }),
   getScreen: () => new Promise<MediaStream>((resolve) => { capture.resolve = resolve; }),
 }));
+vi.mock("../src/web/rtc/denoise.ts", () => ({ Voice: class {
+  canFilter = false;
+  constructor(readonly stream: MediaStream) {}
+  setFiltered() { return Promise.resolve(); }
+  dispose() {}
+} }));
 const member = "sender0001" as MemberId;
 const meta: FileMeta = { id: "AAAAAAAAAAAAAAAA" as FileId, name:"f.bin",size:64,mime:"" };
 beforeEach(() => { vi.stubGlobal("location", {protocol:"http:",host:"localhost"}); signal.sent = []; cues.length = 0; });
@@ -151,7 +157,10 @@ it("chimes when a friend arrives or leaves, and stays quiet when they blip back"
 it.each(["mic", "screen"] as const)("stops a %s that finishes opening after you left", async (kind) => {
   vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
   const call = setup();
+  capture.resolve = null;
   const opening = kind === "mic" ? call.enableMic() : call.startShare("text");
+  // The picker or permission prompt is open when Leave is pressed.
+  await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
   call.leave();
   const track = { stop: vi.fn(), kind: kind === "mic" ? "audio" : "video" };
   capture.resolve!({ getTracks: () => [track], getAudioTracks: () => [], getVideoTracks: () => [] } as unknown as MediaStream);
@@ -205,4 +214,25 @@ it.each([[404, "gone"], [200, "reconnecting"]] as const)("after two drops, a %s 
   signal.events!.drop();
   await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
   await vi.waitFor(() => expect(call.view.phase).toBe(phase));
+});
+it("applies mic picks in the order they were made, so the last pick stays", async () => {
+  vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+  capture.asked = [];
+  const call = setup();
+  const mic = (deviceId: string) => {
+    const track = { enabled: true, kind: "audio", stop() {}, getSettings: () => ({ deviceId }) };
+    return { getTracks: () => [track], getAudioTracks: () => [track], getVideoTracks: () => [] } as unknown as MediaStream;
+  };
+  const first = call.switchMic("A");
+  const second = call.switchMic("B");
+  await Promise.resolve();
+  // B waits for A, so a slow A can't land after B.
+  expect(capture.asked).toEqual(["A"]);
+  capture.resolve!(mic("A"));
+  await first;
+  await vi.waitFor(() => expect(capture.asked).toEqual(["A", "B"]));
+  capture.resolve!(mic("B"));
+  await second;
+  expect(call.view.micDeviceId).toBe("B");
+  expect(call.view.self.hasMic).toBe(true);
 });

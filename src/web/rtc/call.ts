@@ -134,6 +134,8 @@ export class Call {
   private drops = 0;
   /** Set by leave(), so a mic or screen that finishes opening afterwards is stopped, not adopted. */
   private closed = false;
+  /** Mic switches run one at a time, in the order picked, so the last pick is the one that stays. */
+  private micQueue: Promise<unknown> = Promise.resolve();
   private micMeter: Meter | null = null;
   private screen: MediaStream | null = null;
   private browserAudio: MediaStreamTrack | null = null;
@@ -330,7 +332,7 @@ export class Call {
           if (index !== -1) unmatched.splice(index, 1);
         }
         const fromOthers = history.filter((e) => !this.ownIds.has(e.from)).length;
-        this.unread = this.chatOpen ? 0 : this.chat.length === 0 ? fromOthers : Math.min(this.unread, fromOthers);
+        this.unread = this.chatOpen && !globalThis.document?.hidden ? 0 : this.chat.length === 0 ? fromOthers : Math.min(this.unread, fromOthers);
         this.chat = this.keepDownloads(history);
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
@@ -401,6 +403,8 @@ export class Call {
         // not_host answers a lock request, never a chat message.
         if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
+          // Any seat this tab held is gone; the lobby shouldn't promise it on "Try again".
+          clearResume(this.roomId);
           this.sig.close();
           this.setPhase(msg.code);
         } else if (msg.code === "slow_down") {
@@ -549,10 +553,16 @@ export class Call {
   }
 
   /** Swap the microphone device without renegotiating. */
-  private async replaceMic(deviceId: string | null): Promise<void> {
+  private replaceMic(deviceId: string | null): Promise<void> {
+    const run = this.micQueue.then(() => this.replaceMicNow(deviceId));
+    this.micQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async replaceMicNow(deviceId: string | null): Promise<void> {
+    if (this.closed) return;
     const raw = await getMic(deviceId);
-    // Left the room while this mic opened. Two switches at once both finish, and the later one wins
-    // for the senders and the view alike, so they never disagree.
+    // Left the room while this mic opened.
     if (this.closed) return this.stopTracks(raw);
     const picked = raw.getAudioTracks()[0]?.getSettings().deviceId;
     const next = new Voice(raw);
