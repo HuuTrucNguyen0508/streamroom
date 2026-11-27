@@ -135,6 +135,7 @@ export class Call {
   private drops = 0;
   /** Set by leave(), so a mic or screen that finishes opening afterwards is stopped, not adopted. */
   private closed = false;
+  private presetQueue: Promise<unknown> = Promise.resolve();
   /** The mic's state when deafen was turned on, restored when it's turned off. */
   private mutedBeforeDeafen = false;
   /** Mic switches run one at a time, in the order picked, so the last pick is the one that stays. */
@@ -357,7 +358,7 @@ export class Call {
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
         this.phase = "in-call";
-        if (rejoining && arrived > 0 && !seen) this.cue("chat");
+        if (rejoining && arrived > 0 && !seen) this.chatCue();
         this.emit();
         return;
       }
@@ -414,8 +415,7 @@ export class Call {
         // Unseen: the panel is closed, or the whole tab is hidden behind a game.
         if (!this.ownIds.has(entry.from) && (!this.chatOpen || globalThis.document?.hidden)) {
           this.unread++;
-          // One tone for a burst of lines.
-          if (Date.now() - this.lastChatCue > CHAT_CUE_GAP_MS) { this.lastChatCue = Date.now(); this.cue("chat"); }
+          this.chatCue();
         }
         this.emit();
         return;
@@ -731,8 +731,17 @@ export class Call {
     this.broadcastState();
   }
 
-  /** Change the share's quality without stopping it, so viewers keep their stage, pop-out and marks. */
-  async setSharePreset(presetId: PresetId): Promise<void> {
+  /**
+   * Change the share's quality without stopping it, so viewers keep their stage, pop-out and marks.
+   * Changes run one at a time in the order picked, so the last pick is the one that stays.
+   */
+  setSharePreset(presetId: PresetId): Promise<void> {
+    const run = this.presetQueue.then(() => this.setSharePresetNow(presetId));
+    this.presetQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async setSharePresetNow(presetId: PresetId): Promise<void> {
     const stream = this.screen;
     if (!stream || !this.state.share || this.state.share.preset === presetId) return;
     const preset = PRESETS[presetId];
@@ -925,6 +934,13 @@ export class Call {
     this.roomSounds = on;
     try { localStorage.setItem("streamroom:room-sounds", on ? "on" : "off"); } catch { /* Storage is optional. */ }
     this.emit();
+  }
+
+  /** One tone for a burst of lines, whether they arrive live or with a rejoin. */
+  private chatCue(): void {
+    if (Date.now() - this.lastChatCue <= CHAT_CUE_GAP_MS) return;
+    this.lastChatCue = Date.now();
+    this.cue("chat");
   }
 
   private clearLeaving(): void {

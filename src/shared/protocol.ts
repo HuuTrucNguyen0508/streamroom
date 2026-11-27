@@ -231,7 +231,8 @@ function parseState(v: unknown): MemberState | null {
     parsedShare = { streamId, preset: preset as PresetId, hasAudio };
   }
   if (deafened !== undefined && typeof deafened !== "boolean") return null;
-  return { muted, hasMic, share: parsedShare, ...(deafened === true ? { deafened: true } : {}) };
+  // Deafened always means muted too; a state claiming otherwise is read as not deafened.
+  return { muted, hasMic, share: parsedShare, ...(deafened === true && muted ? { deafened: true } : {}) };
 }
 
 const DESCRIPTION_TYPES = new Set(["offer", "answer", "rollback", "pranswer"]);

@@ -54,14 +54,17 @@ function sharesOf(view: CallView): Share[] {
 export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const [stageId, setStageId] = useState<Share["id"] | null>(null);
   const [showStats, setShowStats] = useState(false);
-  const [menu, setMenu] = useState<"share" | "mic" | null>(null);
+  const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const focusChatInput = useRef(true);
   const callRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
-  const closeChat = () => { setChatOpen(false); requestAnimationFrame(() => chatToggle.current?.focus()); };
+  // Focus goes back to the toggle on the next frame, unless the chat opened again by then (a paste).
+  const closeChat = () => { setChatOpen(false); requestAnimationFrame(() => { if (!chatOpenNow.current) chatToggle.current?.focus(); }); };
   const [chatOpen, setChatOpen] = useState(false);
+  const chatOpenNow = useRef(chatOpen);
+  chatOpenNow.current = chatOpen;
   // Coming back to this tab is the moment someone has just started Streamroom Glass.
   useEffect(() => {
     const retry = () => {
@@ -154,6 +157,9 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     document.title = view.unread > 0 ? `(${view.unread}) ${base}` : base;
   }, [view.unread, room.name]);
   useEffect(() => () => { document.title = "Streamroom"; }, []);
+  // The quality menu belongs to a running share; it closes when the share ends.
+  const sharing = view.self.share !== null;
+  useEffect(() => { if (!sharing) setMenu((m) => (m === "share-quality" ? null : m)); }, [sharing]);
   // Coming back to the tab with the chat open counts as reading it.
   useEffect(() => {
     if (!chatOpen) return;
@@ -189,6 +195,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       const t = e.target;
       const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || (t instanceof HTMLElement && t.isContentEditable);
       if (typing || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      // A held key repeats: toggle once per press, or holding D would deafen and undeafen.
+      if (e.repeat) return;
       if (e.key.toLowerCase() === "m" && view.self.hasMic) call.setMuted(!view.self.muted);
       if (e.key.toLowerCase() === "d") call.setDeafened(!view.self.deafened);
       if (e.key === "Escape") setMenu(null);
@@ -394,7 +402,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           <button
             class={`btn btn-dock btn-icon${view.self.deafened ? " is-off" : ""}`}
             aria-pressed={view.self.deafened === true}
-            aria-label={view.self.deafened ? "Undeafen" : "Deafen"}
+            aria-label="Deafen"
             title={view.self.deafened ? "Hear the room again (D)" : "Deafen: hear nothing and mute your mic (D)"}
             data-testid="deafen"
             onClick={() => call.setDeafened(!view.self.deafened)}
@@ -411,10 +419,10 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
                 <span class="label">Stop sharing</span>
               </button>
               <div class="menu-anchor">
-                <button class="btn btn-dock btn-icon" aria-expanded={menu === "share"} aria-label="Change share quality" title="Change share quality" data-testid="share-quality" onClick={() => setMenu(menu === "share" ? null : "share")}>
+                <button class="btn btn-dock btn-icon" aria-expanded={menu === "share-quality"} aria-label="Change share quality" title="Change share quality" data-testid="share-quality" onClick={() => setMenu(menu === "share-quality" ? null : "share-quality")}>
                   <ChevronIcon />
                 </button>
-                {menu === "share" && (
+                {menu === "share-quality" && (
                   <PresetMenu
                     current={view.self.share.preset}
                     onPick={(id) => {

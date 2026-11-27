@@ -21,10 +21,11 @@ async function join(page: Page, url: string, name: string): Promise<void> {
   await expect(page.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
 }
 
-/** Whether every sound the call plays in this tab is muted. */
-function allMuted(page: Page): Promise<boolean[]> {
-  return page.evaluate(() => [...(window as unknown as { __streamroom: { audio: { players: Map<string, HTMLAudioElement> } } }).__streamroom.audio.players.values()].map((el) => el.muted));
+/** Whether each sound the call plays in this tab is muted, by player ("cue/" is room sounds). */
+function players(page: Page): Promise<Record<string, boolean>> {
+  return page.evaluate(() => Object.fromEntries([...(window as unknown as { __streamroom: { audio: { players: Map<string, HTMLAudioElement> } } }).__streamroom.audio.players].map(([key, el]) => [key, el.muted])));
 }
+const voices = async (page: Page) => Object.entries(await players(page)).filter(([key]) => key !== "cue/").map(([, muted]) => muted);
 
 test("deafen silences the room and shows on your seat; quality changes without restarting the share", async ({ browser, baseURL }) => {
   const ada = await friend(browser, "Ada"), ben = await friend(browser, "Ben");
@@ -33,25 +34,27 @@ test("deafen silences the room and shows on your seat; quality changes without r
     await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
     const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! } })).json()) as { id: string };
     await join(ada, `${baseURL}/r/${id}`, "Ada");
-    await join(ben, `${baseURL}/r/${id}`, "Ben");
-    const benSeatOnAda = ada.getByTestId("seat").filter({ hasText: "Ben" });
-    const adaSeatOnBen = ben.getByTestId("seat").filter({ hasText: "Ada" });
-    await expect.poll(async () => (await allMuted(ada)).length).toBeGreaterThan(0);
-
-    // Ada deafens: her mic mutes, everything she hears is muted, and Ben sees it on her seat.
+    // Ada deafens before Ben arrives: his voice must start silent too, as must room sounds.
     await ada.getByTestId("deafen").click();
     await expect(ada.getByTestId("deafen")).toHaveAttribute("aria-pressed", "true");
     await expect(ada.getByTestId("mute")).toHaveAttribute("aria-pressed", "true");
-    await expect.poll(() => allMuted(ada)).not.toContain(false);
+    await join(ben, `${baseURL}/r/${id}`, "Ben");
+    const benSeatOnAda = ada.getByTestId("seat").filter({ hasText: "Ben" });
+    const adaSeatOnBen = ben.getByTestId("seat").filter({ hasText: "Ada" });
+    await expect.poll(() => voices(ada)).toEqual([true]);
+    expect((await players(ada))["cue/"]).toBe(true);
     await expect(adaSeatOnBen).toContainText("Deafened");
     // Ben's volume slider for Ada's voice is untouched; Ada's own slider for Ben keeps its level too.
     await expect(benSeatOnAda.locator('input[type="range"]')).toHaveValue("100");
 
-    // D brings her back, with the mic as it was before.
-    await ada.locator("body").press("d");
+    // D brings her back, with the mic as it was before. Holding it down toggles only once.
+    await ada.keyboard.down("d");
+    await ada.waitForTimeout(200); // A held key repeats after the page has re-rendered.
+    await ada.keyboard.down("d"); // An auto-repeat keydown (repeat: true).
+    await ada.keyboard.up("d");
     await expect(ada.getByTestId("deafen")).toHaveAttribute("aria-pressed", "false");
     await expect(ada.getByTestId("mute")).toHaveAttribute("aria-pressed", "false");
-    await expect.poll(() => allMuted(ada)).not.toContain(true);
+    await expect.poll(() => voices(ada)).toEqual([false]);
     await expect(adaSeatOnBen).not.toContainText("Deafened");
 
     // Ben shares at "Text and code", then switches to "Motion and games" mid-share.
@@ -66,7 +69,15 @@ test("deafen silences the room and shows on your seat; quality changes without r
     await expect(ada.getByTestId("stage")).toContainText("Motion and games");
     expect(await streamId()).toBe(before);
     await expect(ada.locator(".toast")).toHaveCount(0);
-    // The sender's video cap follows the new preset: 12 Mbps.
+    // Stopping the share with the quality menu open doesn't leave a share menu open behind it.
+    await ben.getByTestId("share-quality").click();
+    await expect(ben.getByRole("menu", { name: "Share quality" })).toBeVisible();
+    await ben.getByTestId("stop-share").click();
+    await expect(ben.getByRole("menu")).toHaveCount(0);
+    await ben.getByTestId("share").click();
+    await ben.getByTestId("preset-motion").click();
+    await expect(ada.getByTestId("stage")).toContainText("Motion and games");
+    // The sender's video cap follows the preset: 12 Mbps.
     await expect
       .poll(async () => {
         const all = await ben.evaluate(() => (window as unknown as { __streamroom: { stats(): Promise<PeerStats[]> } }).__streamroom.stats());

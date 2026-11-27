@@ -1029,7 +1029,8 @@ select.input {
   padding-inline: 0.6rem;
 }
 
-.btn-dock.is-off {
+.btn-dock.is-off,
+.btn-dock.is-off:hover:not(:disabled) {
   color: var(--flare);
   background: var(--flare-soft);
   border-color: rgb(239 111 94 / 0.35);
@@ -1091,6 +1092,11 @@ select.input {
 .menu-item:focus-visible,
 .menu-item[role="menuitemradio"][aria-checked="true"] {
   background: var(--velvet-hi);
+}
+
+/* The choice in use stays marked while another row is hovered. */
+.menu-item[role="menuitemradio"][aria-checked="true"] .menu-item-title {
+  color: var(--tungsten);
 }
 
 /* A switch is a pilot lamp: dark when off, a warm stage light when on. */

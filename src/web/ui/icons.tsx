@@ -139,9 +139,9 @@ export const HeadphonesIcon = (p: P) => (
 );
 export const HeadphonesOffIcon = (p: P) => (
   <Svg {...p}>
-    <path d="M4 15v-3a8 8 0 0 1 13.2-6.1M20 12v3" />
+    <path d="M4 15v-3a8 8 0 0 1 .94-3.76M8.24 4.94A8 8 0 0 1 20 12v3" />
     <rect x="3.5" y="14" width="4.5" height="6.5" rx="1.6" />
-    <rect x="16" y="14" width="4.5" height="6.5" rx="1.6" />
+    <path d="M17.6 14h1.3a1.6 1.6 0 0 1 1.6 1.6v2.2" />
     <path d="M3.5 3.5l17 17" />
   </Svg>
 );

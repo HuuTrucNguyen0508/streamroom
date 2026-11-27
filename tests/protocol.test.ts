@@ -156,6 +156,9 @@ describe("deafened state", () => {
     expect(parse({ deafened: false })).toEqual(state);
     expect(parse({})).toEqual(state);
   });
+  it("reads deafened without muted as not deafened", () => {
+    expect(parse({ muted: false, deafened: true })).toEqual({ ...state, muted: false });
+  });
   it("rejects a deafened that isn't a boolean", () => {
     expect(parse({ deafened: "yes" })).toBeNull();
   });
