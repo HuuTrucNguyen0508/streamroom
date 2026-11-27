@@ -319,6 +319,7 @@ it("applies quality picks in order, so a quick change back sticks", async () => 
   expect(call.view.self.share?.preset).toBe("text");
   expect(video.contentHint).toBe("detail");
 });
+
 it("drops a queued quality pick when its share was replaced meanwhile", async () => {
   vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
   const call = setup();
@@ -340,9 +341,11 @@ it("drops a queued quality pick when its share was replaced meanwhile", async ()
   const second = track("v2");
   capture.resolve!(screen("s2", second));
   await sharing;
-  pending.shift()!();
+  // Let every constraint change finish, so a wrongly applied pick fails the checks below, not a timeout.
+  const settle = setInterval(() => pending.splice(0).forEach((done) => done()), 1);
   await toMotion;
   await backToText;
+  clearInterval(settle);
   expect(call.view.self.share).toMatchObject({ streamId: "s2", preset: "motion" });
   expect(second.applyConstraints).not.toHaveBeenCalled();
 });

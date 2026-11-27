@@ -53,6 +53,8 @@ test("deafen silences the room and shows on your seat; quality changes without r
     await expect(ada.getByTestId("deafen")).toHaveAttribute("aria-pressed", "false");
     await ada.keyboard.down("d"); // An auto-repeat keydown (repeat: true).
     await ada.keyboard.up("d");
+    // Give a wrongly handled repeat time to show: a rendered frame later, still not deafened.
+    await ada.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 100))));
     await expect(ada.getByTestId("deafen")).toHaveAttribute("aria-pressed", "false");
     await expect(ada.getByTestId("mute")).toHaveAttribute("aria-pressed", "false");
     await expect.poll(() => voices(ada)).toEqual([false]);
