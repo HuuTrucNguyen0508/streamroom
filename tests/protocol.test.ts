@@ -144,3 +144,22 @@ it("preserves emoji sequences and Persian joining characters", () => {
   }
   expect(cleanFileName("invoice.pdf" + "⠀".repeat(200) + ".exe")).toBe("invoice.pdf.exe");
 });
+
+describe("deafened state", () => {
+  const state = { muted: true, hasMic: true, share: null };
+  const parse = (extra: object) => {
+    const msg = parseClientMessage(JSON.stringify({ t: "state", state: { ...state, ...extra } }));
+    return msg?.t === "state" ? msg.state : null;
+  };
+  it("passes deafened through, and leaves it out when false or missing", () => {
+    expect(parse({ deafened: true })).toEqual({ ...state, deafened: true });
+    expect(parse({ deafened: false })).toEqual(state);
+    expect(parse({})).toEqual(state);
+  });
+  it("reads deafened without muted as not deafened", () => {
+    expect(parse({ muted: false, deafened: true })).toEqual({ ...state, muted: false });
+  });
+  it("rejects a deafened that isn't a boolean", () => {
+    expect(parse({ deafened: "yes" })).toBeNull();
+  });
+});

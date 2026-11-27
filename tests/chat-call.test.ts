@@ -9,7 +9,7 @@ vi.mock("../src/web/rtc/signaling.ts", () => ({ Signaling: class {
   send(msg: ClientMessage) { signal.sent.push(msg); }
   close() {}
 } }));
-vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { stop() {} setVolume() {} play() {} close() {} meter() { return { level: () => 0, dispose() {} }; } } }));
+vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { deafened = false; setDeafened(on: boolean) { this.deafened = on; } stop() {} setVolume() {} play() {} close() {} meter() { return { level: () => 0, dispose() {} }; } } }));
 const cues = vi.hoisted(() => [] as string[]);
 vi.mock("../src/web/rtc/cues.ts", () => ({ Cues: class { prepare() {} play(cue: string) { cues.push(cue); } } }));
 const capture = vi.hoisted(() => ({ resolve: null as ((s: MediaStream) => void) | null, asked: [] as (string | null)[] }));
@@ -235,4 +235,117 @@ it("applies mic picks in the order they were made, so the last pick stays", asyn
   await second;
   expect(call.view.micDeviceId).toBe("B");
   expect(call.view.self.hasMic).toBe(true);
+});
+it("counts chat sent while we were reconnecting, even when we'd read everything before", () => {
+  vi.useFakeTimers();
+  const call = setup();
+  const friend = "friend0001" as MemberId;
+  const seen = {seq:1,from:friend,name:"Friend",at:1,body:{kind:"text" as const,text:"before"}};
+  signal.events!.message({t:"chat",entry:seen});
+  call.setChatOpen(true);
+  call.setChatOpen(false);
+  expect(call.view.unread).toBe(0);
+  cues.length = 0;
+  vi.advanceTimersByTime(2000);
+  const missed = [2, 3].map((seq) => ({...seen, seq, at: seq, body:{kind:"text" as const,text:`missed ${seq}`}}));
+  signal.events!.drop();
+  signal.events!.message({t:"joined",you:"sender0002" as MemberId,resume:"token",chat:[seen, ...missed],room:{hostId:friend,locked:false,members:[]}});
+  expect(call.view.unread).toBe(2);
+  expect(cues).toEqual(["chat"]);
+  // A live line right after the rejoin belongs to the same burst: no second tone.
+  signal.events!.message({t:"chat",entry:{...seen, seq: 4, at: 4, body:{kind:"text",text:"live"}}});
+  expect(cues).toEqual(["chat"]);
+  // A room that emptied and started over reuses seq 1, under a new member id.
+  signal.events!.message({t:"joined",you:"sender0003" as MemberId,resume:"token",chat:[{...seen, from:"friend0002" as MemberId, at: 9}],room:{hostId:friend,locked:false,members:[]}});
+  expect(call.view.unread).toBe(1);
+});
+it("deafens: mutes the mic and the room, then restores the mic as it was", () => {
+  const call = setup();
+  const audio = (call as unknown as { audio: { deafened: boolean } }).audio;
+  const lastState = () => (signal.sent.filter((m) => m.t === "state").at(-1) as { state: { muted: boolean; deafened?: boolean } }).state;
+  call.setDeafened(true);
+  expect(call.view.self).toMatchObject({ muted: true, deafened: true });
+  expect(lastState()).toMatchObject({ muted: true, deafened: true });
+  expect(audio.deafened).toBe(true);
+  call.setDeafened(false);
+  expect(call.view.self).toMatchObject({ muted: false, deafened: false });
+  expect(audio.deafened).toBe(false);
+  // Muted before deafening stays muted after.
+  call.setMuted(true);
+  call.setDeafened(true);
+  call.setDeafened(false);
+  expect(call.view.self.muted).toBe(true);
+  // Unmuting while deafened brings the room back too.
+  call.setDeafened(true);
+  call.setMuted(false);
+  expect(call.view.self).toMatchObject({ muted: false, deafened: false });
+  expect(audio.deafened).toBe(false);
+});
+it("changes the share's quality without stopping it", async () => {
+  vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+  const call = setup();
+  const video = { kind: "video", contentHint: "", stop() {}, addEventListener() {}, getSettings: () => ({}), applyConstraints: vi.fn(async () => undefined) };
+  const stream = { id: "screen1", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video], addTrack() {}, removeTrack() {} } as unknown as MediaStream;
+  const sharing = call.startShare("text");
+  await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+  capture.resolve!(stream);
+  await sharing;
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "text" });
+  await call.setSharePreset("motion");
+  expect(video.applyConstraints).toHaveBeenCalledWith({ width: { max: 2560 }, height: { max: 1440 }, frameRate: { ideal: 60, max: 60 } });
+  expect(video.contentHint).toBe("motion");
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "motion" });
+  expect(call.view.localScreen).toBe(stream);
+});
+it("applies quality picks in order, so a quick change back sticks", async () => {
+  vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+  const call = setup();
+  const pending: (() => void)[] = [];
+  const video = { kind: "video", contentHint: "", stop() {}, addEventListener() {}, getSettings: () => ({}), applyConstraints: vi.fn(() => new Promise<void>((done) => pending.push(done))) };
+  const stream = { id: "screen2", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video], addTrack() {}, removeTrack() {} } as unknown as MediaStream;
+  const sharing = call.startShare("text");
+  await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+  capture.resolve!(stream);
+  await sharing;
+  const toMotion = call.setSharePreset("motion");
+  const backToText = call.setSharePreset("text");
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  pending.shift()!();
+  await toMotion;
+  expect(call.view.self.share?.preset).toBe("motion");
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  pending.shift()!();
+  await backToText;
+  expect(call.view.self.share?.preset).toBe("text");
+  expect(video.contentHint).toBe("detail");
+});
+
+it("drops a queued quality pick when its share was replaced meanwhile", async () => {
+  vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+  const call = setup();
+  const pending: (() => void)[] = [];
+  const track = (id: string) => ({ kind: "video", contentHint: "", stop() {}, addEventListener() {}, getSettings: () => ({}), applyConstraints: vi.fn(() => new Promise<void>((done) => pending.push(done))), id });
+  const screen = (id: string, video: ReturnType<typeof track>) => ({ id, getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video], addTrack() {}, removeTrack() {} }) as unknown as MediaStream;
+  const first = track("v1");
+  let sharing = call.startShare("text");
+  await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+  capture.resolve!(screen("s1", first));
+  await sharing;
+  const toMotion = call.setSharePreset("motion");
+  const backToText = call.setSharePreset("text"); // Queued behind the first, on share s1.
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  // A new share at Motion starts before the first change finishes.
+  capture.resolve = null;
+  sharing = call.startShare("motion");
+  await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+  const second = track("v2");
+  capture.resolve!(screen("s2", second));
+  await sharing;
+  // Let every constraint change finish, so a wrongly applied pick fails the checks below, not a timeout.
+  const settle = setInterval(() => pending.splice(0).forEach((done) => done()), 1);
+  await toMotion;
+  await backToText;
+  clearInterval(settle);
+  expect(call.view.self.share).toMatchObject({ streamId: "s2", preset: "motion" });
+  expect(second.applyConstraints).not.toHaveBeenCalled();
 });

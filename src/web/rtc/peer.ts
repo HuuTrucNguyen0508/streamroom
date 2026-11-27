@@ -182,6 +182,12 @@ export class PeerLink {
     return transceiver;
   }
 
+  /** Change how a track is sent (a new share preset) without renegotiating. */
+  setSendOptions(transceiver: RTCRtpTransceiver, options: SendOptions): void {
+    for (const entry of this.outgoing) if (entry.transceiver === transceiver) entry.options = options;
+    void this.applySendParameters();
+  }
+
   /** Stop sending a track for good. Triggers renegotiation; the m-line is recycled later. */
   removeTrack(transceiver: RTCRtpTransceiver): void {
     for (const entry of this.outgoing) if (entry.transceiver === transceiver) this.outgoing.delete(entry);
@@ -193,8 +199,19 @@ export class PeerLink {
     }
   }
 
-  /** Make sure bitrate, framerate and degradation preference stick (some browsers reset them on negotiation). */
-  private async applySendParameters(): Promise<void> {
+  private sendParams: Promise<void> = Promise.resolve();
+  /**
+   * Make sure bitrate, framerate and degradation preference stick (some browsers reset them on
+   * negotiation). One update at a time per link: overlapping getParameters/setParameters on a
+   * sender reject, which would leave the old bitrate in place. Each run reads the options fresh.
+   */
+  private applySendParameters(): Promise<void> {
+    this.sendParams = this.sendParams.then(() => this.applySendParametersNow(), () => this.applySendParametersNow());
+    return this.sendParams;
+  }
+
+  private async applySendParametersNow(): Promise<void> {
+    if (this.closed) return;
     for (const { transceiver, options } of this.outgoing) {
       const sender = transceiver.sender;
       if (!sender.track || transceiver.currentDirection === "stopped") continue;

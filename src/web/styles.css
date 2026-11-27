@@ -1035,6 +1035,13 @@ select.input {
   border-color: rgb(239 111 94 / 0.35);
 }
 
+/* Hover deepens the tint instead of dropping it, so a muted or deafened button still reads as off. */
+.btn-dock.is-off:hover:not(:disabled) {
+  color: var(--flare);
+  background: rgb(239 111 94 / 0.26);
+  border-color: rgb(239 111 94 / 0.5);
+}
+
 .btn-dock.is-live {
   color: var(--ink);
   background: var(--tungsten);
@@ -1091,6 +1098,11 @@ select.input {
 .menu-item:focus-visible,
 .menu-item[role="menuitemradio"][aria-checked="true"] {
   background: var(--velvet-hi);
+}
+
+/* The choice in use stays marked while another row is hovered. */
+.menu-item[role="menuitemradio"][aria-checked="true"] .menu-item-title {
+  color: var(--tungsten);
 }
 
 /* A switch is a pilot lamp: dark when off, a warm stage light when on. */

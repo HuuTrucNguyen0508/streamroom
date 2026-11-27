@@ -80,6 +80,8 @@ export interface MemberState {
   hasMic: boolean;
   /** MediaStream id of the member's screen share (matches the remote stream id), or null. */
   share: { streamId: string; preset: PresetId; hasAudio: boolean } | null;
+  /** Hears nothing from the room (and is muted). Absent from older clients, which means false. */
+  deafened?: boolean;
 }
 
 export interface MemberInfo {
@@ -217,7 +219,7 @@ export function parseChatBody(v: unknown): ChatBody | null {
 function parseState(v: unknown): MemberState | null {
   if (!isObject(v)) return null;
   // Older clients also send `music`; extra fields are ignored.
-  const { muted, hasMic, share } = v;
+  const { muted, hasMic, share, deafened } = v;
   if (typeof muted !== "boolean" || typeof hasMic !== "boolean") return null;
   let parsedShare: MemberState["share"] = null;
   if (share !== null && share !== undefined) {
@@ -228,7 +230,9 @@ function parseState(v: unknown): MemberState | null {
     if (typeof hasAudio !== "boolean") return null;
     parsedShare = { streamId, preset: preset as PresetId, hasAudio };
   }
-  return { muted, hasMic, share: parsedShare };
+  if (deafened !== undefined && typeof deafened !== "boolean") return null;
+  // Deafened always means muted too; a state claiming otherwise is read as not deafened.
+  return { muted, hasMic, share: parsedShare, ...(deafened === true && muted ? { deafened: true } : {}) };
 }
 
 const DESCRIPTION_TYPES = new Set(["offer", "answer", "rollback", "pranswer"]);

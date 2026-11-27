@@ -14,6 +14,8 @@ import {
   EraserIcon,
   ExpandIcon,
   GaugeIcon,
+  HeadphonesIcon,
+  HeadphonesOffIcon,
   LeaveIcon,
   LinkIcon,
   LockIcon,
@@ -52,14 +54,17 @@ function sharesOf(view: CallView): Share[] {
 export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const [stageId, setStageId] = useState<Share["id"] | null>(null);
   const [showStats, setShowStats] = useState(false);
-  const [menu, setMenu] = useState<"share" | "mic" | null>(null);
+  const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const focusChatInput = useRef(true);
   const callRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
-  const closeChat = () => { setChatOpen(false); requestAnimationFrame(() => chatToggle.current?.focus()); };
+  // Focus goes back to the toggle on the next frame, unless the chat opened again by then (a paste).
+  const closeChat = () => { setChatOpen(false); requestAnimationFrame(() => { if (!chatOpenNow.current) chatToggle.current?.focus(); }); };
   const [chatOpen, setChatOpen] = useState(false);
+  const chatOpenNow = useRef(chatOpen);
+  chatOpenNow.current = chatOpen;
   // Coming back to this tab is the moment someone has just started Streamroom Glass.
   useEffect(() => {
     const retry = () => {
@@ -152,6 +157,9 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     document.title = view.unread > 0 ? `(${view.unread}) ${base}` : base;
   }, [view.unread, room.name]);
   useEffect(() => () => { document.title = "Streamroom"; }, []);
+  // The quality menu belongs to a running share; it closes when the share ends.
+  const sharing = view.self.share !== null;
+  useEffect(() => { if (!sharing) setMenu((m) => (m === "share-quality" ? null : m)); }, [sharing]);
   // Coming back to the tab with the chat open counts as reading it.
   useEffect(() => {
     if (!chatOpen) return;
@@ -187,12 +195,15 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       const t = e.target;
       const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || (t instanceof HTMLElement && t.isContentEditable);
       if (typing || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      // A held key repeats: toggle once per press, or holding D would deafen and undeafen.
+      if (e.repeat) return;
       if (e.key.toLowerCase() === "m" && view.self.hasMic) call.setMuted(!view.self.muted);
+      if (e.key.toLowerCase() === "d") call.setDeafened(!view.self.deafened);
       if (e.key === "Escape") setMenu(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [call, view.self.hasMic, view.self.muted]);
+  }, [call, view.self.hasMic, view.self.muted, view.self.deafened]);
 
   // Pasting files anywhere on the call stages them in the chat, except into another text field.
   useEffect(() => {
@@ -328,6 +339,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
             you
             host={view.isHost}
             muted={view.self.muted || !view.self.hasMic}
+            deafened={view.self.deafened === true}
             sharing={view.self.share !== null}
             level={() => call.levelOf("self")}
           />
@@ -337,6 +349,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               name={m.name}
               host={m.id === view.hostId}
               muted={m.state.muted || !m.state.hasMic}
+              deafened={m.state.deafened === true}
               sharing={m.state.share !== null}
               connection={m.connection}
               level={() => call.levelOf(m.id)}
@@ -386,14 +399,40 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               void run(call.setSpeaker(id), "Couldn't play the call on that device. Choose another one.");
             }}
           />
+          <button
+            class={`btn btn-dock btn-icon${view.self.deafened ? " is-off" : ""}`}
+            aria-pressed={view.self.deafened === true}
+            aria-label="Deafen"
+            title={view.self.deafened ? "Hear the room again (D)" : "Deafen: hear nothing and mute your mic (D)"}
+            data-testid="deafen"
+            onClick={() => call.setDeafened(!view.self.deafened)}
+          >
+            {view.self.deafened ? <HeadphonesOffIcon /> : <HeadphonesIcon />}
+          </button>
         </div>
 
         <div class="dock-group">
           {view.self.share ? (
-            <button class="btn btn-dock is-live" data-testid="stop-share" onClick={() => call.stopShare()}>
-              <StopScreenIcon />
-              <span class="label">Stop sharing</span>
-            </button>
+            <>
+              <button class="btn btn-dock is-live" data-testid="stop-share" onClick={() => call.stopShare()}>
+                <StopScreenIcon />
+                <span class="label">Stop sharing</span>
+              </button>
+              <div class="menu-anchor">
+                <button class="btn btn-dock btn-icon" aria-expanded={menu === "share-quality"} aria-label="Change share quality" title="Change share quality" data-testid="share-quality" onClick={() => setMenu(menu === "share-quality" ? null : "share-quality")}>
+                  <ChevronIcon />
+                </button>
+                {menu === "share-quality" && (
+                  <PresetMenu
+                    current={view.self.share.preset}
+                    onPick={(id) => {
+                      setMenu(null);
+                      void run(call.setSharePreset(id), "Couldn't change the quality. Stop sharing and share again to pick another.");
+                    }}
+                  />
+                )}
+              </div>
+            </>
           ) : (
             <div class="menu-anchor">
               <button class="btn btn-dock" aria-expanded={menu === "share"} data-testid="share" onClick={() => setMenu(menu === "share" ? null : "share")}>
@@ -401,25 +440,13 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
                 <span class="label">Share screen</span>
               </button>
               {menu === "share" && (
-                <div class="menu" role="menu" aria-label="Share quality">
-                  {PRESET_IDS.map((id) => (
-                    <button
-                      key={id}
-                      role="menuitem"
-                      class="menu-item"
-                      data-testid={`preset-${id}`}
-                      onClick={() => {
-                        setMenu(null);
-                        void run(call.startShare(id), "Screen sharing didn't start. Your browser may not support it here.");
-                      }}
-                    >
-                      <span class="menu-item-title">{PRESETS[id].label}</span>
-                      <span class="menu-item-hint">
-                        {PRESETS[id].hint}, {PRESETS[id].maxBitrate / 1_000_000} Mbps per viewer
-                      </span>
-                    </button>
-                  ))}
-                </div>
+                <PresetMenu
+                  current={null}
+                  onPick={(id) => {
+                    setMenu(null);
+                    void run(call.startShare(id), "Screen sharing didn't start. Your browser may not support it here.");
+                  }}
+                />
               )}
             </div>
           )}
@@ -613,11 +640,35 @@ function Video({ stream, videoRef }: { stream: MediaStream; videoRef?: { current
   return <video ref={ref} class="stage-video" autoplay playsInline muted />;
 }
 
+/** The share presets. While sharing, the current one is checked and picking another switches live. */
+function PresetMenu({ current, onPick }: { current: PresetId | null; onPick: (id: PresetId) => void }) {
+  return (
+    <div class="menu" role="menu" aria-label="Share quality">
+      {PRESET_IDS.map((id) => (
+        <button
+          key={id}
+          role={current === null ? "menuitem" : "menuitemradio"}
+          aria-checked={current === null ? undefined : id === current}
+          class="menu-item"
+          data-testid={`preset-${id}`}
+          onClick={() => onPick(id)}
+        >
+          <span class="menu-item-title">{PRESETS[id].label}</span>
+          <span class="menu-item-hint">
+            {PRESETS[id].hint}, {PRESETS[id].maxBitrate / 1_000_000} Mbps per viewer
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 interface SeatProps {
   name: string;
   you?: boolean;
   host: boolean;
   muted: boolean;
+  deafened: boolean;
   sharing: boolean;
   connection?: RTCPeerConnectionState | "new";
   level: () => number;
@@ -625,7 +676,7 @@ interface SeatProps {
   onVolume?: (v: number) => void;
 }
 
-function Seat({ name, you, host, muted, sharing, connection, level, volume, onVolume }: SeatProps) {
+function Seat({ name, you, host, muted, deafened, sharing, connection, level, volume, onVolume }: SeatProps) {
   const ref = useLevel<HTMLLIElement>(level);
   const pending = connection !== undefined && connection !== "connected";
   return (
@@ -634,7 +685,7 @@ function Seat({ name, you, host, muted, sharing, connection, level, volume, onVo
         {initials(name)}
         {muted && (
           <span class="seat-muted">
-            <MicOffIcon width={14} height={14} />
+            {deafened ? <HeadphonesOffIcon width={14} height={14} /> : <MicOffIcon width={14} height={14} />}
           </span>
         )}
       </div>
@@ -644,7 +695,7 @@ function Seat({ name, you, host, muted, sharing, connection, level, volume, onVo
           {you && <span class="seat-you"> (you)</span>}
         </div>
         <div class="seat-meta">
-          {[host && "Host", sharing && "Sharing", muted && "Muted", pending && (connection === "failed" ? "Reconnecting" : "Connecting")]
+          {[host && "Host", sharing && "Sharing", deafened ? "Deafened" : muted && "Muted", pending && (connection === "failed" ? "Reconnecting" : "Connecting")]
             .filter(Boolean)
             .join(", ") || "\u00a0"}
         </div>
