@@ -85,9 +85,17 @@ Each sharer uploads a separate copy to each viewer, even through TURN. Allow ext
 
 Voice uses Opus with the browser's echo cancellation and noise suppression. Screen-share audio is sent in stereo with no voice processing.
 
+## In the call
+
+Each friend's seat has a slider for their voice. When a friend shares a screen with sound, the share's caption has its own volume and mute, so you can turn a loud game down and still hear them talk. Both volumes are remembered by the friend's name in this browser, across reconnects and later calls.
+
+The newest share takes the stage until you choose one yourself: pick its tab, draw on it, open it in fullscreen, or pop it out. After that, a friend who starts sharing gets a lit tab and a short note instead of taking over your screen. **Pop out** puts the share in a floating picture-in-picture window, so you can keep watching while you use another app.
+
+**Room sounds** plays a soft tone when a friend arrives or leaves, and for chat you haven't seen. A friend whose connection blips and comes straight back makes no sound. Turn it off in the menu next to Mute. The tab title shows how many chat messages you haven't read. Tones are skipped while you share system audio, so friends don't hear them. If the room is deleted or expires while you're reconnecting, the call says the room has ended instead of retrying forever.
+
 ## Chat and files
 
-Open **Chat** in the call controls to message the room. Messages travel over the signaling connection. People who join later see the recent history: the newest 100 messages, up to 256 KiB. Each person can send 10 messages in a burst, then one per second. History lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts.
+Open **Chat** in the call controls to message the room. Web links (http and https) in messages open in a new tab. Messages travel over the signaling connection. People who join later see the recent history: the newest 100 messages, up to 256 KiB. Each person can send 10 messages in a burst, then one per second. History lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts.
 
 Attach files with the paperclip, or drop them anywhere on the call. A file never touches the server. The chat shows its name and size, and each friend who chooses **Download** receives it directly from the sender's browser over the call's peer connection. The receiver checks the whole file against the sender's SHA-256 before offering **Save**. If the receiver's connection to the room drops, the download pauses and continues from where it stopped once the call reconnects.
 

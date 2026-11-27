@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { RoomId, RoomPeek } from "../../shared/protocol.ts";
+import { readResume } from "../rtc/call.ts";
 import { getMic, listMics } from "../rtc/media.ts";
 import { Notice } from "./App.tsx";
 import { MicIcon } from "./icons.tsx";
@@ -110,7 +111,8 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
 
   if (missing) return <Notice title="This room doesn't exist or has expired." body="Ask your friend for a fresh invite, or start a room of your own."><a class="btn btn-primary" href="/">Start a new room</a></Notice>;
 
-  const full = peek !== null && peek.members >= peek.max;
+  // A reload after a dropped connection still holds a seat the server gives back on resume.
+  const full = peek !== null && peek.members >= peek.max && readResume(roomId) === null;
   if (full) {
     return (
       <Notice title="This room is full." body="Every seat is taken. Ask someone inside to make space, or start a room of your own.">

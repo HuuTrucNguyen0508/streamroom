@@ -7,11 +7,20 @@ vi.mock("../src/web/rtc/signaling.ts", () => ({ Signaling: class {
   open = true;
   constructor(_: string, events: SignalingEvents) { signal.events = events; }
   send(msg: ClientMessage) { signal.sent.push(msg); }
+  close() {}
 } }));
-vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class {} }));
+vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { stop() {} setVolume() {} play() {} close() {} } }));
+const cues = vi.hoisted(() => [] as string[]);
+vi.mock("../src/web/rtc/cues.ts", () => ({ Cues: class { play(cue: string) { cues.push(cue); } } }));
+const capture = vi.hoisted(() => ({ resolve: null as ((s: MediaStream) => void) | null }));
+vi.mock("../src/web/rtc/media.ts", async (real) => ({
+  ...(await real<typeof import("../src/web/rtc/media.ts")>()),
+  getMic: () => new Promise<MediaStream>((resolve) => { capture.resolve = resolve; }),
+  getScreen: () => new Promise<MediaStream>((resolve) => { capture.resolve = resolve; }),
+}));
 const member = "sender0001" as MemberId;
 const meta: FileMeta = { id: "AAAAAAAAAAAAAAAA" as FileId, name:"f.bin",size:64,mime:"" };
-beforeEach(() => { vi.stubGlobal("location", {protocol:"http:",host:"localhost"}); signal.sent = []; });
+beforeEach(() => { vi.stubGlobal("location", {protocol:"http:",host:"localhost"}); signal.sent = []; cues.length = 0; });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 function setup() {
   const call = new Call("AAAAAAAAAAAAAAAAAAAAAA" as RoomId, {relayOnly:false});
@@ -113,4 +122,41 @@ it("confirms the first message in a rebuilt room even when a kept file card has 
   const sent = call.sendChat("hi");
   signal.events!.message({t:"chat",entry:{seq:1,from:"sender0002" as MemberId,name:"Sender",at:2,body:{kind:"text",text:"hi"}}});
   expect(await Promise.race([sent, new Promise((r) => setTimeout(() => r("pending"), 20))])).toBe(true);
+});
+it("keeps a pending message when the error answers a lock request", async () => {
+  const call = setup();
+  const sent = call.sendChat("still on its way");
+  signal.events!.message({t:"error",code:"not_host",message:"Only the host can lock the room."});
+  signal.events!.message({t:"chat",entry:{seq:1,from:member,name:"Sender",at:1,body:{kind:"text",text:"still on its way"}}});
+  expect(await sent).toBe(true);
+});
+it("chimes when a friend arrives or leaves, and stays quiet when they blip back", async () => {
+  vi.useFakeTimers();
+  setup();
+  const friend = (id: string) => ({ id: id as MemberId, name: "Dana", state: { muted: false, hasMic: false, share: null } });
+  vi.stubGlobal("RTCPeerConnection", class { addEventListener() {} createDataChannel() { return { addEventListener() {} }; } close() {} getTransceivers() { return []; } });
+  signal.events!.message({t:"member-joined",member:friend("friend0001")});
+  expect(cues).toEqual(["join"]);
+  // A blip: left, then back under a new id moments later.
+  signal.events!.message({t:"member-left",id:"friend0001" as MemberId});
+  signal.events!.message({t:"member-joined",member:friend("friend0002")});
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(cues).toEqual(["join"]);
+  signal.events!.message({t:"member-left",id:"friend0002" as MemberId});
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(cues).toEqual(["join"]);
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(cues).toEqual(["join", "leave"]);
+});
+it.each(["mic", "screen"] as const)("stops a %s that finishes opening after you left", async (kind) => {
+  vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+  const call = setup();
+  const opening = kind === "mic" ? call.enableMic() : call.startShare("text");
+  call.leave();
+  const track = { stop: vi.fn(), kind: kind === "mic" ? "audio" : "video" };
+  capture.resolve!({ getTracks: () => [track], getAudioTracks: () => [], getVideoTracks: () => [] } as unknown as MediaStream);
+  await opening;
+  expect(track.stop).toHaveBeenCalled();
+  expect(call.view.localScreen).toBeNull();
+  expect(call.view.self.hasMic).toBe(false);
 });

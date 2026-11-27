@@ -35,7 +35,7 @@ export class SignalingSession {
         if (result.ok) return result.effects;
         return [...result.effects, { kind: "send", to: this.conn, msg: {
           t: "error", code: result.error,
-          message: result.error === "full" ? "This room already has 3 people." : "The host locked this room.",
+          message: result.error === "full" ? "Every seat in this room is taken." : "The host locked this room.",
         } }];
       }
       case "signal": return this.rooms.signal(this.conn, msg.to, msg.data);

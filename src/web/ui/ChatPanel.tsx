@@ -6,6 +6,7 @@ import { downloadKey, type IncomingView, type SendView } from "../rtc/transfers.
 import { initials } from "./hooks.ts";
 import { AttachIcon, CloseIcon, DownloadIcon, SendIcon } from "./icons.tsx";
 import { usePreviewUrl } from "./preview.ts";
+import { linkify } from "./linkify.ts";
 
 /** A file picked, pasted or dropped, waiting in the composer until Send. */
 export interface Staged {
@@ -163,7 +164,9 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
                 {g.entries.map((e) =>
                   e.body.kind === "text" ? (
                     <p key={e.seq} class="chat-text" data-testid="chat-message">
-                      {e.body.text}
+                      {linkify(e.body.text).map((run, i) =>
+                        run.href ? <a key={i} class="chat-link" href={run.href} target="_blank" rel="noopener noreferrer">{run.text}</a> : run.text,
+                      )}
                     </p>
                   ) : (
                     <FileCard key={e.seq} call={call} view={view} entry={e} file={e.body.file} own={own} onView={setViewing} />

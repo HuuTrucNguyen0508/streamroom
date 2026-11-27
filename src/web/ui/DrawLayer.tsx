@@ -152,7 +152,10 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit }:
       draw.send({ t: "up", s: share });
     };
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") onExit();
+      // Chat and menus handle their own Escape first and mark it handled.
+      if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
+      ev.preventDefault();
+      onExit();
     };
 
     canvas.addEventListener("pointerdown", onDown);
