@@ -727,11 +727,15 @@ select.input {
   align-items: center;
   gap: 0.6rem;
   padding: 0.2rem 0.3rem 0.2rem 0.85rem;
-  border-radius: 999px;
+  /* A pill on one row; still clean corners when the controls wrap to two. */
+  border-radius: 1.1rem;
   background: rgb(21 19 42 / 0.82);
   backdrop-filter: blur(8px);
   font-size: 0.875rem;
   font-weight: 600;
+  /* Narrow stages wrap the controls instead of pushing them out of reach. */
+  max-width: calc(100% - 1.5rem);
+  flex-wrap: wrap;
 }
 
 .stage-preset {
@@ -762,6 +766,35 @@ select.input {
 .switcher-tab[aria-selected="true"] {
   background: var(--tungsten);
   color: var(--ink);
+}
+
+/* A share that started while you watched another: a small lamp until you look at it. */
+.switcher-tab.is-unseen::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 0.45rem;
+  vertical-align: 0.15em;
+  border-radius: 50%;
+  background: var(--tungsten);
+  box-shadow: 0 0 6px var(--tungsten);
+}
+
+.share-volume {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+
+.share-volume input {
+  width: 84px;
+  accent-color: var(--tungsten);
+}
+
+/* Muted reads as flare, like the mic and the seat badge; tungsten means live. */
+.share-volume .btn[aria-pressed="true"] {
+  color: var(--flare);
 }
 
 .empty-stage {
@@ -1401,6 +1434,23 @@ select.input {
   overflow-wrap: anywhere;
 }
 
+.chat-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--dust);
+  text-underline-offset: 0.15em;
+}
+
+.chat-link:hover {
+  text-decoration-color: var(--tungsten);
+}
+
+.chat-link:focus-visible {
+  outline: 2px solid var(--tungsten);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
 .chat-compose {
   display: flex;
   align-items: flex-end;
@@ -1745,3 +1795,6 @@ button.file-preview {
 .file-stem { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-extension { flex: none; }
 @media (max-width: 900px) { .chat { height: 100dvh; } }
+
+/* On a phone the caption's slider gets shorter, but stays. */
+@media (max-width: 640px) { .share-volume input { width: 56px; } }

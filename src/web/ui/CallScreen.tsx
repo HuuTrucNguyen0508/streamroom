@@ -19,7 +19,10 @@ import {
   MicIcon,
   MicOffIcon,
   PenIcon,
+  PopOutIcon,
   ScreenIcon,
+  SpeakerIcon,
+  SpeakerOffIcon,
   StopScreenIcon,
   UnlockIcon,
 } from "./icons.tsx";
@@ -33,11 +36,14 @@ interface Share {
   name: string;
   stream: MediaStream | null;
   preset: PresetId;
+  hasAudio: boolean;
+  /** How loud the share's sound plays here; your own share doesn't play. */
+  volume: number;
 }
 
 function sharesOf(view: CallView): Share[] {
-  const remote = view.members.flatMap((m) => (m.state.share ? [{ id: m.id, name: m.name, stream: m.screen, preset: m.state.share.preset }] : []));
-  const own = view.localScreen && view.self.share ? [{ id: "self" as const, name: "You", stream: view.localScreen, preset: view.self.share.preset }] : [];
+  const remote = view.members.flatMap((m) => (m.state.share ? [{ id: m.id, name: m.name, stream: m.screen, preset: m.state.share.preset, hasAudio: m.state.share.hasAudio, volume: m.shareVolume }] : []));
+  const own = view.localScreen && view.self.share ? [{ id: "self" as const, name: "You", stream: view.localScreen, preset: view.self.share.preset, hasAudio: false, volume: 0 }] : [];
   return [...remote, ...own];
 }
 
@@ -85,17 +91,60 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const shares = sharesOf(view);
   const stage = shares.find((s) => s.id === stageId) ?? shares[0] ?? null;
   const seatsTaken = view.members.length + 1;
-  const seatsTotal = useRoomSeats(call.roomId);
+  const room = useRoomInfo(call.roomId);
 
-  // Newest remote share takes the stage when it appears.
+  // Newest remote share takes the stage when it appears, unless you chose the screen you're
+  // watching (picked its tab, drew on it, or popped it out). Then the new one only announces itself.
+  const pinned = useRef(false);
+  const [unseen, setUnseen] = useState<ReadonlySet<Share["id"]>>(new Set());
+  const pickStage = (id: Share["id"]) => {
+    pinned.current = true;
+    setStageId(id);
+    setUnseen((now) => (now.has(id) ? new Set([...now].filter((u) => u !== id)) : now));
+  };
   const shareKey = shares.map((s) => s.id).join(",");
   const prevKey = useRef(shareKey);
+  /** Friends' shares in the order they started; members are listed in join order instead. */
+  const started = useRef<Share["id"][]>(shares.flatMap((s) => (s.id === "self" ? [] : [s.id])));
   useEffect(() => {
     const before = new Set(prevKey.current.split(","));
-    const added = shares.find((s) => !before.has(s.id) && s.id !== "self");
-    if (added) setStageId(added.id);
+    const fresh = shares.filter((s) => !before.has(s.id) && s.id !== "self");
+    const added = fresh[0];
+    started.current = [...started.current.filter((id) => shares.some((s) => s.id === id)), ...fresh.map((s) => s.id)];
+    let next = stageId;
+    if (!shares.some((s) => s.id === stageId)) {
+      // The screen you chose stopped: follow the newest again.
+      pinned.current = false;
+      next = started.current.at(-1) ?? null;
+    }
+    if (added && pinned.current) {
+      setToast(`${added.name} started sharing`);
+      setUnseen((now) => new Set([...now, added.id]));
+    } else if (added) next = added.id;
+    setStageId(next);
     prevKey.current = shareKey;
   }, [shareKey]);
+  // A lamp only marks a share you haven't looked at, so it goes out on stage and when the share ends.
+  useEffect(() => {
+    setUnseen((now) => {
+      const kept = [...now].filter((id) => id !== stage?.id && shares.some((s) => s.id === id));
+      return kept.length === now.size ? now : new Set(kept);
+    });
+  }, [shareKey, stage?.id]);
+
+  // The tab shows unread chat while you're in a game or another window.
+  useEffect(() => {
+    const base = room.name ? `${room.name} · Streamroom` : "Streamroom";
+    document.title = view.unread > 0 ? `(${view.unread}) ${base}` : base;
+  }, [view.unread, room.name]);
+  useEffect(() => () => { document.title = "Streamroom"; }, []);
+  // Coming back to the tab with the chat open counts as reading it.
+  useEffect(() => {
+    if (!chatOpen) return;
+    const seen = () => { if (!document.hidden) call.setChatOpen(true); };
+    document.addEventListener("visibilitychange", seen);
+    return () => document.removeEventListener("visibilitychange", seen);
+  }, [call, chatOpen]);
 
   useEffect(() => call.setChatOpen(chatOpen), [call, chatOpen]);
   useEffect(() => {
@@ -124,7 +173,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       const t = e.target;
       const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || (t instanceof HTMLElement && t.isContentEditable);
       if (typing || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "m" && view.self.hasMic) call.setMuted(!view.self.muted);
+      if (e.key.toLowerCase() === "m" && view.self.hasMic) call.setMuted(!view.self.muted);
       if (e.key === "Escape") setMenu(null);
     };
     window.addEventListener("keydown", onKey);
@@ -200,7 +249,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         <div class="rail-left">
           <span class="wordmark">Streamroom</span>
           <span class="rail-seats" data-testid="seat-count">
-            {seatsTaken} of {seatsTotal} seats
+            {seatsTaken} of {room.seats} seats
           </span>
           {view.locked && (
             <span class="badge" data-testid="locked-badge">
@@ -245,13 +294,15 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
       <main class="floor">
         {stage ? (
-          <Stage share={stage} shares={shares} onPick={setStageId} draw={call.draw} view={view} />
+          <Stage share={stage} shares={shares} unseen={unseen} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} view={view} />
         ) : (
           <div class="empty-stage">
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
             <p class="empty-body">
               {view.members.length === 0
-                ? "Copy the invite link and send it to your friends. The invite stays open for 1 hour after everyone leaves."
+                ? room.permanent
+                  ? "Copy the invite link and send it to your friends. This is a kept room, so the link works until the host deletes it."
+                  : "Copy the invite link and send it to your friends. The invite stays open for 1 hour after everyone leaves."
                 : "Share a screen and it lands here for everyone."}
             </p>
           </div>
@@ -302,24 +353,25 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               <span class="label">Turn on mic</span>
             </button>
           )}
-          {view.self.hasMic && (
-            <AudioMenu
-              open={menu === "mic"}
-              onToggle={() => setMenu(menu === "mic" ? null : "mic")}
-              mic={view.micDeviceId}
-              speaker={view.speakerId}
-              noiseFilter={view.canFilterNoise ? view.noiseFilter : null}
-              onNoiseFilter={(on) => call.setNoiseFilter(on)}
-              onPickMic={(id) => {
-                setMenu(null);
-                void run(call.switchMic(id), "Couldn't switch to that microphone.");
-              }}
-              onPickSpeaker={(id) => {
-                setMenu(null);
-                void run(call.setSpeaker(id), "Couldn't play the call on that device. Choose another one.");
-              }}
-            />
-          )}
+          <AudioMenu
+            open={menu === "mic"}
+            onToggle={() => setMenu(menu === "mic" ? null : "mic")}
+            hasMic={view.self.hasMic}
+            mic={view.micDeviceId}
+            speaker={view.speakerId}
+            noiseFilter={view.canFilterNoise ? view.noiseFilter : null}
+            onNoiseFilter={(on) => call.setNoiseFilter(on)}
+            roomSounds={view.roomSounds}
+            onRoomSounds={(on) => call.setRoomSounds(on)}
+            onPickMic={(id) => {
+              setMenu(null);
+              void run(call.switchMic(id), "Couldn't switch to that microphone.");
+            }}
+            onPickSpeaker={(id) => {
+              setMenu(null);
+              void run(call.setSpeaker(id), "Couldn't play the call on that device. Choose another one.");
+            }}
+          />
         </div>
 
         <div class="dock-group">
@@ -397,15 +449,54 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 interface StageProps {
   share: Share;
   shares: Share[];
+  /** Shares that started while you watched another one. */
+  unseen: ReadonlySet<Share["id"]>;
   onPick: (id: Share["id"]) => void;
+  onShareVolume: (id: MemberId, volume: number) => void;
   draw: Draw;
   view: CallView;
 }
 
-function Stage({ share, shares, onPick, draw, view }: StageProps) {
+const canPopOut = typeof document !== "undefined" && document.pictureInPictureEnabled === true;
+
+function Stage({ share, shares, unseen, onPick, onShareVolume, draw, view }: StageProps) {
   const frameRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [drawing, setDrawing] = useState(false);
+  const [poppedOut, setPoppedOut] = useState(false);
+  const [full, setFull] = useState(false);
+  /** Each friend's screen-sound level from before you muted it. */
+  const unmuteLevels = useRef(new Map<MemberId, number>());
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const sync = () => setPoppedOut(document.pictureInPictureElement === video);
+    sync();
+    video.addEventListener("enterpictureinpicture", sync);
+    video.addEventListener("leavepictureinpicture", sync);
+    return () => {
+      video.removeEventListener("enterpictureinpicture", sync);
+      video.removeEventListener("leavepictureinpicture", sync);
+      // A removed video leaves a frozen floating window behind.
+      if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => undefined);
+      setPoppedOut(false);
+    };
+  }, [share.stream !== null]);
+  useEffect(() => {
+    const sync = () => setFull(document.fullscreenElement === frameRef.current);
+    document.addEventListener("fullscreenchange", sync);
+    return () => document.removeEventListener("fullscreenchange", sync);
+  }, []);
+  const popOut = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => undefined);
+    else { onPick(share.id); void video.requestPictureInPicture().catch(() => undefined); }
+  };
+  const fullscreen = () => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+    else { onPick(share.id); void frameRef.current?.requestFullscreen?.().catch(() => undefined); }
+  };
   const stopDrawing = useCallback(() => setDrawing(false), []);
   // Marks belong to one share: switching screens puts the pen down.
   useEffect(() => {
@@ -428,7 +519,7 @@ function Stage({ share, shares, onPick, draw, view }: StageProps) {
               class="btn btn-ghost btn-sm"
               aria-pressed={drawing}
               data-testid="draw-toggle"
-              onClick={() => setDrawing(!drawing)}
+              onClick={() => { if (!drawing) onPick(share.id); setDrawing(!drawing); }}
               aria-label={drawing ? "Stop drawing" : "Point and draw on this screen"}
               title={drawing ? "Stop drawing (Esc)" : "Point and draw"}
             >
@@ -440,7 +531,15 @@ function Stage({ share, shares, onPick, draw, view }: StageProps) {
               <EraserIcon width={16} height={16} />
             </button>
           )}
-          <button class="btn btn-ghost btn-sm" onClick={() => void frameRef.current?.requestFullscreen?.()} aria-label="Fullscreen">
+          {share.id !== "self" && share.hasAudio && share.stream && (
+            <ShareVolume key={share.id} name={share.name} volume={share.volume} levels={unmuteLevels.current} id={share.id} onVolume={(v) => onShareVolume(share.id as MemberId, v)} />
+          )}
+          {canPopOut && share.stream && (
+            <button class="btn btn-ghost btn-sm" aria-pressed={poppedOut} data-testid="pop-out" onClick={popOut} aria-label={poppedOut ? "Put the screen back" : "Pop out into a floating window"} title={poppedOut ? "Put back" : "Pop out"}>
+              <PopOutIcon width={16} height={16} />
+            </button>
+          )}
+          <button class="btn btn-ghost btn-sm" aria-pressed={full} onClick={fullscreen} aria-label={full ? "Exit fullscreen" : "Fullscreen"} title={full ? "Exit fullscreen" : "Fullscreen"}>
             <ExpandIcon width={16} height={16} />
           </button>
         </div>
@@ -448,13 +547,40 @@ function Stage({ share, shares, onPick, draw, view }: StageProps) {
       {shares.length > 1 && (
         <div class="switcher" role="tablist" aria-label="Screens being shared">
           {shares.map((s) => (
-            <button key={s.id} role="tab" aria-selected={s.id === share.id} class="switcher-tab" onClick={() => onPick(s.id)}>
+            <button key={s.id} role="tab" aria-selected={s.id === share.id} class={`switcher-tab${unseen.has(s.id) ? " is-unseen" : ""}`} onClick={() => onPick(s.id)}>
               {s.id === "self" ? "Your screen" : `${s.name}'s screen`}
+              {unseen.has(s.id) && <span class="sr-only"> (new)</span>}
             </button>
           ))}
         </div>
       )}
     </section>
+  );
+}
+
+/** The sound of a friend's shared screen, set apart from their voice. */
+function ShareVolume({ id, name, volume, levels, onVolume }: { id: MemberId; name: string; volume: number; levels: Map<MemberId, number>; onVolume: (v: number) => void }) {
+  const silent = volume === 0;
+  return (
+    <span class="share-volume">
+      <button
+        class="btn btn-ghost btn-sm"
+        aria-pressed={silent}
+        data-testid="share-mute"
+        aria-label={silent ? `Unmute ${name}'s screen sound` : `Mute ${name}'s screen sound`}
+        title={silent ? "Unmute screen sound" : "Mute screen sound"}
+        onClick={() => {
+          if (silent) onVolume(levels.get(id) || 1);
+          else { levels.set(id, volume); onVolume(0); }
+        }}
+      >
+        {silent ? <SpeakerOffIcon width={16} height={16} /> : <SpeakerIcon width={16} height={16} />}
+      </button>
+      <label>
+        <span class="sr-only">Volume of {name}'s screen sound</span>
+        <input type="range" min={0} max={100} step={1} data-testid="share-volume" value={Math.round(volume * 100)} onInput={(e) => onVolume(Number(e.currentTarget.value) / 100)} />
+      </label>
+    </span>
   );
 }
 
@@ -507,7 +633,7 @@ function Seat({ name, you, host, muted, sharing, connection, level, volume, onVo
         </div>
         {onVolume && volume !== undefined && (
           <label class="seat-volume">
-            <span class="sr-only">Volume for {name}</span>
+            <span class="sr-only">Voice volume for {name}</span>
             <input type="range" min={0} max={100} step={1} value={Math.round(volume * 100)} onInput={(e) => onVolume(Number(e.currentTarget.value) / 100)} />
           </label>
         )}
@@ -519,25 +645,29 @@ function Seat({ name, you, host, muted, sharing, connection, level, volume, onVo
 interface AudioMenuProps {
   open: boolean;
   onToggle: () => void;
+  /** Listen-only: picking a device would turn the mic on, so "Turn on mic" does that instead. */
+  hasMic: boolean;
   mic: string | null;
   /** "" is the system default. */
   speaker: string;
   /** null when this browser can't filter. */
   noiseFilter: boolean | null;
   onNoiseFilter: (on: boolean) => void;
+  roomSounds: boolean;
+  onRoomSounds: (on: boolean) => void;
   onPickMic: (id: string) => void;
   onPickSpeaker: (id: string) => void;
 }
 
 /** Microphone and, where the browser can route playback, the device the call plays on. */
-function AudioMenu({ open, onToggle, mic, speaker, noiseFilter, onNoiseFilter, onPickMic, onPickSpeaker }: AudioMenuProps) {
+function AudioMenu({ open, onToggle, hasMic, mic, speaker, noiseFilter, onNoiseFilter, roomSounds, onRoomSounds, onPickMic, onPickSpeaker }: AudioMenuProps) {
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [speakers, setSpeakers] = useState<{ defaultLabel: string; devices: MediaDeviceInfo[] } | null>(null);
   useEffect(() => {
     if (!open) return;
-    void listMics().then(setMics);
+    if (hasMic) void listMics().then(setMics).catch(() => undefined);
     if (canPickSpeaker()) void listSpeakers().then(setSpeakers).catch(() => undefined);
-  }, [open]);
+  }, [open, hasMic]);
   const echoHint = (label: string) => replayerName(label) && <span class="menu-item-hint">Replays the call, so friends hear their own voice</span>;
   return (
     <div class="menu-anchor">
@@ -548,7 +678,8 @@ function AudioMenu({ open, onToggle, mic, speaker, noiseFilter, onNoiseFilter, o
         <div class="menu" role="menu" aria-label="Audio devices" data-testid="audio-menu">
           <div role="group" aria-labelledby="menu-mics" class="menu-group">
             <p id="menu-mics" class="menu-heading">Microphone</p>
-            {mics.length === 0 && <p class="menu-empty">No other microphones found.</p>}
+            {!hasMic && <p class="menu-empty">Turn on your mic to choose one.</p>}
+            {hasMic && mics.length === 0 && <p class="menu-empty">No other microphones found.</p>}
             {mics.map((d, i) => (
               <button key={d.deviceId} role="menuitemradio" aria-checked={d.deviceId === mic} class="menu-item" onClick={() => onPickMic(d.deviceId)}>
                 <span class="menu-item-title">{d.label || `Microphone ${i + 1}`}</span>
@@ -564,6 +695,13 @@ function AudioMenu({ open, onToggle, mic, speaker, noiseFilter, onNoiseFilter, o
               </button>
             </div>
           )}
+          <div role="group" aria-label="Room" class="menu-group">
+            <button role="menuitemcheckbox" aria-checked={roomSounds} class="menu-item menu-toggle" data-testid="room-sounds" onClick={() => onRoomSounds(!roomSounds)}>
+              <span class="menu-item-title">Room sounds</span>
+              <span class="menu-item-hint">A soft tone when a friend arrives or leaves, and for chat you haven't seen</span>
+              <span class="menu-lamp" aria-hidden="true" />
+            </button>
+          </div>
           {speakers && (
             <div role="group" aria-labelledby="menu-speakers" class="menu-group">
               <p id="menu-speakers" class="menu-heading">Call plays on</p>
@@ -638,16 +776,30 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
   </section>;
 }
 
-/** The room's seat count, chosen by the host at creation. */
-function useRoomSeats(roomId: string): number {
-  const [seats, setSeats] = useState(3);
+interface RoomInfo {
+  /** Chosen by the host at creation. */
+  seats: number;
+  /** A kept room: the link never expires. */
+  permanent: boolean;
+  name: string | null;
+}
+
+function useRoomInfo(roomId: string): RoomInfo {
+  const [info, setInfo] = useState<RoomInfo>({ seats: 3, permanent: false, name: null });
   useEffect(() => {
     let alive = true;
     fetch(`/api/rooms/${roomId}`)
-      .then((r) => (r.ok ? (r.json() as Promise<{ max?: unknown }>) : null))
-      .then((p) => { if (alive && typeof p?.max === "number") setSeats(p.max); })
+      .then((r) => (r.ok ? (r.json() as Promise<{ max?: unknown; permanent?: unknown; name?: unknown }>) : null))
+      .then((p) => {
+        if (!alive || !p) return;
+        setInfo({
+          seats: typeof p.max === "number" ? p.max : 3,
+          permanent: p.permanent === true,
+          name: typeof p.name === "string" && p.name.trim() !== "" ? p.name : null,
+        });
+      })
       .catch(() => undefined);
     return () => { alive = false; };
   }, [roomId]);
-  return seats;
+  return info;
 }

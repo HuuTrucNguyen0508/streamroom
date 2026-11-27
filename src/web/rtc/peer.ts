@@ -151,8 +151,11 @@ export class PeerLink {
       this.settingRemoteAnswer = description.type === "answer";
       // The receiver's fmtp tells the sender how to encode: ask for stereo, 128 kbps Opus with FEC.
       const sdp = description.sdp === undefined ? undefined : mungeOpus(description.sdp);
-      await pc.setRemoteDescription({ type: description.type, ...(sdp === undefined ? {} : { sdp }) });
-      this.settingRemoteAnswer = false;
+      try {
+        await pc.setRemoteDescription({ type: description.type, ...(sdp === undefined ? {} : { sdp }) });
+      } finally {
+        this.settingRemoteAnswer = false;
+      }
       if (description.type === "offer") {
         await pc.setLocalDescription();
         this.sendDescription();

@@ -20,6 +20,7 @@ import {
 } from "../../shared/protocol.ts";
 import { AudioEngine, type Meter } from "./audio.ts";
 import { Voice } from "./denoise.ts";
+import { Cues } from "./cues.ts";
 import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, speakerBehindReplayer } from "./media.ts";
 import { PeerLink } from "./peer.ts";
 import { AUDIO_MAX_BITRATE, PRESETS } from "./presets.ts";
@@ -29,14 +30,18 @@ import { PREVIEW_FETCH_BYTES, previewKind } from "./files.ts";
 import { FileTransfers, downloadKey, type TransfersView } from "./transfers.ts";
 import { DRAW_LABEL, Draw } from "./draw.ts";
 
-export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left";
+/** "gone": the room no longer exists (expired, deleted by its host, or lost in a server restart). */
+export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone";
 
 export interface RemoteView {
   id: MemberId;
   name: string;
   state: MemberState;
   connection: RTCPeerConnectionState | "new";
+  /** Their voice. */
   volume: number;
+  /** Their shared screen's sound. */
+  shareVolume: number;
   screen: MediaStream | null;
 }
 
@@ -54,6 +59,8 @@ export interface CallView {
   noiseFilter: boolean;
   /** False when this browser can't run the filter. */
   canFilterNoise: boolean;
+  /** Tones when a friend arrives or leaves, and for chat while it's out of sight. */
+  roomSounds: boolean;
   /** Where the call plays; "" is the system default. */
   speakerId: string;
   localScreen: MediaStream | null;
@@ -77,6 +84,9 @@ interface Remote {
   link: PeerLink | null;
   streams: Map<string, MediaStream>;
   volume: number;
+  shareVolume: number;
+  /** Streams known to carry a share. Kept until the stream ends, so a stopped share's last audio keeps its volume. */
+  shareStreams: Set<string>;
   meter: { streamId: string; meter: Meter } | null;
 }
 
@@ -88,6 +98,11 @@ interface LinkSenders {
 
 /** How long the polite side waits for the other side's first offer before offering itself. */
 const FIRST_OFFER_WAIT_MS = 1500;
+/** A friend whose connection blips leaves and rejoins under a new id; wait this long before chiming "left". */
+const LEAVE_CUE_DELAY_MS = 3000;
+const CHAT_CUE_GAP_MS = 1500;
+/** Socket drops in a row before asking whether the room still exists. */
+const DROPS_BEFORE_PROBE = 2;
 /** Live entries kept in the tab; the server's history is shorter. */
 const MAX_CHAT_ENTRIES = 500;
 
@@ -108,6 +123,19 @@ export class Call {
   /** The voice as sent (`voice.stream`). */
   private mic: MediaStream | null = null;
   private noiseFilter = savedNoiseFilter();
+  private readonly cues = new Cues(this.audio);
+  private roomSounds = savedRoomSounds();
+  /**
+   * Names whose "left" cue waits to see whether they come straight back. Names aren't unique, so
+   * one Alex leaving as another arrives swallows both tones; that's rare and harmless.
+   */
+  private readonly leaving = new Map<string, ReturnType<typeof setTimeout>>();
+  private lastChatCue = 0;
+  private drops = 0;
+  /** Set by leave(), so a mic or screen that finishes opening afterwards is stopped, not adopted. */
+  private closed = false;
+  /** Mic switches run one at a time, in the order picked, so the last pick is the one that stays. */
+  private micQueue: Promise<unknown> = Promise.resolve();
   private micMeter: Meter | null = null;
   private screen: MediaStream | null = null;
   private browserAudio: MediaStreamTrack | null = null;
@@ -158,6 +186,7 @@ export class Call {
       message: (msg) => this.onMessage(msg),
       drop: () => {
         if (this.phase === "in-call") this.setPhase("reconnecting");
+        if (++this.drops >= DROPS_BEFORE_PROBE) void this.probeRoom();
       },
     });
     this.resume = readResume(roomId);
@@ -199,6 +228,7 @@ export class Call {
       micDeviceId: this.micDeviceId,
       noiseFilter: this.noiseFilter,
       canFilterNoise: this.voice?.canFilter ?? false,
+      roomSounds: this.roomSounds,
       speakerId: this.speakerId,
       localScreen: this.screen,
       audioSource: this.audioSource,
@@ -216,6 +246,7 @@ export class Call {
         state: r.info.state,
         connection: r.link?.state ?? "new",
         volume: r.volume,
+        shareVolume: r.shareVolume,
         screen: r.info.state.share ? (r.streams.get(r.info.state.share.streamId) ?? null) : null,
       })),
     };
@@ -231,6 +262,7 @@ export class Call {
     this.setVoice(mic ? new Voice(mic) : null);
     this.micDeviceId = micDeviceId;
     this.state = { ...this.state, hasMic: mic !== null };
+    this.cues.prepare();
     this.setPhase("connecting");
     this.sig.connect();
     navigator.mediaDevices.addEventListener("devicechange", this.onDeviceChange);
@@ -238,6 +270,10 @@ export class Call {
   }
 
   leave(): void {
+    this.closed = true;
+    // A clean leave gives the seat up, so a reload shouldn't claim one.
+    clearResume(this.roomId);
+    this.clearLeaving();
     navigator.mediaDevices.removeEventListener("devicechange", this.onDeviceChange);
     this.sig.close();
     for (const pending of [...this.pendingChat]) this.settleChat(pending, true);
@@ -250,7 +286,17 @@ export class Call {
     this.setPhase("left");
   }
 
+  /** Reconnecting to a room that's gone would retry forever; say so instead. */
+  private async probeRoom(): Promise<void> {
+    let status = 0;
+    try { status = (await fetch(`/api/rooms/${this.roomId}`, { cache: "no-store" })).status; } catch { return; }
+    if (status !== 404 || this.phase === "left" || this.phase === "gone") return;
+    this.leave();
+    this.setPhase("gone");
+  }
+
   private async onOpen(): Promise<void> {
+    this.drops = 0;
     try {
       const res = await fetch(`/api/ice?room=${this.roomId}`, { cache: "no-store" });
       const body = (await res.json()) as { iceServers: RTCIceServer[] };
@@ -272,6 +318,8 @@ export class Call {
         writeResume(this.roomId, msg.resume);
         this.hostId = msg.room.hostId;
         this.locked = msg.room.locked;
+        // Anyone who blipped while we were away is in the member list or not; no tones either way.
+        this.clearLeaving();
         // Fresh session: rebuild every connection so both ends agree on state.
         for (const id of [...this.remotes.keys()]) this.dropRemote(id);
         for (const m of msg.room.members) if (m.id !== msg.you) this.addRemote(m);
@@ -284,7 +332,7 @@ export class Call {
           if (index !== -1) unmatched.splice(index, 1);
         }
         const fromOthers = history.filter((e) => !this.ownIds.has(e.from)).length;
-        this.unread = this.chatOpen ? 0 : this.chat.length === 0 ? fromOthers : Math.min(this.unread, fromOthers);
+        this.unread = this.chatOpen && !globalThis.document?.hidden ? 0 : this.chat.length === 0 ? fromOthers : Math.min(this.unread, fromOthers);
         this.chat = this.keepDownloads(history);
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
@@ -292,19 +340,35 @@ export class Call {
         this.emit();
         return;
       }
-      case "member-joined":
+      case "member-joined": {
         this.dropRemote(msg.member.id);
         this.addRemote(msg.member);
+        // Back within moments after a blip: neither chime.
+        const back = this.leaving.get(msg.member.name);
+        if (back) { clearTimeout(back); this.leaving.delete(msg.member.name); }
+        else this.cue("join");
         this.emit();
         return;
-      case "member-left":
+      }
+      case "member-left": {
+        const name = this.remotes.get(msg.id)?.info.name;
         this.dropRemote(msg.id);
         this.transfers.memberGone(msg.id);
+        if (name !== undefined) {
+          clearTimeout(this.leaving.get(name));
+          this.leaving.set(name, setTimeout(() => { this.leaving.delete(name); this.cue("leave"); }, LEAVE_CUE_DELAY_MS));
+        }
         this.emit();
         return;
+      }
       case "member-state": {
         const r = this.remotes.get(msg.id);
-        if (r) r.info = { ...r.info, state: msg.state };
+        if (r) {
+          r.info = { ...r.info, state: msg.state };
+          if (msg.state.share) r.shareStreams.add(msg.state.share.streamId);
+          // The share's stream id can arrive after its audio track.
+          this.applyVolumes(r);
+        }
         this.emit();
         return;
       }
@@ -326,14 +390,21 @@ export class Call {
           const pending = this.pendingChat.find((p) => p.sender === entry.from && entry.seq > p.afterSeq && JSON.stringify(p.body) === JSON.stringify(entry.body));
           if (pending) this.settleChat(pending, true);
         }
-        if (!this.chatOpen && !this.ownIds.has(entry.from)) this.unread++;
+        // Unseen: the panel is closed, or the whole tab is hidden behind a game.
+        if (!this.ownIds.has(entry.from) && (!this.chatOpen || globalThis.document?.hidden)) {
+          this.unread++;
+          // One tone for a burst of lines.
+          if (Date.now() - this.lastChatCue > CHAT_CUE_GAP_MS) { this.lastChatCue = Date.now(); this.cue("chat"); }
+        }
         this.emit();
         return;
       }
       case "error": {
-        const rejected = this.pendingChat[0];
-        if (rejected) this.settleChat(rejected, false);
+        // not_host answers a lock request, never a chat message.
+        if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
+          // Any seat this tab held is gone; the lobby shouldn't promise it on "Try again".
+          clearResume(this.roomId);
           this.sig.close();
           this.setPhase(msg.code);
         } else if (msg.code === "slow_down") {
@@ -354,7 +425,8 @@ export class Call {
   // Peers
 
   private addRemote(info: MemberInfo): void {
-    const remote: Remote = { info, link: null, streams: new Map(), volume: 1, meter: null };
+    const saved = savedVolumes(info.name);
+    const remote: Remote = { info, link: null, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
     this.remotes.set(info.id, remote);
     const selfId = this.selfId!;
     const link = new PeerLink(
@@ -406,10 +478,11 @@ export class Call {
   private onRemoteTrack(remote: Remote, track: MediaStreamTrack, streams: readonly MediaStream[]): void {
     const stream = streams[0] ?? new MediaStream([track]);
     remote.streams.set(stream.id, stream);
-    if (track.kind === "audio") this.audio.play(`${remote.info.id}/${stream.id}`, stream, remote.volume);
+    if (track.kind === "audio") this.audio.play(`${remote.info.id}/${stream.id}`, stream, this.volumeFor(remote, stream.id));
     const cleanup = () => {
       if (stream.getTracks().some((t) => t.readyState === "live")) return this.emit();
       remote.streams.delete(stream.id);
+      remote.shareStreams.delete(stream.id);
       this.audio.stop(`${remote.info.id}/${stream.id}`);
       if (remote.meter?.streamId === stream.id) {
         remote.meter.meter.dispose();
@@ -480,8 +553,17 @@ export class Call {
   }
 
   /** Swap the microphone device without renegotiating. */
-  private async replaceMic(deviceId: string | null): Promise<void> {
+  private replaceMic(deviceId: string | null): Promise<void> {
+    const run = this.micQueue.then(() => this.replaceMicNow(deviceId));
+    this.micQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async replaceMicNow(deviceId: string | null): Promise<void> {
+    if (this.closed) return;
     const raw = await getMic(deviceId);
+    // Left the room while this mic opened.
+    if (this.closed) return this.stopTracks(raw);
     const picked = raw.getAudioTracks()[0]?.getSettings().deviceId;
     const next = new Voice(raw);
     const track = next.stream.getAudioTracks()[0] ?? null;
@@ -497,6 +579,7 @@ export class Call {
         next.dispose();
         throw err;
       }
+      if (this.closed) return next.dispose();
       this.setVoice(next);
     }
     this.micDeviceId = picked ?? deviceId;
@@ -560,6 +643,8 @@ export class Call {
 
   async startShare(presetId: PresetId): Promise<void> {
     const stream = await getScreen(PRESETS[presetId]);
+    // Left the room while the picker was open.
+    if (this.closed) return this.stopTracks(stream);
     if (this.screen) this.stopShare();
     this.screen = stream;
     stream.getVideoTracks()[0]?.addEventListener("ended", () => {
@@ -755,12 +840,49 @@ export class Call {
     this.sig.send({ t: "lock", locked });
   }
 
+  /** A friend's voice. Remembered by name, so it survives reconnects and the next call. */
   setVolume(id: MemberId, volume: number): void {
     const r = this.remotes.get(id);
     if (!r) return;
     r.volume = volume;
-    this.audio.setVolume(`${id}/`, volume);
+    this.applyVolumes(r);
+    saveVolumes(r.info.name, { voice: r.volume, share: r.shareVolume });
     this.emit();
+  }
+
+  /** The sound of a friend's shared screen, apart from their voice. */
+  setShareVolume(id: MemberId, volume: number): void {
+    const r = this.remotes.get(id);
+    if (!r) return;
+    r.shareVolume = volume;
+    this.applyVolumes(r);
+    saveVolumes(r.info.name, { voice: r.volume, share: r.shareVolume });
+    this.emit();
+  }
+
+  private volumeFor(remote: Remote, streamId: string): number {
+    return streamId === remote.info.state.share?.streamId || remote.shareStreams.has(streamId) ? remote.shareVolume : remote.volume;
+  }
+
+  private applyVolumes(remote: Remote): void {
+    for (const id of remote.streams.keys()) this.audio.setVolume(`${remote.info.id}/${id}`, this.volumeFor(remote, id));
+  }
+
+  setRoomSounds(on: boolean): void {
+    this.roomSounds = on;
+    try { localStorage.setItem("streamroom:room-sounds", on ? "on" : "off"); } catch { /* Storage is optional. */ }
+    this.emit();
+  }
+
+  private clearLeaving(): void {
+    for (const timer of this.leaving.values()) clearTimeout(timer);
+    this.leaving.clear();
+  }
+
+  private cue(cue: "join" | "leave" | "chat"): void {
+    // A system-audio share would carry the tone to friends.
+    if (!this.roomSounds || this.phase !== "in-call" || (this.callInDisplayAudio && this.audioSource === "browser")) return;
+    this.cues.play(cue);
   }
 
   /** Speaking level 0..1 for a member, or for yourself with "self". Cheap enough to call per frame. */
@@ -806,12 +928,16 @@ export class Call {
   }
 }
 
-function readResume(roomId: RoomId): string | null {
+export function readResume(roomId: RoomId): string | null {
   try {
     return sessionStorage.getItem(`streamroom:resume:${roomId}`);
   } catch {
     return null;
   }
+}
+
+function clearResume(roomId: RoomId): void {
+  try { sessionStorage.removeItem(`streamroom:resume:${roomId}`); } catch { /* Private mode. */ }
 }
 
 function writeResume(roomId: RoomId, token: string): void {
@@ -828,6 +954,35 @@ function savedSpeaker(): string {
 
 function savedNoiseFilter(): boolean {
   try { return localStorage.getItem("streamroom:noise-filter") !== "off"; } catch { return true; }
+}
+
+function savedRoomSounds(): boolean {
+  try { return localStorage.getItem("streamroom:room-sounds") !== "off"; } catch { return true; }
+}
+
+interface Volumes { voice: number; share: number }
+
+function volumeKey(name: string): string {
+  return `streamroom:volume:${name.trim().toLowerCase()}`;
+}
+
+/** Per-friend volumes, keyed by name: member ids change on every reconnect. */
+export function savedVolumes(name: string): Volumes {
+  const level = (v: unknown) => (typeof v === "number" && v >= 0 && v <= 1 ? v : 1);
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(volumeKey(name)) ?? "null");
+    const v = (typeof raw === "object" && raw !== null ? raw : {}) as Partial<Record<keyof Volumes, unknown>>;
+    return { voice: level(v.voice), share: level(v.share) };
+  } catch {
+    return { voice: 1, share: 1 };
+  }
+}
+
+function saveVolumes(name: string, v: Volumes): void {
+  try {
+    if (v.voice === 1 && v.share === 1) localStorage.removeItem(volumeKey(name));
+    else localStorage.setItem(volumeKey(name), JSON.stringify(v));
+  } catch { /* Storage is optional. */ }
 }
 
 function savedAudioSource(): string {
