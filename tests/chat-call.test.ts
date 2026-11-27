@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Call, retainFileCards } from "../src/web/rtc/call.ts";
+import { Call, retainFileCards, savedVolumes } from "../src/web/rtc/call.ts";
 import type { ChatEntry, ClientMessage, FileId, FileMeta, MemberId, RoomId } from "../src/shared/protocol.ts";
 import type { SignalingEvents } from "../src/web/rtc/signaling.ts";
 const signal = vi.hoisted(() => ({ events: null as SignalingEvents | null, sent: [] as ClientMessage[] }));
@@ -11,7 +11,7 @@ vi.mock("../src/web/rtc/signaling.ts", () => ({ Signaling: class {
 } }));
 vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { stop() {} setVolume() {} play() {} close() {} } }));
 const cues = vi.hoisted(() => [] as string[]);
-vi.mock("../src/web/rtc/cues.ts", () => ({ Cues: class { play(cue: string) { cues.push(cue); } } }));
+vi.mock("../src/web/rtc/cues.ts", () => ({ Cues: class { prepare() {} play(cue: string) { cues.push(cue); } } }));
 const capture = vi.hoisted(() => ({ resolve: null as ((s: MediaStream) => void) | null }));
 vi.mock("../src/web/rtc/media.ts", async (real) => ({
   ...(await real<typeof import("../src/web/rtc/media.ts")>()),
@@ -159,4 +159,50 @@ it.each(["mic", "screen"] as const)("stops a %s that finishes opening after you 
   expect(track.stop).toHaveBeenCalled();
   expect(call.view.localScreen).toBeNull();
   expect(call.view.self.hasMic).toBe(false);
+});
+it("counts chat that arrives while the tab is hidden, even with the panel open", () => {
+  vi.stubGlobal("document", { hidden: true });
+  const call = setup();
+  call.setChatOpen(true);
+  signal.events!.message({t:"chat",entry:{seq:1,from:"friend0001" as MemberId,name:"Friend",at:1,body:{kind:"text",text:"gg"}}});
+  signal.events!.message({t:"chat",entry:{seq:2,from:"friend0001" as MemberId,name:"Friend",at:1,body:{kind:"text",text:"again"}}});
+  expect(call.view.unread).toBe(2);
+  expect(cues).toEqual(["chat"]); // One tone for the burst.
+  call.setChatOpen(true); // Back on the tab.
+  expect(call.view.unread).toBe(0);
+});
+it("ignores saved volumes that aren't levels", () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v), removeItem: (k: string) => store.delete(k) });
+  store.set("streamroom:volume:dana", JSON.stringify({ voice: 0.4, share: 0 }));
+  expect(savedVolumes(" Dana ")).toEqual({ voice: 0.4, share: 0 });
+  store.set("streamroom:volume:dana", JSON.stringify({ voice: -1, share: "loud" }));
+  expect(savedVolumes("Dana")).toEqual({ voice: 1, share: 1 });
+  store.set("streamroom:volume:dana", "{not json");
+  expect(savedVolumes("Dana")).toEqual({ voice: 1, share: 1 });
+});
+it("keeps a stopped share's last audio at the share volume", () => {
+  const played: Record<string, number> = {};
+  const call = setup();
+  vi.stubGlobal("RTCPeerConnection", class { addEventListener() {} createDataChannel() { return { addEventListener() {} }; } close() {} getTransceivers() { return []; } });
+  const state = { muted: false, hasMic: true, share: { streamId: "game", preset: "text" as const, hasAudio: true } };
+  signal.events!.message({t:"member-joined",member:{ id: "friend0001" as MemberId, name: "Dana", state }});
+  const internals = call as unknown as { remotes: Map<string, { streams: Map<string, MediaStream> }>; audio: { setVolume(key: string, v: number): void } };
+  internals.audio.setVolume = (key, v) => { played[key] = v; };
+  internals.remotes.get("friend0001")!.streams.set("game", {} as MediaStream).set("voice", {} as MediaStream);
+  call.setShareVolume("friend0001" as MemberId, 0);
+  expect(played).toEqual({ "friend0001/game": 0, "friend0001/voice": 1 });
+  // The share stops; its last audio is still draining.
+  signal.events!.message({t:"member-state",id:"friend0001" as MemberId,state:{...state,share:null}});
+  expect(played["friend0001/game"]).toBe(0);
+});
+it.each([[404, "gone"], [200, "reconnecting"]] as const)("after two drops, a %s from the room check leaves the call %s", async (status, phase) => {
+  vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+  vi.stubGlobal("fetch", vi.fn(async () => ({ status })));
+  const call = setup();
+  signal.events!.drop();
+  expect(fetch).not.toHaveBeenCalled();
+  signal.events!.drop();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(call.view.phase).toBe(phase));
 });

@@ -20,13 +20,17 @@ export class Cues {
 
   constructor(private readonly audio: AudioEngine) {}
 
+  /** Start the player early, so the first tone isn't clipped while it starts and finds its speaker. */
+  prepare(): void {
+    if (this.out || this.audio.ctx.state === "closed") return;
+    this.out = this.audio.ctx.createMediaStreamDestination();
+    this.audio.play("cue/", this.out.stream, 1);
+  }
+
   play(cue: Cue): void {
     const ctx = this.audio.ctx;
-    if (ctx.state === "closed") return;
-    if (!this.out) {
-      this.out = ctx.createMediaStreamDestination();
-      this.audio.play("cue/", this.out.stream, 1);
-    }
+    this.prepare();
+    if (!this.out || ctx.state === "closed") return;
     let at = ctx.currentTime + 0.02;
     for (const hz of NOTES[cue]) {
       const osc = ctx.createOscillator();

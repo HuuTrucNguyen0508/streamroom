@@ -732,6 +732,9 @@ select.input {
   backdrop-filter: blur(8px);
   font-size: 0.875rem;
   font-weight: 600;
+  /* Narrow stages wrap the controls instead of pushing them out of reach. */
+  max-width: calc(100% - 1.5rem);
+  flex-wrap: wrap;
 }
 
 .stage-preset {
@@ -786,6 +789,11 @@ select.input {
 .share-volume input {
   width: 84px;
   accent-color: var(--tungsten);
+}
+
+/* Muted reads as flare, like the mic and the seat badge; tungsten means live. */
+.share-volume .btn[aria-pressed="true"] {
+  color: var(--flare);
 }
 
 .empty-stage {
@@ -1787,5 +1795,5 @@ button.file-preview {
 .file-extension { flex: none; }
 @media (max-width: 900px) { .chat { height: 100dvh; } }
 
-/* On a phone the caption keeps the mute button and drops the slider. */
-@media (max-width: 640px) { .share-volume input { display: none; } }
+/* On a phone the caption's slider gets shorter, but stays. */
+@media (max-width: 640px) { .share-volume input { width: 56px; } }

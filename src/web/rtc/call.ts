@@ -85,6 +85,8 @@ interface Remote {
   streams: Map<string, MediaStream>;
   volume: number;
   shareVolume: number;
+  /** Streams known to carry a share. Kept until the stream ends, so a stopped share's last audio keeps its volume. */
+  shareStreams: Set<string>;
   meter: { streamId: string; meter: Meter } | null;
 }
 
@@ -98,6 +100,7 @@ interface LinkSenders {
 const FIRST_OFFER_WAIT_MS = 1500;
 /** A friend whose connection blips leaves and rejoins under a new id; wait this long before chiming "left". */
 const LEAVE_CUE_DELAY_MS = 3000;
+const CHAT_CUE_GAP_MS = 1500;
 /** Socket drops in a row before asking whether the room still exists. */
 const DROPS_BEFORE_PROBE = 2;
 /** Live entries kept in the tab; the server's history is shorter. */
@@ -122,12 +125,15 @@ export class Call {
   private noiseFilter = savedNoiseFilter();
   private readonly cues = new Cues(this.audio);
   private roomSounds = savedRoomSounds();
-  /** Names whose "left" cue is waiting to see whether they come straight back. */
+  /**
+   * Names whose "left" cue waits to see whether they come straight back. Names aren't unique, so
+   * one Alex leaving as another arrives swallows both tones; that's rare and harmless.
+   */
   private readonly leaving = new Map<string, ReturnType<typeof setTimeout>>();
+  private lastChatCue = 0;
   private drops = 0;
-  /** Bumped by each mic or screen request, and by leaving, so a late picker result is dropped. */
-  private micRequest = 0;
-  private shareRequest = 0;
+  /** Set by leave(), so a mic or screen that finishes opening afterwards is stopped, not adopted. */
+  private closed = false;
   private micMeter: Meter | null = null;
   private screen: MediaStream | null = null;
   private browserAudio: MediaStreamTrack | null = null;
@@ -254,6 +260,7 @@ export class Call {
     this.setVoice(mic ? new Voice(mic) : null);
     this.micDeviceId = micDeviceId;
     this.state = { ...this.state, hasMic: mic !== null };
+    this.cues.prepare();
     this.setPhase("connecting");
     this.sig.connect();
     navigator.mediaDevices.addEventListener("devicechange", this.onDeviceChange);
@@ -261,10 +268,10 @@ export class Call {
   }
 
   leave(): void {
-    this.micRequest++;
-    this.shareRequest++;
-    for (const timer of this.leaving.values()) clearTimeout(timer);
-    this.leaving.clear();
+    this.closed = true;
+    // A clean leave gives the seat up, so a reload shouldn't claim one.
+    clearResume(this.roomId);
+    this.clearLeaving();
     navigator.mediaDevices.removeEventListener("devicechange", this.onDeviceChange);
     this.sig.close();
     for (const pending of [...this.pendingChat]) this.settleChat(pending, true);
@@ -309,6 +316,8 @@ export class Call {
         writeResume(this.roomId, msg.resume);
         this.hostId = msg.room.hostId;
         this.locked = msg.room.locked;
+        // Anyone who blipped while we were away is in the member list or not; no tones either way.
+        this.clearLeaving();
         // Fresh session: rebuild every connection so both ends agree on state.
         for (const id of [...this.remotes.keys()]) this.dropRemote(id);
         for (const m of msg.room.members) if (m.id !== msg.you) this.addRemote(m);
@@ -354,6 +363,7 @@ export class Call {
         const r = this.remotes.get(msg.id);
         if (r) {
           r.info = { ...r.info, state: msg.state };
+          if (msg.state.share) r.shareStreams.add(msg.state.share.streamId);
           // The share's stream id can arrive after its audio track.
           this.applyVolumes(r);
         }
@@ -378,9 +388,11 @@ export class Call {
           const pending = this.pendingChat.find((p) => p.sender === entry.from && entry.seq > p.afterSeq && JSON.stringify(p.body) === JSON.stringify(entry.body));
           if (pending) this.settleChat(pending, true);
         }
+        // Unseen: the panel is closed, or the whole tab is hidden behind a game.
         if (!this.ownIds.has(entry.from) && (!this.chatOpen || globalThis.document?.hidden)) {
-          if (!this.chatOpen) this.unread++;
-          this.cue("chat");
+          this.unread++;
+          // One tone for a burst of lines.
+          if (Date.now() - this.lastChatCue > CHAT_CUE_GAP_MS) { this.lastChatCue = Date.now(); this.cue("chat"); }
         }
         this.emit();
         return;
@@ -410,7 +422,7 @@ export class Call {
 
   private addRemote(info: MemberInfo): void {
     const saved = savedVolumes(info.name);
-    const remote: Remote = { info, link: null, streams: new Map(), volume: saved.voice, shareVolume: saved.share, meter: null };
+    const remote: Remote = { info, link: null, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
     this.remotes.set(info.id, remote);
     const selfId = this.selfId!;
     const link = new PeerLink(
@@ -466,6 +478,7 @@ export class Call {
     const cleanup = () => {
       if (stream.getTracks().some((t) => t.readyState === "live")) return this.emit();
       remote.streams.delete(stream.id);
+      remote.shareStreams.delete(stream.id);
       this.audio.stop(`${remote.info.id}/${stream.id}`);
       if (remote.meter?.streamId === stream.id) {
         remote.meter.meter.dispose();
@@ -537,10 +550,10 @@ export class Call {
 
   /** Swap the microphone device without renegotiating. */
   private async replaceMic(deviceId: string | null): Promise<void> {
-    const request = ++this.micRequest;
     const raw = await getMic(deviceId);
-    // Left the room, or picked another mic, while this one opened.
-    if (request !== this.micRequest) return this.stopTracks(raw);
+    // Left the room while this mic opened. Two switches at once both finish, and the later one wins
+    // for the senders and the view alike, so they never disagree.
+    if (this.closed) return this.stopTracks(raw);
     const picked = raw.getAudioTracks()[0]?.getSettings().deviceId;
     const next = new Voice(raw);
     const track = next.stream.getAudioTracks()[0] ?? null;
@@ -556,7 +569,7 @@ export class Call {
         next.dispose();
         throw err;
       }
-      if (request !== this.micRequest) return next.dispose();
+      if (this.closed) return next.dispose();
       this.setVoice(next);
     }
     this.micDeviceId = picked ?? deviceId;
@@ -619,10 +632,9 @@ export class Call {
   }
 
   async startShare(presetId: PresetId): Promise<void> {
-    const request = ++this.shareRequest;
     const stream = await getScreen(PRESETS[presetId]);
     // Left the room while the picker was open.
-    if (request !== this.shareRequest) return this.stopTracks(stream);
+    if (this.closed) return this.stopTracks(stream);
     if (this.screen) this.stopShare();
     this.screen = stream;
     stream.getVideoTracks()[0]?.addEventListener("ended", () => {
@@ -839,7 +851,7 @@ export class Call {
   }
 
   private volumeFor(remote: Remote, streamId: string): number {
-    return streamId === remote.info.state.share?.streamId ? remote.shareVolume : remote.volume;
+    return streamId === remote.info.state.share?.streamId || remote.shareStreams.has(streamId) ? remote.shareVolume : remote.volume;
   }
 
   private applyVolumes(remote: Remote): void {
@@ -850,6 +862,11 @@ export class Call {
     this.roomSounds = on;
     try { localStorage.setItem("streamroom:room-sounds", on ? "on" : "off"); } catch { /* Storage is optional. */ }
     this.emit();
+  }
+
+  private clearLeaving(): void {
+    for (const timer of this.leaving.values()) clearTimeout(timer);
+    this.leaving.clear();
   }
 
   private cue(cue: "join" | "leave" | "chat"): void {
@@ -907,6 +924,10 @@ export function readResume(roomId: RoomId): string | null {
   } catch {
     return null;
   }
+}
+
+function clearResume(roomId: RoomId): void {
+  try { sessionStorage.removeItem(`streamroom:resume:${roomId}`); } catch { /* Private mode. */ }
 }
 
 function writeResume(roomId: RoomId, token: string): void {

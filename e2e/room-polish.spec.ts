@@ -38,6 +38,11 @@ async function join(page: Page, url: string, name: string, mic = true): Promise<
   await expect(page.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
 }
 
+/** Effects run after the next paint; a person can't press keys faster than that, but a test can. */
+function painted(page: Page): Promise<void> {
+  return page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 50))));
+}
+
 async function share(page: Page): Promise<void> {
   await page.getByTestId("share").click();
   await page.getByTestId("preset-text").click();
@@ -49,7 +54,7 @@ test("screen sound volume, a chosen stage that stays put, chat links and the tab
   try {
     const host = ada.context().request;
     await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
-    const created = await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! }, data: { seats: 3, permanent: true, name: "Friday games" } });
+    const created = await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! }, data: { seats: 3, permanent: true, name: "Movie night" } });
     expect(created.ok()).toBe(true);
     const { id } = (await created.json()) as { id: string };
     const url = `${baseURL}/r/${id}`;
@@ -57,7 +62,7 @@ test("screen sound volume, a chosen stage that stays put, chat links and the tab
     // Ada joins without a mic: the kept room says its link doesn't expire, and the audio menu is there.
     await join(ada, url, "Ada", false);
     await expect(ada.locator(".empty-body")).toContainText("kept room");
-    await expect(ada).toHaveTitle("Friday games · Streamroom");
+    await expect(ada).toHaveTitle("Movie night · Streamroom");
     await ada.getByRole("button", { name: "Choose microphone and speaker" }).click();
     await expect(ada.getByTestId("room-sounds")).toHaveAttribute("aria-checked", "true");
     await ada.getByTestId("room-sounds").click();
@@ -103,14 +108,27 @@ test("screen sound volume, a chosen stage that stays put, chat links and the tab
     await ben.getByTestId("chat-toggle").click();
     await ben.locator(".chat-input").fill("rules are at https://example.com/rules.");
     await ben.keyboard.press("Enter");
-    await expect(ada).toHaveTitle("(1) Friday games · Streamroom");
+    await expect(ada).toHaveTitle("(1) Movie night · Streamroom");
     await ada.getByTestId("chat-toggle").click();
     const link = ada.locator("a.chat-link");
     await expect(link).toHaveAttribute("href", "https://example.com/rules");
     await expect(link).toHaveAttribute("target", "_blank");
     await expect(link).toHaveAttribute("rel", "noopener noreferrer");
-    await expect(ada).toHaveTitle("Friday games · Streamroom");
+    await expect(ada).toHaveTitle("Movie night · Streamroom");
     if (process.env.SCREENSHOTS === "1") await ada.screenshot({ path: "docs/screenshots/share-volume.png" });
+
+    // With the pen down on a share and the chat open, Escape closes the chat first, then the pen.
+    await ada.getByTestId("draw-toggle").click();
+    await expect(ada.getByTestId("draw-toggle")).toHaveAttribute("aria-pressed", "true");
+    await painted(ada);
+    await ada.keyboard.press("Escape");
+    await expect(ada.getByTestId("chat-panel")).toHaveCount(0);
+    await expect(ada.getByTestId("draw-toggle")).toHaveAttribute("aria-pressed", "true");
+    await painted(ada);
+    await ada.keyboard.press("Escape");
+    await expect(ada.getByTestId("draw-toggle")).toHaveAttribute("aria-pressed", "false");
+
+    expect((await host.delete(`${baseURL}/api/rooms/${id}`, { headers: { Origin: baseURL! } })).ok()).toBe(true);
   } finally {
     for (const p of [ada, ben, cy]) await p.context().close();
   }

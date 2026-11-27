@@ -152,10 +152,10 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit }:
       draw.send({ t: "up", s: share });
     };
     const onKey = (ev: KeyboardEvent) => {
-      // Chat and menus handle their own Escape first and mark it handled.
-      if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
-      ev.preventDefault();
-      onExit();
+      if (ev.key !== "Escape" || ev.isComposing) return;
+      // Wait until every handler has seen the key: an open chat or menu takes this Escape and marks
+      // it handled, whichever listener happens to run first. The next Escape puts the pen down.
+      setTimeout(() => { if (!ev.defaultPrevented) onExit(); });
     };
 
     canvas.addEventListener("pointerdown", onDown);

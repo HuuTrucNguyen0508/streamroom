@@ -150,7 +150,7 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
           ? peek.permanent
             ? "Nobody's here yet. This link always works, so friends can bookmark it."
             : "Nobody's here yet. Join first, then send the link to your friends."
-          : `${inside === 1 ? "One person is" : `${inside} people are`} inside. ${free === 1 ? "Yours is the last seat." : `There's room for ${free} more.`}`;
+          : `${inside === 1 ? "One person is" : `${inside} people are`} inside. ${free <= 0 ? "Your seat is still held from before, so you can rejoin." : free === 1 ? "Yours is the last seat." : `There's room for ${free} more.`}`;
 
   return (
     <main class="lobby" data-screen="lobby">
