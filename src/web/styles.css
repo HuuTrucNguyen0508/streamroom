@@ -1029,11 +1029,17 @@ select.input {
   padding-inline: 0.6rem;
 }
 
-.btn-dock.is-off,
-.btn-dock.is-off:hover:not(:disabled) {
+.btn-dock.is-off {
   color: var(--flare);
   background: var(--flare-soft);
   border-color: rgb(239 111 94 / 0.35);
+}
+
+/* Hover deepens the tint instead of dropping it, so a muted or deafened button still reads as off. */
+.btn-dock.is-off:hover:not(:disabled) {
+  color: var(--flare);
+  background: rgb(239 111 94 / 0.26);
+  border-color: rgb(239 111 94 / 0.5);
 }
 
 .btn-dock.is-live {

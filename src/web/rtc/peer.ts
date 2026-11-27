@@ -199,18 +199,19 @@ export class PeerLink {
     }
   }
 
-  /** Make sure bitrate, framerate and degradation preference stick (some browsers reset them on negotiation). */
-  /**
-   * One parameter update at a time per link: overlapping getParameters/setParameters on a sender
-   * reject, which would leave the old bitrate in place. Each run reads the options fresh.
-   */
   private sendParams: Promise<void> = Promise.resolve();
+  /**
+   * Make sure bitrate, framerate and degradation preference stick (some browsers reset them on
+   * negotiation). One update at a time per link: overlapping getParameters/setParameters on a
+   * sender reject, which would leave the old bitrate in place. Each run reads the options fresh.
+   */
   private applySendParameters(): Promise<void> {
     this.sendParams = this.sendParams.then(() => this.applySendParametersNow(), () => this.applySendParametersNow());
     return this.sendParams;
   }
 
   private async applySendParametersNow(): Promise<void> {
+    if (this.closed) return;
     for (const { transceiver, options } of this.outgoing) {
       const sender = transceiver.sender;
       if (!sender.track || transceiver.currentDirection === "stopped") continue;

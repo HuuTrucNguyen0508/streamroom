@@ -736,14 +736,15 @@ export class Call {
    * Changes run one at a time in the order picked, so the last pick is the one that stays.
    */
   setSharePreset(presetId: PresetId): Promise<void> {
-    const run = this.presetQueue.then(() => this.setSharePresetNow(presetId));
+    // A pick belongs to the share it was made on, not one started while it waited in line.
+    const stream = this.screen;
+    const run = this.presetQueue.then(() => this.setSharePresetNow(presetId, stream));
     this.presetQueue = run.catch(() => undefined);
     return run;
   }
 
-  private async setSharePresetNow(presetId: PresetId): Promise<void> {
-    const stream = this.screen;
-    if (!stream || !this.state.share || this.state.share.preset === presetId) return;
+  private async setSharePresetNow(presetId: PresetId, stream: MediaStream | null): Promise<void> {
+    if (!stream || stream !== this.screen || !this.state.share || this.state.share.preset === presetId) return;
     const preset = PRESETS[presetId];
     const video = stream.getVideoTracks()[0];
     if (video) {

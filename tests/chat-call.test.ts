@@ -319,3 +319,30 @@ it("applies quality picks in order, so a quick change back sticks", async () => 
   expect(call.view.self.share?.preset).toBe("text");
   expect(video.contentHint).toBe("detail");
 });
+it("drops a queued quality pick when its share was replaced meanwhile", async () => {
+  vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+  const call = setup();
+  const pending: (() => void)[] = [];
+  const track = (id: string) => ({ kind: "video", contentHint: "", stop() {}, addEventListener() {}, getSettings: () => ({}), applyConstraints: vi.fn(() => new Promise<void>((done) => pending.push(done))), id });
+  const screen = (id: string, video: ReturnType<typeof track>) => ({ id, getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video], addTrack() {}, removeTrack() {} }) as unknown as MediaStream;
+  const first = track("v1");
+  let sharing = call.startShare("text");
+  await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+  capture.resolve!(screen("s1", first));
+  await sharing;
+  const toMotion = call.setSharePreset("motion");
+  const backToText = call.setSharePreset("text"); // Queued behind the first, on share s1.
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  // A new share at Motion starts before the first change finishes.
+  capture.resolve = null;
+  sharing = call.startShare("motion");
+  await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+  const second = track("v2");
+  capture.resolve!(screen("s2", second));
+  await sharing;
+  pending.shift()!();
+  await toMotion;
+  await backToText;
+  expect(call.view.self.share).toMatchObject({ streamId: "s2", preset: "motion" });
+  expect(second.applyConstraints).not.toHaveBeenCalled();
+});

@@ -49,7 +49,8 @@ test("deafen silences the room and shows on your seat; quality changes without r
 
     // D brings her back, with the mic as it was before. Holding it down toggles only once.
     await ada.keyboard.down("d");
-    await ada.waitForTimeout(200); // A held key repeats after the page has re-rendered.
+    // A held key repeats after the page has re-rendered with the first press.
+    await expect(ada.getByTestId("deafen")).toHaveAttribute("aria-pressed", "false");
     await ada.keyboard.down("d"); // An auto-repeat keydown (repeat: true).
     await ada.keyboard.up("d");
     await expect(ada.getByTestId("deafen")).toHaveAttribute("aria-pressed", "false");
@@ -69,21 +70,18 @@ test("deafen silences the room and shows on your seat; quality changes without r
     await expect(ada.getByTestId("stage")).toContainText("Motion and games");
     expect(await streamId()).toBe(before);
     await expect(ada.locator(".toast")).toHaveCount(0);
-    // Stopping the share with the quality menu open doesn't leave a share menu open behind it.
-    await ben.getByTestId("share-quality").click();
-    await expect(ben.getByRole("menu", { name: "Share quality" })).toBeVisible();
-    await ben.getByTestId("stop-share").click();
-    await expect(ben.getByRole("menu")).toHaveCount(0);
-    await ben.getByTestId("share").click();
-    await ben.getByTestId("preset-motion").click();
-    await expect(ada.getByTestId("stage")).toContainText("Motion and games");
-    // The sender's video cap follows the preset: 12 Mbps.
+    // The running share's video cap follows the switch: 12 Mbps.
     await expect
       .poll(async () => {
         const all = await ben.evaluate(() => (window as unknown as { __streamroom: { stats(): Promise<PeerStats[]> } }).__streamroom.stats());
         return all[0]?.streams.find((s) => s.direction === "out" && s.kind === "video")?.maxBitrateKbps;
       })
       .toBe(12_000);
+    // Stopping the share with the quality menu open doesn't leave a share menu open behind it.
+    await ben.getByTestId("share-quality").click();
+    await expect(ben.getByRole("menu", { name: "Share quality" })).toBeVisible();
+    await ben.getByTestId("stop-share").click();
+    await expect(ben.getByRole("menu")).toHaveCount(0);
   } finally {
     for (const p of [ada, ben]) await p.context().close();
   }
