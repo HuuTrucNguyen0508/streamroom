@@ -182,6 +182,12 @@ export class PeerLink {
     return transceiver;
   }
 
+  /** Change how a track is sent (a new share preset) without renegotiating. */
+  setSendOptions(transceiver: RTCRtpTransceiver, options: SendOptions): void {
+    for (const entry of this.outgoing) if (entry.transceiver === transceiver) entry.options = options;
+    void this.applySendParameters();
+  }
+
   /** Stop sending a track for good. Triggers renegotiation; the m-line is recycled later. */
   removeTrack(transceiver: RTCRtpTransceiver): void {
     for (const entry of this.outgoing) if (entry.transceiver === transceiver) this.outgoing.delete(entry);

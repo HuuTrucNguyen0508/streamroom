@@ -91,7 +91,9 @@ Each friend's seat has a slider for their voice. When a friend shares a screen w
 
 The newest share takes the stage until you choose one yourself: pick its tab, draw on it, open it in fullscreen, or pop it out. After that, a friend who starts sharing gets a lit tab and a short note instead of taking over your screen. **Pop out** puts the share in a floating picture-in-picture window, so you can keep watching while you use another app.
 
-**Room sounds** plays a soft tone when a friend arrives or leaves, and for chat you haven't seen. A friend whose connection blips and comes straight back makes no sound. Turn it off in the menu next to Mute. The tab title shows how many chat messages you haven't read. Tones are skipped while you share system audio, so friends don't hear them. If the room is deleted or expires while you're reconnecting, the call says the room has ended instead of retrying forever.
+**Deafen** (the headphones next to Mute, or **D**) mutes everything the call plays and your mic in one step, and your seat shows "Deafened" to everyone. Turning it off puts your mic back as it was; unmuting also brings the room back. While you share, the arrow next to **Stop sharing** changes the quality without restarting the share, so friends keep watching without a break.
+
+**Room sounds** plays a soft tone when a friend arrives or leaves, and for chat you haven't seen. A friend whose connection blips and comes straight back makes no sound. Turn it off in the menu next to Mute. The tab title shows how many chat messages you haven't read, including ones sent while your connection was down. Tones are skipped while you share system audio, so friends don't hear them. If the room is deleted or expires while you're reconnecting, the call says the room has ended instead of retrying forever.
 
 ## Chat and files
 

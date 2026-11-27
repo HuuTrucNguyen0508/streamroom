@@ -14,6 +14,8 @@ export class AudioEngine {
   private sinkId = "";
   /** Players already playing; the rest are routed when they start (see play). */
   private readonly routable = new WeakSet<HTMLAudioElement>();
+  /** Deafened: every player is muted, keeping its volume for later. */
+  private deafened = false;
 
   resume(): void {
     if (this.ctx.state === "suspended") void this.ctx.resume().catch(() => undefined);
@@ -56,6 +58,7 @@ export class AudioEngine {
     el.autoplay = true;
     el.srcObject = stream;
     el.volume = volume;
+    el.muted = this.deafened;
     this.players.set(key, el);
     // Route the player only once it plays. A sink set on an element before its stream loads is
     // reported as applied while the call plays on the system default (FxSound), and setting the
@@ -77,6 +80,12 @@ export class AudioEngine {
       this.sinkId = previous;
       throw err;
     }
+  }
+
+  /** Silence everything the call plays, room tones included, without touching any volume. */
+  setDeafened(deafened: boolean): void {
+    this.deafened = deafened;
+    for (const el of this.players.values()) el.muted = deafened;
   }
 
   setVolume(keyPrefix: string, volume: number): void {

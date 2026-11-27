@@ -135,6 +135,8 @@ export class Call {
   private drops = 0;
   /** Set by leave(), so a mic or screen that finishes opening afterwards is stopped, not adopted. */
   private closed = false;
+  /** The mic's state when deafen was turned on, restored when it's turned off. */
+  private mutedBeforeDeafen = false;
   /** Mic switches run one at a time, in the order picked, so the last pick is the one that stays. */
   private micQueue: Promise<unknown> = Promise.resolve();
   private micMeter: Meter | null = null;
@@ -321,8 +323,9 @@ export class Call {
   private onMessage(msg: ServerMessage): void {
     switch (msg.t) {
       case "joined": {
+        const rejoining = this.selfId !== null;
         // A rejoin has a new member id, so nobody can request the old file cards any more.
-        if (this.selfId !== null) this.transfers.unshareAll();
+        if (rejoining) this.transfers.unshareAll();
         this.ownIds.add(msg.you);
         this.selfId = msg.you;
         this.resume = msg.resume;
@@ -343,11 +346,18 @@ export class Call {
           if (index !== -1) unmatched.splice(index, 1);
         }
         const fromOthers = history.filter((e) => !this.ownIds.has(e.from)).length;
-        this.unread = this.chatOpen && !globalThis.document?.hidden ? 0 : this.chat.length === 0 ? fromOthers : Math.min(this.unread, fromOthers);
+        // Messages sent while we were away. Member ids are new on every join, so a room that emptied
+        // and restarted its seqs can't pass for entries we already have.
+        const key = (e: ChatEntry) => `${e.from}/${e.seq}/${e.at}`;
+        const known = new Set(this.chat.map(key));
+        const arrived = history.filter((e) => !this.ownIds.has(e.from) && !known.has(key(e))).length;
+        const seen = this.chatOpen && !globalThis.document?.hidden;
+        this.unread = seen ? 0 : this.chat.length === 0 ? fromOthers : Math.min(this.unread, fromOthers - arrived) + arrived;
         this.chat = this.keepDownloads(history);
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
         this.phase = "in-call";
+        if (rejoining && arrived > 0 && !seen) this.cue("chat");
         this.emit();
         return;
       }
@@ -558,7 +568,20 @@ export class Call {
   }
 
   setMuted(muted: boolean): void {
-    this.state = { ...this.state, muted };
+    // Unmuting while deafened means coming back: hear the room again too.
+    if (!muted && this.state.deafened) this.audio.setDeafened(false);
+    this.state = { ...this.state, muted, deafened: muted && this.state.deafened === true };
+    for (const t of this.mic?.getAudioTracks() ?? []) t.enabled = !muted;
+    this.broadcastState();
+  }
+
+  /** Hear nothing and say nothing, then come back with the mic as it was. */
+  setDeafened(deafened: boolean): void {
+    if (deafened === (this.state.deafened === true)) return;
+    if (deafened) this.mutedBeforeDeafen = this.state.muted;
+    const muted = deafened || this.mutedBeforeDeafen;
+    this.audio.setDeafened(deafened);
+    this.state = { ...this.state, muted, deafened };
     for (const t of this.mic?.getAudioTracks() ?? []) t.enabled = !muted;
     this.broadcastState();
   }
@@ -705,6 +728,25 @@ export class Call {
     this.notice = null;
     try { localStorage.setItem("streamroom:share-audio", source); } catch { /* Storage is optional. */ }
     if (this.state.share) this.state = { ...this.state, share: { ...this.state.share, hasAudio: track !== null } };
+    this.broadcastState();
+  }
+
+  /** Change the share's quality without stopping it, so viewers keep their stage, pop-out and marks. */
+  async setSharePreset(presetId: PresetId): Promise<void> {
+    const stream = this.screen;
+    if (!stream || !this.state.share || this.state.share.preset === presetId) return;
+    const preset = PRESETS[presetId];
+    const video = stream.getVideoTracks()[0];
+    if (video) {
+      await video.applyConstraints({ width: { max: preset.width }, height: { max: preset.height }, frameRate: { ideal: preset.frameRate, max: preset.frameRate } });
+      video.contentHint = preset.contentHint;
+    }
+    if (this.screen !== stream || !this.state.share) return;
+    const options = { maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate, degradation: preset.degradation };
+    for (const [link, s] of this.senders) {
+      for (const t of s.screen) if (t !== s.screenAudio) link.setSendOptions(t, options);
+    }
+    this.state = { ...this.state, share: { ...this.state.share, preset: presetId } };
     this.broadcastState();
   }
 

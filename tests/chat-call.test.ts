@@ -9,7 +9,7 @@ vi.mock("../src/web/rtc/signaling.ts", () => ({ Signaling: class {
   send(msg: ClientMessage) { signal.sent.push(msg); }
   close() {}
 } }));
-vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { stop() {} setVolume() {} play() {} close() {} meter() { return { level: () => 0, dispose() {} }; } } }));
+vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { deafened = false; setDeafened(on: boolean) { this.deafened = on; } stop() {} setVolume() {} play() {} close() {} meter() { return { level: () => 0, dispose() {} }; } } }));
 const cues = vi.hoisted(() => [] as string[]);
 vi.mock("../src/web/rtc/cues.ts", () => ({ Cues: class { prepare() {} play(cue: string) { cues.push(cue); } } }));
 const capture = vi.hoisted(() => ({ resolve: null as ((s: MediaStream) => void) | null, asked: [] as (string | null)[] }));
@@ -235,4 +235,60 @@ it("applies mic picks in the order they were made, so the last pick stays", asyn
   await second;
   expect(call.view.micDeviceId).toBe("B");
   expect(call.view.self.hasMic).toBe(true);
+});
+it("counts chat sent while we were reconnecting, even when we'd read everything before", () => {
+  const call = setup();
+  const friend = "friend0001" as MemberId;
+  const seen = {seq:1,from:friend,name:"Friend",at:1,body:{kind:"text" as const,text:"before"}};
+  signal.events!.message({t:"chat",entry:seen});
+  call.setChatOpen(true);
+  call.setChatOpen(false);
+  expect(call.view.unread).toBe(0);
+  cues.length = 0;
+  const missed = [2, 3].map((seq) => ({...seen, seq, at: seq, body:{kind:"text" as const,text:`missed ${seq}`}}));
+  signal.events!.drop();
+  signal.events!.message({t:"joined",you:"sender0002" as MemberId,resume:"token",chat:[seen, ...missed],room:{hostId:friend,locked:false,members:[]}});
+  expect(call.view.unread).toBe(2);
+  expect(cues).toEqual(["chat"]);
+  // A room that emptied and started over reuses seq 1, under a new member id.
+  signal.events!.message({t:"joined",you:"sender0003" as MemberId,resume:"token",chat:[{...seen, from:"friend0002" as MemberId, at: 9}],room:{hostId:friend,locked:false,members:[]}});
+  expect(call.view.unread).toBe(1);
+});
+it("deafens: mutes the mic and the room, then restores the mic as it was", () => {
+  const call = setup();
+  const audio = (call as unknown as { audio: { deafened: boolean } }).audio;
+  const lastState = () => (signal.sent.filter((m) => m.t === "state").at(-1) as { state: { muted: boolean; deafened?: boolean } }).state;
+  call.setDeafened(true);
+  expect(call.view.self).toMatchObject({ muted: true, deafened: true });
+  expect(lastState()).toMatchObject({ muted: true, deafened: true });
+  expect(audio.deafened).toBe(true);
+  call.setDeafened(false);
+  expect(call.view.self).toMatchObject({ muted: false, deafened: false });
+  expect(audio.deafened).toBe(false);
+  // Muted before deafening stays muted after.
+  call.setMuted(true);
+  call.setDeafened(true);
+  call.setDeafened(false);
+  expect(call.view.self.muted).toBe(true);
+  // Unmuting while deafened brings the room back too.
+  call.setDeafened(true);
+  call.setMuted(false);
+  expect(call.view.self).toMatchObject({ muted: false, deafened: false });
+  expect(audio.deafened).toBe(false);
+});
+it("changes the share's quality without stopping it", async () => {
+  vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+  const call = setup();
+  const video = { kind: "video", contentHint: "", stop() {}, addEventListener() {}, getSettings: () => ({}), applyConstraints: vi.fn(async () => undefined) };
+  const stream = { id: "screen1", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video], addTrack() {}, removeTrack() {} } as unknown as MediaStream;
+  const sharing = call.startShare("text");
+  await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+  capture.resolve!(stream);
+  await sharing;
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "text" });
+  await call.setSharePreset("motion");
+  expect(video.applyConstraints).toHaveBeenCalledWith({ width: { max: 2560 }, height: { max: 1440 }, frameRate: { ideal: 60, max: 60 } });
+  expect(video.contentHint).toBe("motion");
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "motion" });
+  expect(call.view.localScreen).toBe(stream);
 });
