@@ -72,7 +72,8 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
         if (cancelled) return;
         setDevices(list);
         const opened = s.getAudioTracks()[0]?.getSettings().deviceId;
-        if (!relinked.current) {
+        // Without names (the list failed) the search waits for a later open.
+        if (!relinked.current && list.length > 0) {
           relinked.current = true;
           // The browser can give the saved mic a new id on a later visit; find it by name and open that
           // instead. Not ready until then, so Join can't take the wrong mic.
@@ -227,7 +228,13 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
               setAttempt((n) => n + 1);
             }}
           >
-            {devices.length === 0 && <option value="">{mic.kind === "asking" ? "Waiting for permission" : "No microphone"}</option>}
+            {devices.length === 0 &&
+              (mic.kind === "ready" ? (
+                // The browser didn't list its mics, but one opened: name that one.
+                <option value={mic.stream.getAudioTracks()[0]?.getSettings().deviceId ?? ""}>{mic.stream.getAudioTracks()[0]?.label || "Default microphone"}</option>
+              ) : (
+                <option value="">{mic.kind === "asking" ? "Waiting for permission" : "No microphone"}</option>
+              ))}
             {devices.map((d, i) => (
               <option key={d.deviceId} value={d.deviceId}>
                 {d.label || `Microphone ${i + 1}`}

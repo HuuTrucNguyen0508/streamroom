@@ -321,6 +321,26 @@ it("says so when your mic is unplugged and there's no other one", async () => {
   expect(lastState.state.hasMic).toBe(false);
   call.leave();
 });
+it("an unplug skipped for a newer pick doesn't count toward giving up", async () => {
+  capture.asked = [];
+  const call = joinWithMic();
+  const voiceOf = () => (call as unknown as { voice: { ended: () => void } }).voice;
+  // Two picks, each with the mic it replaces dropping meanwhile: both unplugs are skipped.
+  for (const id of ["B", "C"]) {
+    const old = voiceOf();
+    const pick = call.switchMic(id);
+    await vi.waitFor(() => expect(capture.asked.at(-1)).toBe(id));
+    old.ended();
+    capture.resolve!(fakeMic(id, id));
+    await pick;
+  }
+  // So a real unplug now still recovers.
+  voiceOf().ended();
+  await vi.waitFor(() => expect(capture.asked).toEqual(["B", "C", null]));
+  capture.resolve!(fakeMic("D", "Laptop mic"));
+  await vi.waitFor(() => expect(call.view.notice).toBe("Your microphone disconnected. Switched to Laptop mic."));
+  call.leave();
+});
 it("a mic picked while the old one is unplugged stays; the unplug doesn't override it", async () => {
   capture.asked = [];
   const call = joinWithMic();
@@ -359,15 +379,20 @@ it("gives up on a mic that keeps dropping, instead of recovering in a loop", asy
   await vi.waitFor(() => expect(capture.asked).toEqual([null]));
   capture.resolve!(fakeMic("B", "Laptop mic"));
   await vi.waitFor(() => expect(call.view.micDeviceId).toBe("B"));
-  // The stand-in drops straight away too.
+  // One quick drop more is allowed (a Bluetooth headset reconnecting)...
+  (call as unknown as { voice: { ended: () => void } }).voice.ended();
+  await vi.waitFor(() => expect(capture.asked).toEqual([null, null]));
+  capture.resolve!(fakeMic("C", "Webcam mic"));
+  await vi.waitFor(() => expect(call.view.notice).toBe("Your microphone disconnected. Switched to Webcam mic."));
+  // ...a third isn't.
   (call as unknown as { voice: { ended: () => void } }).voice.ended();
   await vi.waitFor(() => expect(call.view.self.hasMic).toBe(false));
-  expect(capture.asked).toEqual([null]);
+  expect(capture.asked).toEqual([null, null]);
   expect(call.view.notice).toBe("Your microphone disconnected. Plug it back in, then choose Turn on mic.");
   // Turning it back on clears that notice.
   const on = call.enableMic();
-  await vi.waitFor(() => expect(capture.asked).toEqual([null, "B"]));
-  capture.resolve!(fakeMic("B", "Laptop mic"));
+  await vi.waitFor(() => expect(capture.asked).toEqual([null, null, "C"]));
+  capture.resolve!(fakeMic("C", "Webcam mic"));
   await on;
   expect(call.view.self.hasMic).toBe(true);
   expect(call.view.notice).toBe(null);

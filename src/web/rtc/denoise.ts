@@ -108,6 +108,10 @@ export class Voice {
         const node = await this.loading;
         if (this.disposed) { node.destroy(); return; }
         this.filter = node;
+      } catch (err) {
+        // The mic went away while the filter loaded (its audio context is closed): nothing to report.
+        if (this.disposed) return;
+        throw err;
       } finally {
         this.loading = null;
       }

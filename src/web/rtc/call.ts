@@ -47,8 +47,8 @@ export interface RemoteView {
   screen: MediaStream | null;
 }
 
-/** A second unplug this soon after a recovery stops recovering. */
-const MIC_FLAP_MS = 5000;
+/** After two recoveries this close together, a third drop stops recovering: the device keeps dropping. */
+const MIC_FLAP_MS = 10_000;
 const MIC_GONE = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
 
 export interface CallView {
@@ -175,7 +175,8 @@ export class Call {
   /** The nudge already showed during this mute. */
   private talkNudged = false;
   private mutedTalking = false;
-  private lastMicRecovery = -Infinity;
+  /** When recent unplug recoveries succeeded. */
+  private micRecoveries: number[] = [];
   private screen: MediaStream | null = null;
   private browserAudio: MediaStreamTrack | null = null;
   private audioSource = savedAudioSource();
@@ -683,15 +684,20 @@ export class Call {
   private micEnded(voice: Voice): void {
     // Checked when its turn in the queue comes: a mic picked meanwhile has already replaced this one.
     const current = () => voice === this.voice && !this.closed;
-    const now = Date.now();
-    // A device that keeps dropping (a flaky USB or Bluetooth link) would make this loop: stop and let you choose.
-    const flapping = now - this.lastMicRecovery < MIC_FLAP_MS;
-    this.lastMicRecovery = now;
+    const still = () => {
+      if (!current()) return false;
+      // A device that keeps dropping (a flaky USB or Bluetooth link) would make this loop: stop and let you choose.
+      // Two quick ones are allowed; a Bluetooth headset often reconnects once right after it's picked up.
+      const now = Date.now();
+      this.micRecoveries = this.micRecoveries.filter((at) => now - at < MIC_FLAP_MS);
+      if (this.micRecoveries.length >= 2) throw new Error("The microphone keeps dropping");
+      return true;
+    };
     // The default device; the saved choice stays, so plugging it back in and picking it again is one click.
-    const recovery = flapping ? Promise.reject(new Error("The microphone keeps dropping")) : this.replaceMic(null, { still: current });
-    recovery
+    this.replaceMic(null, { still })
       .then((applied) => {
         if (!applied || this.closed) return;
+        this.micRecoveries.push(Date.now());
         const label = this.voice?.label;
         this.notice = label ? `Your microphone disconnected. Switched to ${label}.` : "Your microphone disconnected. Switched to another microphone.";
         this.emit();
