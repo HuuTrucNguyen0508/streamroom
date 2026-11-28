@@ -17,14 +17,22 @@ export function firstArrived(chat: readonly ChatEntry[], own: ReadonlySet<string
   return { fresh: chat.slice(seen + 1).find((e) => !own.has(e.from)) ?? null, replaced: false };
 }
 
+/** The first missed entry, remembered by its key and its time. */
+export interface FirstMissed {
+  key: string;
+  at: number;
+}
+
+export const firstMissedOf = (e: ChatEntry): FirstMissed => ({ key: entryKey(e), at: e.at });
+
 /**
  * The friends' entries from the first missed one on, and the one to jump to. If the first missed
- * entry was trimmed from the front (the chat keeps 500), everything after it is still missed: count
- * from the oldest kept friend's entry instead.
+ * entry was trimmed from the front (the chat keeps 500), the ones sent since it are still missed:
+ * count those, which leaves out file cards kept from before.
  */
-export function missed(chat: readonly ChatEntry[], own: ReadonlySet<string>, first: string | null): { count: number; target: ChatEntry | null } {
+export function missed(chat: readonly ChatEntry[], own: ReadonlySet<string>, first: FirstMissed | null): { count: number; target: ChatEntry | null } {
   if (first === null) return { count: 0, target: null };
-  const at = chat.findIndex((e) => entryKey(e) === first);
-  const rest = chat.slice(Math.max(at, 0)).filter((e) => !own.has(e.from));
+  const index = chat.findIndex((e) => entryKey(e) === first.key);
+  const rest = (index === -1 ? chat.filter((e) => e.at >= first.at) : chat.slice(index)).filter((e) => !own.has(e.from));
   return { count: rest.length, target: rest[0] ?? null };
 }

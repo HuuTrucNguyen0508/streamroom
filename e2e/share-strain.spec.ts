@@ -98,6 +98,22 @@ test("on a fullscreen share, the newest problem shows, and a repeat shows again"
     await pickSource();
     await expect(notes).toHaveText(sourceError);
     await expect(page.getByRole("alert")).toContainText(sourceError);
+    // A newer notice that clears itself (the mic coming back) falls back to the error in the banner,
+    // but that isn't news: it doesn't come back onto the picture.
+    await expect(notes).toHaveCount(0, { timeout: 10_000 });
+    await notice("Your microphone disconnected.");
+    await expect(notes).toHaveText("Your microphone disconnected.");
+    await page.evaluate(() => {
+      const call = (window as unknown as { __streamroom: { notice: string | null; emit(): void } }).__streamroom;
+      call.notice = null;
+      call.emit();
+    });
+    await expect(page.getByRole("alert")).toContainText(sourceError);
+    // Checked at once, not retried: an old error put back on the picture would clear itself in 8 s.
+    await page.waitForTimeout(500);
+    expect(await notes.count()).toBe(0);
+    await page.waitForTimeout(1000);
+    expect(await notes.count()).toBe(0);
   } finally {
     await context.close();
   }

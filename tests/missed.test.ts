@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatEntry, MemberId } from "../src/shared/protocol.ts";
-import { entryKey, firstArrived, missed } from "../src/web/ui/missed.ts";
+import { entryKey, firstArrived, firstMissedOf, missed } from "../src/web/ui/missed.ts";
 import { latestNotice } from "../src/web/ui/notes.ts";
 
 const me = "me00000001" as MemberId;
@@ -18,7 +18,7 @@ describe("missed chat", () => {
 
   it("counts from the first missed message and points at it", () => {
     const chat = [...seqs(3), msg(bea, 4), msg(me, 5), msg(bea, 6)];
-    expect(missed(chat, own, entryKey(chat[3]!))).toEqual({ count: 2, target: chat[3] });
+    expect(missed(chat, own, firstMissedOf(chat[3]!))).toEqual({ count: 2, target: chat[3] });
     expect(missed(chat, own, null)).toEqual({ count: 0, target: null });
   });
 
@@ -34,7 +34,7 @@ describe("missed chat", () => {
     const five = [...withMine, ...seqs(5, bea, 32).map((e) => ({ ...e, at: 3000 + e.seq }))];
     const { fresh } = firstArrived(five, own, entryKey(withMine.at(-1)!));
     expect(fresh?.seq).toBe(32);
-    expect(missed(five, own, entryKey(fresh!))).toEqual({ count: 5, target: fresh });
+    expect(missed(five, own, firstMissedOf(fresh!))).toEqual({ count: 5, target: fresh });
   });
 
   it("starts over when the history was replaced (a rejoin)", () => {
@@ -46,7 +46,16 @@ describe("missed chat", () => {
   it("counts from the oldest kept friend's message once the first missed one was trimmed", () => {
     const chat = seqs(10, bea, 100);
     const trimmed = msg(bea, 50);
-    expect(missed(chat, own, entryKey(trimmed))).toEqual({ count: 10, target: chat[0] });
+    expect(missed(chat, own, firstMissedOf(trimmed))).toEqual({ count: 10, target: chat[0] });
+  });
+
+  it("after a trim, doesn't count a file card kept from before the first missed message", () => {
+    // Ada had read Bea's file (kept at the front); the first message she missed (51) was trimmed.
+    const kept: ChatEntry = { ...msg(bea, 1), body: { kind: "file", file: { id: "AAAAAAAAAAAAAAAA" as never, name: "p.png", size: 1, mime: "image/png" } } };
+    const chat = [kept, ...seqs(500, bea, 52)];
+    const result = missed(chat, own, firstMissedOf(msg(bea, 51)));
+    expect(result.count).toBe(500);
+    expect(result.target).toBe(chat[1]);
   });
 
   it("tells same-numbered messages apart by sender and time", () => {

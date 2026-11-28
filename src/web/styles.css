@@ -592,6 +592,12 @@ select.input {
   min-width: 0;
 }
 
+/* When it's tight, badges move to a new line whole instead of pushing the buttons off the screen. */
+.rail-left {
+  flex-wrap: wrap;
+  row-gap: 0.1rem;
+}
+
 .rail-right {
   gap: 0.25rem;
 }
@@ -636,6 +642,8 @@ select.input {
   color: var(--tungsten);
   background: var(--ink-raised);
   border: 1px solid var(--seam);
+  /* It hangs over whatever is below the bar (the chat's close button, the banner's Dismiss). */
+  pointer-events: none;
 }
 
 .banner {
@@ -1419,7 +1427,8 @@ select.input {
 }
 
 @media (max-width: 720px) {
-  /* Hidden from sight only: the icons are aria-hidden, so the label is still each button's name. */
+  /* Hidden from sight only (the same rules as .sr-only): the icons are aria-hidden, so the label is
+     still each button's name. */
   .rail .label,
   .dock .label {
     position: absolute;
@@ -1498,7 +1507,6 @@ select.input {
 
   .rail-seats {
     font-size: 0.8125rem;
-    white-space: nowrap;
   }
 
   .rail-right {

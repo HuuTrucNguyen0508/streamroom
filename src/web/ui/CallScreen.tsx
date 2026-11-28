@@ -67,7 +67,10 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const raised = useRef({ error: errorSeq, notice: view.noticeSeq, last: "notice" as "error" | "notice" });
   if (errorSeq !== raised.current.error) raised.current = { ...raised.current, error: errorSeq, last: "error" };
   if (view.noticeSeq !== raised.current.notice) raised.current = { ...raised.current, notice: view.noticeSeq, last: "notice" };
-  const shownNotice = latestNotice(raised.current.last, error, errorSeq, view.notice, view.noticeSeq);
+  const latest = latestNotice(raised.current.last, error, errorSeq, view.notice, view.noticeSeq);
+  // Keyed by how many problems have been raised, not by which one shows: clearing the newest falls
+  // back to an older one, which isn't news, so it isn't read out again or put on a fullscreen share.
+  const shownNotice = latest && { text: latest.text, key: String(errorSeq + view.noticeSeq) };
   const focusChatInput = useRef(true);
   const callRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
@@ -671,10 +674,10 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, dr
   const names = useMemo(() => new Map(view.members.map((m) => [m.id, m.name])), [view.members]);
   return (
     <section class="stage" ref={stageRef} aria-label={`${share.name === "You" ? "Your" : `${share.name}'s`} screen`}>
-      {full && (toast || freshNotice || view.mutedTalking) && (
+      {full && (toast || (freshNotice && freshNotice === notice?.text) || view.mutedTalking) && (
         // The call's announcer reads these out; here they only need to be seen.
         <div class="stage-notes" aria-hidden="true" data-testid="stage-notes">
-          {freshNotice && <span class="stage-note is-alert">{freshNotice}</span>}
+          {freshNotice && freshNotice === notice?.text && <span class="stage-note is-alert">{freshNotice}</span>}
           {toast && <span class="stage-note">{toast}</span>}
           {view.mutedTalking && <span class="stage-note is-alert">{mutedHint(true)}</span>}
         </div>

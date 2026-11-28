@@ -7,7 +7,7 @@ import { initials } from "./hooks.ts";
 import { AttachIcon, CloseIcon, DownloadIcon, SendIcon } from "./icons.tsx";
 import { usePreviewUrl } from "./preview.ts";
 import { linkify } from "./linkify.ts";
-import { entryKey, firstArrived, missed } from "./missed.ts";
+import { entryKey, firstArrived, firstMissedOf, missed, type FirstMissed } from "./missed.ts";
 
 /** A file picked, pasted or dropped, waiting in the composer until Send. */
 export interface Staged {
@@ -63,7 +63,7 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
   const pinned = useRef(true);
   // The first of friends' messages that arrived while the reader was scrolled up (see missed.ts).
   // The count is read from the chat itself, so it can't drift from what's there.
-  const [firstMissed, setFirstMissed] = useState<string | null>(null);
+  const [firstMissed, setFirstMissed] = useState<FirstMissed | null>(null);
   const lastSeen = useRef<string | null>(view.chat.length ? entryKey(view.chat.at(-1)!) : null);
   const { count: missedCount, target: missedTarget } = missed(view.chat, view.ownIds, firstMissed);
   const [viewing, setViewing] = useState<{ url: string; name: string } | null>(null);
@@ -100,22 +100,22 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
     };
   }, []);
 
+  const newestKey = view.chat.length ? entryKey(view.chat.at(-1)!) : null;
   // Follow new messages unless the reader has scrolled up to read older ones.
   useLayoutEffect(() => {
     const list = listRef.current;
     if (list && pinned.current) list.scrollTop = list.scrollHeight;
-  }, [view.chat.at(-1)?.seq, view.chat.at(-1)?.from]);
+  }, [newestKey]);
 
   // In the same layout pass as the follow above: a message shown at the bottom counts as seen even
   // if the reader scrolls up before the next frame.
-  const newestKey = view.chat.length ? entryKey(view.chat.at(-1)!) : null;
   useLayoutEffect(() => {
     if (pinned.current) { lastSeen.current = newestKey; return; }
     const { fresh, replaced } = firstArrived(view.chat, view.ownIds, lastSeen.current);
     lastSeen.current = newestKey;
     // A replaced history (a rejoin) has nothing to point back to: start over from here.
     if (replaced) setFirstMissed(null);
-    else if (fresh) setFirstMissed((f) => f ?? entryKey(fresh));
+    else if (fresh) setFirstMissed((f) => f ?? firstMissedOf(fresh));
   }, [newestKey]);
 
   const jumpToMissed = () => {
@@ -145,8 +145,9 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
     if (!list) return;
     const observer = new ResizeObserver(() => {
       if (pinned.current) list.scrollTop = list.scrollHeight;
-      // Grown so everything fits (a rotation, a wider window): nothing left to scroll to.
-      else if (list.scrollHeight <= list.clientHeight) { pinned.current = true; setFirstMissed(null); }
+      // Grown so the rest fits (a rotation, a wider window): at the bottom without a scroll event.
+      // Same margin as onScroll, which also covers the pill's own height.
+      else if (list.scrollHeight - list.scrollTop - list.clientHeight < 48) { pinned.current = true; setFirstMissed(null); }
     });
     observer.observe(list);
     for (const child of list.children) observer.observe(child);
