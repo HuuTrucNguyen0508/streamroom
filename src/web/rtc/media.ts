@@ -28,6 +28,33 @@ export async function getMic(deviceId: string | null): Promise<MediaStream> {
   }
 }
 
+const MIC_KEY = "streamroom:mic";
+
+/** The microphone last picked by name. Its id can change between visits, so its label is kept too. */
+export interface SavedMic {
+  id: string;
+  label: string;
+}
+
+export function savedMic(): SavedMic | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(MIC_KEY) ?? "null") as Partial<SavedMic> | null;
+    return typeof saved?.id === "string" && saved.id !== "" ? { id: saved.id, label: typeof saved.label === "string" ? saved.label : "" } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveMic(mic: SavedMic): void {
+  try { localStorage.setItem(MIC_KEY, JSON.stringify(mic)); } catch { /* Storage is optional. */ }
+}
+
+/** The saved mic among these devices: by id, or by label when the browser has given it a new id. */
+export function findSavedMic(devices: Pick<MediaDeviceInfo, "deviceId" | "label">[], saved: SavedMic | null): string | null {
+  if (!saved) return null;
+  return (devices.find((d) => d.deviceId === saved.id) ?? devices.find((d) => saved.label !== "" && d.label === saved.label))?.deviceId ?? null;
+}
+
 export async function listMics(): Promise<MediaDeviceInfo[]> {
   const devices = await navigator.mediaDevices.enumerateDevices();
   return devices.filter((d) => d.kind === "audioinput" && d.deviceId !== "");

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { RoomId, RoomPeek } from "../../shared/protocol.ts";
 import { readResume } from "../rtc/call.ts";
-import { getMic, listMics } from "../rtc/media.ts";
+import { findSavedMic, getMic, listMics, saveMic, savedMic } from "../rtc/media.ts";
 import { Notice } from "./App.tsx";
 import { MicIcon } from "./icons.tsx";
 import { rememberRoom } from "./YourRooms.tsx";
@@ -32,7 +32,8 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
   const [name, setName] = useState(savedName);
   const [mic, setMic] = useState<MicStatus>({ kind: "asking" });
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [deviceId, setDeviceId] = useState<string | null>(null);
+  // The mic picked last time; if it's gone, getMic opens the default one instead.
+  const [deviceId, setDeviceId] = useState<string | null>(() => savedMic()?.id ?? null);
   const handedOff = useRef(false);
   const meterRef = useRef<HTMLDivElement>(null);
 
@@ -61,7 +62,14 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
         if (cancelled) return s.getTracks().forEach((t) => t.stop());
         stream = s;
         setMic({ kind: "ready", stream: s });
-        setDevices(await listMics());
+        const list = await listMics();
+        if (cancelled) return;
+        setDevices(list);
+        // The browser can give the saved mic a new id on a later visit; find it by name and open it.
+        const saved = savedMic();
+        const want = findSavedMic(list, saved);
+        if (saved && want && want !== saved.id) saveMic({ ...saved, id: want });
+        if (want && want !== deviceId && want !== s.getAudioTracks()[0]?.getSettings().deviceId) setDeviceId(want);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -193,8 +201,12 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
             class="input"
             name="mic"
             disabled={devices.length === 0}
-            value={deviceId ?? (mic.kind === "ready" ? mic.stream.getAudioTracks()[0]?.getSettings().deviceId : "") ?? ""}
-            onChange={(e) => setDeviceId(e.currentTarget.value)}
+            value={(mic.kind === "ready" ? mic.stream.getAudioTracks()[0]?.getSettings().deviceId : null) ?? deviceId ?? ""}
+            onChange={(e) => {
+              const id = e.currentTarget.value;
+              setDeviceId(id);
+              saveMic({ id, label: devices.find((d) => d.deviceId === id)?.label ?? "" });
+            }}
           >
             {devices.length === 0 && <option value="">{mic.kind === "asking" ? "Waiting for permission" : "No microphone"}</option>}
             {devices.map((d, i) => (

@@ -21,7 +21,8 @@ import {
 import { AudioEngine, type Meter } from "./audio.ts";
 import { Voice } from "./denoise.ts";
 import { Cues } from "./cues.ts";
-import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, speakerBehindReplayer } from "./media.ts";
+import { MutedTalk, TALK_SAMPLE_MS } from "./talk.ts";
+import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, saveMic, speakerBehindReplayer } from "./media.ts";
 import { PeerLink } from "./peer.ts";
 import { AUDIO_MAX_BITRATE, PRESETS } from "./presets.ts";
 import { Signaling } from "./signaling.ts";
@@ -72,6 +73,8 @@ export interface CallView {
   members: RemoteView[];
   relayOnly: boolean;
   notice: string | null;
+  /** You've been talking while muted; shown once per mute. */
+  mutedTalking: boolean;
   /** Oldest first. Replaced by the room's history on every (re)join. */
   chat: ChatEntry[];
   unread: number;
@@ -160,6 +163,14 @@ export class Call {
   /** Mic switches run one at a time, in the order picked, so the last pick is the one that stays. */
   private micQueue: Promise<unknown> = Promise.resolve();
   private micMeter: Meter | null = null;
+  /** Hears your mic even while you're muted, only to notice you talking on mute. */
+  private talkMeter: Meter | null = null;
+  private readonly mutedTalk = new MutedTalk();
+  private talkTimer: ReturnType<typeof setInterval> | null = null;
+  private talkHide: ReturnType<typeof setTimeout> | null = null;
+  /** The nudge already showed during this mute. */
+  private talkNudged = false;
+  private mutedTalking = false;
   private screen: MediaStream | null = null;
   private browserAudio: MediaStreamTrack | null = null;
   private audioSource = savedAudioSource();
@@ -270,6 +281,7 @@ export class Call {
       callInDisplayAudio: this.callInDisplayAudio,
       relayOnly: this.options.relayOnly,
       notice: this.notice,
+      mutedTalking: this.mutedTalking,
       chat: this.chat,
       unread: this.unread,
       ownIds: this.ownIds,
@@ -615,13 +627,68 @@ export class Call {
     if (this.voice !== voice) this.voice?.dispose();
     this.micMeter?.dispose();
     this.micMeter = null;
+    this.talkMeter?.dispose();
+    this.talkMeter = null;
     this.voice = voice;
     this.mic = voice?.stream ?? null;
-    if (!voice) return;
+    if (!voice) return this.watchMutedTalk();
     for (const t of voice.stream.getAudioTracks()) t.enabled = !this.state.muted;
     // Metered after the filter, so a click doesn't light the speaking ring either.
     if (voice.stream.getAudioTracks().length > 0) this.micMeter = this.audio.meter(voice.stream);
+    if (voice.monitor.getAudioTracks().length > 0) this.talkMeter = this.audio.meter(voice.monitor);
+    voice.onEnded = () => this.micEnded(voice);
     this.applyNoiseFilter(voice);
+    this.watchMutedTalk();
+  }
+
+  /**
+   * Listen for talking only while muted on purpose (not deafened, which is a choice to be away), and
+   * only until the nudge has shown once. Any change of mute starts it over.
+   */
+  private watchMutedTalk(): void {
+    const watch = this.state.muted && this.state.deafened !== true && this.state.hasMic && this.talkMeter !== null && !this.closed;
+    if (watch) {
+      if (this.talkTimer || this.talkNudged) return;
+      this.talkTimer = setInterval(() => {
+        if (!this.mutedTalk.sample(this.talkMeter?.level() ?? 0)) return;
+        this.stopTalkTimer();
+        this.talkNudged = true;
+        this.mutedTalking = true;
+        this.talkHide = setTimeout(() => { this.talkHide = null; this.mutedTalking = false; this.emit(); }, 6000);
+        this.emit();
+      }, TALK_SAMPLE_MS);
+      return;
+    }
+    this.stopTalkTimer();
+    this.talkNudged = false;
+    if (this.talkHide) clearTimeout(this.talkHide);
+    this.talkHide = null;
+    this.mutedTalking = false;
+  }
+
+  private stopTalkTimer(): void {
+    if (this.talkTimer) clearInterval(this.talkTimer);
+    this.talkTimer = null;
+    this.mutedTalk.reset();
+  }
+
+  /** The mic went away mid-call (unplugged, or turned off in the system): move to another one if there is one. */
+  private micEnded(voice: Voice): void {
+    if (voice !== this.voice || this.closed) return;
+    // The default device; the saved choice stays, so plugging it back in and picking it again is one click.
+    this.replaceMic(null)
+      .then(() => {
+        if (this.closed) return;
+        const label = this.voice?.label;
+        this.notice = label ? `Your microphone disconnected. Friends now hear you on ${label}.` : "Your microphone disconnected. Friends now hear you on another microphone.";
+        this.emit();
+      })
+      .catch(() => {
+        if (this.closed || voice !== this.voice) return;
+        this.state = { ...this.state, hasMic: false };
+        this.notice = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
+        this.broadcastState();
+      });
   }
 
   private applyNoiseFilter(voice: Voice): void {
@@ -642,6 +709,7 @@ export class Call {
 
   private broadcastState(): void {
     this.sig.send({ t: "state", state: this.state });
+    this.watchMutedTalk();
     this.emit();
   }
 
@@ -699,8 +767,10 @@ export class Call {
     this.broadcastState();
   }
 
-  switchMic(deviceId: string): Promise<void> {
-    return this.replaceMic(deviceId);
+  /** A mic picked by name is remembered for the next call. */
+  async switchMic(deviceId: string): Promise<void> {
+    await this.replaceMic(deviceId);
+    saveMic({ id: deviceId, label: this.voice?.label ?? "" });
   }
 
   enableMic(): Promise<void> {

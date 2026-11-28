@@ -351,7 +351,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
       <main class="floor">
         {stage ? (
-          <Stage share={stage} shares={shares} unseen={unseen} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
+          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
         ) : (
           <div class="empty-stage">
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
@@ -396,16 +396,23 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       <footer class="dock">
         <div class="dock-group">
           {view.self.hasMic ? (
-            <button
-              class={`btn btn-dock${view.self.muted ? " is-off" : ""}`}
-              aria-pressed={view.self.muted}
-              data-testid="mute"
-              onClick={() => call.setMuted(!view.self.muted)}
-              title="Mute or unmute (M)"
-            >
-              {view.self.muted ? <MicOffIcon /> : <MicIcon />}
-              <span class="label">{view.self.muted ? "Unmute" : "Mute"}</span>
-            </button>
+            <span class="mute-anchor">
+              {view.mutedTalking && (
+                <span class="muted-hint" role="status" data-testid="muted-hint">
+                  {MUTED_HINT}
+                </span>
+              )}
+              <button
+                class={`btn btn-dock${view.self.muted ? " is-off" : ""}${view.mutedTalking ? " is-nudging" : ""}`}
+                aria-pressed={view.self.muted}
+                data-testid="mute"
+                onClick={() => call.setMuted(!view.self.muted)}
+                title="Mute or unmute (M)"
+              >
+                {view.self.muted ? <MicOffIcon /> : <MicIcon />}
+                <span class="label">{view.self.muted ? "Unmute" : "Mute"}</span>
+              </button>
+            </span>
           ) : (
             <button class="btn btn-dock is-off" onClick={() => void run(call.enableMic(), "Couldn't open a microphone. Check the browser's permission for this site.")}>
               <MicOffIcon />
@@ -519,11 +526,15 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   );
 }
 
+const MUTED_HINT = "You're muted. Press M to talk.";
+
 interface StageProps {
   share: Share;
   shares: Share[];
   /** Shares that started while you watched another one. */
   unseen: ReadonlySet<Share["id"]>;
+  /** The room's passing note ("Cy started sharing"), repeated on the stage while it's fullscreen. */
+  toast: string | null;
   onPick: (id: Share["id"]) => void;
   onShareVolume: (id: MemberId, volume: number) => void;
   draw: Draw;
@@ -533,8 +544,9 @@ interface StageProps {
 
 const canPopOut = typeof document !== "undefined" && document.pictureInPictureEnabled === true;
 
-function Stage({ share, shares, unseen, onPick, onShareVolume, draw, glass, view }: StageProps) {
-  const frameRef = useRef<HTMLDivElement>(null);
+function Stage({ share, shares, unseen, toast, onPick, onShareVolume, draw, glass, view }: StageProps) {
+  // Fullscreen takes the whole stage, so the screen tabs and the room's notes come along.
+  const stageRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [drawing, setDrawing] = useState(false);
   const [poppedOut, setPoppedOut] = useState(false);
@@ -557,7 +569,7 @@ function Stage({ share, shares, unseen, onPick, onShareVolume, draw, glass, view
     };
   }, [share.stream !== null]);
   useEffect(() => {
-    const sync = () => setFull(document.fullscreenElement === frameRef.current);
+    const sync = () => setFull(document.fullscreenElement === stageRef.current);
     document.addEventListener("fullscreenchange", sync);
     return () => document.removeEventListener("fullscreenchange", sync);
   }, []);
@@ -569,7 +581,7 @@ function Stage({ share, shares, unseen, onPick, onShareVolume, draw, glass, view
   };
   const fullscreen = () => {
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
-    else { onPick(share.id); void frameRef.current?.requestFullscreen?.().catch(() => undefined); }
+    else { onPick(share.id); void stageRef.current?.requestFullscreen?.().catch(() => undefined); }
   };
   const stopDrawing = useCallback(() => setDrawing(false), []);
   // Marks belong to one share: switching screens puts the pen down.
@@ -579,8 +591,15 @@ function Stage({ share, shares, unseen, onPick, onShareVolume, draw, glass, view
   const owner = share.id === "self" ? view.selfId : share.id;
   const names = useMemo(() => new Map(view.members.map((m) => [m.id, m.name])), [view.members]);
   return (
-    <section class="stage" aria-label={`${share.name === "You" ? "Your" : `${share.name}'s`} screen`}>
-      <div class="stage-frame" ref={frameRef} data-testid="stage">
+    <section class="stage" ref={stageRef} aria-label={`${share.name === "You" ? "Your" : `${share.name}'s`} screen`}>
+      {full && (toast || view.mutedTalking) && (
+        // The rail and dock announce these; here they only need to be seen.
+        <div class="stage-notes" aria-hidden="true" data-testid="stage-notes">
+          {toast && <span class="stage-note">{toast}</span>}
+          {view.mutedTalking && <span class="stage-note is-muted">{MUTED_HINT}</span>}
+        </div>
+      )}
+      <div class="stage-frame" data-testid="stage">
         {share.stream ? <Video stream={share.stream} videoRef={videoRef} /> : <p class="stage-wait">Connecting to {share.name}'s screen.</p>}
         {share.stream && owner && (
           <DrawLayer draw={draw} share={owner} selfId={view.selfId} video={videoRef} names={names} active={drawing} onExit={stopDrawing} />

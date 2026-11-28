@@ -21,11 +21,15 @@ const modelBinary = (): Promise<ArrayBuffer> => {
 
 /**
  * Owns the raw microphone stream. `stream` is what goes to friends; it exists from construction, so
- * callers can send it right away while the filter loads.
+ * callers can send it right away while the filter loads. `monitor` hears the same voice but never
+ * leaves this computer and stays on while you're muted, so the call can notice you talking on mute.
  */
 export class Voice {
   readonly stream: MediaStream;
-  private readonly graph: { ctx: AudioContext; source: MediaStreamAudioSourceNode; out: MediaStreamAudioDestinationNode } | null;
+  readonly monitor: MediaStream;
+  /** Called once if the microphone goes away on its own (unplugged, or turned off in the system). */
+  onEnded: (() => void) | null = null;
+  private readonly graph: { ctx: AudioContext; source: MediaStreamAudioSourceNode; out: MediaStreamAudioDestinationNode; monitor: MediaStreamAudioDestinationNode } | null;
   private filter: GtcrnWorkletNode | null = null;
   private loading: Promise<GtcrnWorkletNode> | null = null;
   private wanted = false;
@@ -40,8 +44,11 @@ export class Voice {
         const source = ctx.createMediaStreamSource(raw);
         const out = ctx.createMediaStreamDestination();
         out.channelCount = 1;
+        const monitor = ctx.createMediaStreamDestination();
+        monitor.channelCount = 1;
         source.connect(out);
-        graph = { ctx, source, out };
+        source.connect(monitor);
+        graph = { ctx, source, out, monitor };
         if (ctx.state === "suspended") void ctx.resume().catch(() => undefined);
       } catch (err) {
         // Firefox refuses a microphone whose rate differs from the context's.
@@ -53,7 +60,20 @@ export class Voice {
     }
     this.graph = graph;
     this.stream = graph ? new MediaStream([...graph.out.stream.getAudioTracks()]) : raw;
+    // Without the graph, muting turns off the raw track itself, so the monitor needs its own copy.
+    this.monitor = graph ? graph.monitor.stream : raw.clone();
     for (const t of this.stream.getAudioTracks()) t.contentHint = "speech";
+    const ended = () => {
+      if (this.disposed) return;
+      for (const t of raw.getAudioTracks()) t.removeEventListener("ended", ended);
+      this.onEnded?.();
+    };
+    for (const t of raw.getAudioTracks()) t.addEventListener("ended", ended);
+  }
+
+  /** The microphone's name, when the browser gives one. */
+  get label(): string {
+    return this.raw.getAudioTracks()[0]?.label ?? "";
   }
 
   /** False when this browser can't run the filter; the toggle has no effect then. */
@@ -88,18 +108,18 @@ export class Voice {
     if (!graph || this.disposed) return;
     graph.source.disconnect();
     this.filter?.disconnect();
-    if (filtered && this.filter) {
-      graph.source.connect(this.filter);
-      this.filter.connect(graph.out);
-    } else {
-      graph.source.connect(graph.out);
-    }
+    // The monitor hears what friends would: filtered, so a keyboard doesn't read as talking.
+    const tail = filtered && this.filter ? this.filter : graph.source;
+    if (tail !== graph.source) graph.source.connect(tail);
+    tail.connect(graph.out);
+    tail.connect(graph.monitor);
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     for (const t of this.stream.getTracks()) t.stop();
+    for (const t of this.monitor.getTracks()) t.stop();
     for (const t of this.raw.getTracks()) t.stop();
     this.filter?.destroy();
     this.filter = null;
