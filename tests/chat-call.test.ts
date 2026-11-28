@@ -396,6 +396,11 @@ it("gives up on a mic that keeps dropping, instead of recovering in a loop", asy
   await on;
   expect(call.view.self.hasMic).toBe(true);
   expect(call.view.notice).toBe(null);
+  // And starts a fresh count: the next drop recovers again.
+  (call as unknown as { voice: { ended: () => void } }).voice.ended();
+  await vi.waitFor(() => expect(capture.asked).toEqual([null, null, "C", null]));
+  capture.resolve!(fakeMic("D", "Laptop mic"));
+  await vi.waitFor(() => expect(call.view.notice).toBe("Your microphone disconnected. Switched to Laptop mic."));
   call.leave();
 });
 it("hands the new mic to a friend who connected while it was being swapped in", async () => {

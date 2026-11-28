@@ -803,11 +803,14 @@ export class Call {
 
   /** A mic picked by name is remembered for the next call. A busy or missing one fails rather than standing in the default. */
   async switchMic(deviceId: string): Promise<void> {
-    if (await this.replaceMic(deviceId, { exact: true }) && this.micDeviceId) saveMic({ id: this.micDeviceId, label: this.voice?.label ?? "" });
+    if (!(await this.replaceMic(deviceId, { exact: true }))) return;
+    // A mic you chose starts a fresh count of drops.
+    this.micRecoveries = [];
+    if (this.micDeviceId) saveMic({ id: this.micDeviceId, label: this.voice?.label ?? "" });
   }
 
   async enableMic(): Promise<void> {
-    await this.replaceMic(this.micDeviceId);
+    if (await this.replaceMic(this.micDeviceId)) this.micRecoveries = [];
   }
 
   async setSpeaker(deviceId: string): Promise<void> {

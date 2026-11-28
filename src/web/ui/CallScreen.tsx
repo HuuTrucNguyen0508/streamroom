@@ -307,7 +307,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           goes unread). One region per message, so one coming or going doesn't re-read the other. */}
       <div class="announcer sr-only" data-testid="announcer">
         <div role="status">{toast}</div>
-        <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && document.fullscreenElement !== null) : null}</div>
+        <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!document.fullscreenElement) : null}</div>
       </div>
       <header class="rail">
         <div class="rail-left">

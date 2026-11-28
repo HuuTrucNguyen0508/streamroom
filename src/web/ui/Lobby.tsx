@@ -221,7 +221,7 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
             class="input"
             name="mic"
             disabled={devices.length === 0}
-            value={(mic.kind === "ready" ? mic.stream.getAudioTracks()[0]?.getSettings().deviceId : null) ?? deviceId ?? ""}
+            value={devices.length === 0 ? "" : ((mic.kind === "ready" ? mic.stream.getAudioTracks()[0]?.getSettings().deviceId : null) ?? deviceId ?? "")}
             onChange={(e) => {
               picked.current = true;
               setDeviceId(e.currentTarget.value);
@@ -231,7 +231,7 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
             {devices.length === 0 &&
               (mic.kind === "ready" ? (
                 // The browser didn't list its mics, but one opened: name that one.
-                <option value={mic.stream.getAudioTracks()[0]?.getSettings().deviceId ?? ""}>{mic.stream.getAudioTracks()[0]?.label || "Default microphone"}</option>
+                <option value="">{mic.stream.getAudioTracks()[0]?.label || "Default microphone"}</option>
               ) : (
                 <option value="">{mic.kind === "asking" ? "Waiting for permission" : "No microphone"}</option>
               ))}
