@@ -28,12 +28,17 @@ export function leaveNote({ names, files }: { names: string[]; files: number }):
   return `${listNames(names)} ${one ? "is" : "are"} still downloading your ${files > 1 ? "files" : "file"}. Leaving now stops ${one && files <= 1 ? "the download" : "the downloads"}.`;
 }
 
+/** The problem to show: the one raised last, or the other if that one was cleared. */
+export function latestNotice(last: "error" | "notice", error: string | null, notice: string | null): string | null {
+  return last === "error" ? (error || notice || null) : (notice || error || null);
+}
+
 export function strainNote(strain: ShareStrainView, preset: PresetId): string {
   const who = strain.everyone && strain.names.length > 1 ? "Your friends" : listNames(strain.names);
   const one = strain.names.length === 1;
   const label = PRESETS[preset].label;
   // "bandwidth" covers a slow connection and the preset's own bitrate cap alike, so don't blame either.
   const cause = strain.reason === "cpu" ? `this computer can't encode ${label} fast enough` : `${label} needs more than can be sent right now`;
-  const help = strain.lower ? "" : strain.reason === "cpu" ? " Closing other heavy apps can help." : " Sharing a smaller window can help.";
+  const help = strain.lower.length ? "" : strain.reason === "cpu" ? " Closing other heavy apps can help." : " Sharing a smaller window can help.";
   return `${who} ${one ? "gets" : "get"} your share at lower quality, because ${cause}.${help}`;
 }

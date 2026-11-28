@@ -7,6 +7,7 @@ import { initials } from "./hooks.ts";
 import { AttachIcon, CloseIcon, DownloadIcon, SendIcon } from "./icons.tsx";
 import { usePreviewUrl } from "./preview.ts";
 import { linkify } from "./linkify.ts";
+import { entryKey, firstArrived, firstMissedOf, missed, type FirstMissed } from "./missed.ts";
 
 /** A file picked, pasted or dropped, waiting in the composer until Send. */
 export interface Staged {
@@ -60,6 +61,11 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const pinned = useRef(true);
+  // The first of friends' messages that arrived while the reader was scrolled up (see missed.ts).
+  // The count is read from the chat itself, so it can't drift from what's there.
+  const [firstMissed, setFirstMissed] = useState<FirstMissed | null>(null);
+  const lastSeen = useRef<string | null>(view.chat.length ? entryKey(view.chat.at(-1)!) : null);
+  const { count: missedCount, target: missedTarget } = missed(view.chat, view.ownIds, firstMissed);
   const [viewing, setViewing] = useState<{ url: string; name: string } | null>(null);
   const groups = groupsOf(view.chat);
   const last = view.chat.at(-1);
@@ -94,16 +100,56 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
     };
   }, []);
 
+  const newestKey = view.chat.length ? entryKey(view.chat.at(-1)!) : null;
   // Follow new messages unless the reader has scrolled up to read older ones.
   useLayoutEffect(() => {
     const list = listRef.current;
     if (list && pinned.current) list.scrollTop = list.scrollHeight;
-  }, [view.chat.at(-1)?.seq, view.chat.at(-1)?.from]);
+  }, [newestKey]);
+
+  // In the same layout pass as the follow above: a message shown at the bottom counts as seen even
+  // if the reader scrolls up before the next frame.
+  useLayoutEffect(() => {
+    if (pinned.current) { lastSeen.current = newestKey; return; }
+    const { fresh, replaced } = firstArrived(view.chat, view.ownIds, lastSeen.current);
+    lastSeen.current = newestKey;
+    // A replaced history (a rejoin) has nothing to point back to: start over from here.
+    if (replaced) setFirstMissed(null);
+    else if (fresh) setFirstMissed((f) => f ?? firstMissedOf(fresh));
+  }, [newestKey]);
+
+  const jumpToMissed = () => {
+    const list = listRef.current;
+    if (!list) return;
+    const entry = missedTarget && list.querySelector<HTMLElement>(`[data-key="${CSS.escape(entryKey(missedTarget))}"]`);
+    if (entry) {
+      // A friend's first line in a run sits under their name: show the name too.
+      const group = entry.closest(".chat-group");
+      const top = group && group.querySelector("[data-key]") === entry ? group : entry;
+      list.scrollTop += top.getBoundingClientRect().top - list.getBoundingClientRect().top - 12;
+      // Focus the message itself, so a screen reader reads it and the keys scroll the log; it
+      // doesn't raise a phone's keyboard the way the composer would.
+      entry.tabIndex = -1;
+      entry.focus({ preventScroll: true });
+    } else {
+      list.scrollTop = list.scrollHeight;
+      inputRef.current?.focus({ preventScroll: true });
+    }
+    // Decide now, not on the next frame's scroll event: a message arriving meanwhile follows or not.
+    pinned.current = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+    setFirstMissed(null);
+  };
 
   useEffect(() => {
     const list = listRef.current;
     if (!list) return;
-    const observer = new ResizeObserver(() => { if (pinned.current) list.scrollTop = list.scrollHeight; });
+    const observer = new ResizeObserver(() => {
+      if (pinned.current) list.scrollTop = list.scrollHeight;
+      // Grown so the rest fits (a rotation, a wider window): at the bottom without a scroll event.
+      // Same margin as onScroll, which also covers the pill's own height.
+      else if (list.scrollHeight - list.scrollTop - list.clientHeight < 48) { pinned.current = true; setFirstMissed(null); }
+    });
+    observer.observe(list);
     for (const child of list.children) observer.observe(child);
     return () => observer.disconnect();
   }, [view.chat]);
@@ -146,6 +192,7 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
         onScroll={(e) => {
           const el = e.currentTarget;
           pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          if (pinned.current) setFirstMissed(null);
         }}
       >
         <p class="chat-lifetime">Messages stay while anyone is in the room. Files go straight from the sender's browser and are never uploaded.</p>
@@ -163,7 +210,7 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
                 </p>
                 {g.entries.map((e) =>
                   e.body.kind === "text" ? (
-                    <p key={e.seq} class="chat-text" data-testid="chat-message">
+                    <p key={e.seq} class="chat-text" data-testid="chat-message" data-key={entryKey(e)}>
                       {linkify(e.body.text).map((run, i) =>
                         run.href ? <a key={i} class="chat-link" href={run.href} target="_blank" rel="noopener noreferrer">{run.text}</a> : run.text,
                       )}
@@ -176,6 +223,11 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
             </section>
           );
         })}
+        {missedCount > 0 && (
+          <button type="button" class="btn btn-primary btn-sm chat-missed" data-testid="chat-missed" aria-label={`Jump to ${missedCount === 1 ? "1 new message" : `${missedCount} new messages`}`} onClick={jumpToMissed}>
+            {missedCount === 1 ? "1 new message" : `${missedCount} new messages`}
+          </button>
+        )}
       </div>
 
       {staged.length > 0 && (
@@ -430,7 +482,7 @@ function FileCard({ call, view, entry, file, own, onView }: {
     ) : null;
 
   return (
-    <div class="file-entry">
+    <div class="file-entry" data-key={entryKey(entry)}>
     {preview}
     <article
       class={`file is-${stateName}`}

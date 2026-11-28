@@ -453,6 +453,71 @@ test("chat: IME, focus return, mobile sheet, and scroll pinning at the history c
   await ada.context.close();
 });
 
+test("chat: messages that arrive while you read older ones show a pill that jumps to the first you missed", async ({ browser, baseURL }) => {
+  const ada = await open(browser, "Ada");
+  const room = await createRoom(ada, baseURL!);
+  await join(ada, room);
+  await openChat(ada);
+  const arrive = (from: "bea" | "self", first: number, count: number, text: string) => ada.page.evaluate(([who, start, n, t]) => {
+    const call = (window as unknown as { __streamroom: { view: { selfId: string }; onMessage(msg: unknown): void } }).__streamroom;
+    const id = who === "self" ? call.view.selfId : "bea0000001";
+    for (let i = 0; i < (n as number); i++) call.onMessage({ t: "chat", entry: { seq: (start as number) + i, from: id, name: who === "self" ? "Ada" : "Bea", at: Date.now(), body: { kind: "text", text: `${t} ${i + 1}` } } });
+  }, [from, first, count, text] as const);
+  const log = ada.page.getByTestId("chat-log");
+  const pill = ada.page.getByTestId("chat-missed");
+  // Scroll events fire on the next frame; wait for it, as a reader's own scroll would have.
+  const scrollTo = (top: number) => log.evaluate((el, y) => new Promise<void>((done) => { el.addEventListener("scroll", () => done(), { once: true }); el.scrollTop = y; }), top);
+  await arrive("bea", 1, 40, "Earlier");
+  await expect(messages(ada)).toHaveCount(40);
+  // At the bottom, new messages just scroll in: no pill.
+  await arrive("bea", 41, 1, "Seen");
+  await expect(messages(ada).last()).toHaveText("Seen 1");
+  await expect(pill).toHaveCount(0);
+  // Reading older messages: one of Ada's own arrives (it doesn't count), then thirty of Bea's.
+  await scrollTo(0);
+  await arrive("self", 42, 1, "Mine");
+  await arrive("bea", 43, 30, "Missed");
+  await expect(pill).toHaveText("30 new messages");
+  expect(await log.evaluate((el) => el.scrollTop)).toBe(0);
+  // The pill takes Ada to the first one she missed, with Bea's name above it, and goes away.
+  await expect(pill).toHaveAccessibleName("Jump to 30 new messages");
+  await pill.click();
+  await expect(pill).toHaveCount(0);
+  const offset = (text: string) => ada.page.evaluate((t) => {
+    const list = document.querySelector('[data-testid="chat-log"]')!;
+    const first = [...document.querySelectorAll('[data-testid="chat-message"]')].find((m) => m.textContent === t)!;
+    const group = first.closest(".chat-group")!;
+    return { group: group.getBoundingClientRect().top - list.getBoundingClientRect().top, message: first.getBoundingClientRect().top - list.getBoundingClientRect().top };
+  }, text);
+  // Ada's own message came between, so Bea's "Missed 1" starts a run under her name.
+  const at = await offset("Missed 1");
+  expect(at.group).toBeGreaterThanOrEqual(0);
+  expect(at.group).toBeLessThan(40);
+  // Focus lands on that message, so a screen reader reads it.
+  await expect(messages(ada).filter({ hasText: /^Missed 1$/ })).toBeFocused();
+  // Reaching the bottom by scrolling clears it too.
+  await scrollTo(0);
+  await arrive("bea", 73, 1, "Later");
+  await expect(pill).toHaveText("1 new message");
+  await scrollTo(1e6);
+  await expect(pill).toHaveCount(0);
+  // A picture as the first missed entry: the jump shows its card, not just the line under it.
+  await scrollTo(0);
+  await ada.page.evaluate(() => {
+    const call = (window as unknown as { __streamroom: { onMessage(msg: unknown): void } }).__streamroom;
+    call.onMessage({ t: "chat", entry: { seq: 74, from: "bea0000001", name: "Bea", at: Date.now(), body: { kind: "file", file: { id: "BBBBBBBBBBBBBBBB", name: "clip.bin", size: 1024, mime: "application/octet-stream" } } } });
+  });
+  await arrive("bea", 75, 20, "After");
+  await expect(pill).toHaveText("21 new messages");
+  await pill.click();
+  const card = ada.page.locator('.file-entry:has([data-name="clip.bin"])');
+  await expect(card).toBeFocused();
+  const cardTop = await card.evaluate((el) => el.getBoundingClientRect().top - document.querySelector('[data-testid="chat-log"]')!.getBoundingClientRect().top);
+  expect(cardTop).toBeGreaterThanOrEqual(0);
+  expect(cardTop).toBeLessThan(80);
+  await ada.context.close();
+});
+
 type Hook = { __streamroom: { sig: { ws: WebSocket }; onMessage(msg: unknown): void }; __held: string[]; __release(): void };
 
 /** Holds this tab's outgoing chat frames until released, so a send stays in flight. */
