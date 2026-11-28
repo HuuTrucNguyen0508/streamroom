@@ -47,6 +47,10 @@ export interface RemoteView {
   screen: MediaStream | null;
 }
 
+/** A second unplug this soon after a recovery stops recovering. */
+const MIC_FLAP_MS = 5000;
+const MIC_GONE = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
+
 export interface CallView {
   phase: Phase;
   roomId: RoomId;
@@ -171,6 +175,7 @@ export class Call {
   /** The nudge already showed during this mute. */
   private talkNudged = false;
   private mutedTalking = false;
+  private lastMicRecovery = -Infinity;
   private screen: MediaStream | null = null;
   private browserAudio: MediaStreamTrack | null = null;
   private audioSource = savedAudioSource();
@@ -678,8 +683,13 @@ export class Call {
   private micEnded(voice: Voice): void {
     // Checked when its turn in the queue comes: a mic picked meanwhile has already replaced this one.
     const current = () => voice === this.voice && !this.closed;
+    const now = Date.now();
+    // A device that keeps dropping (a flaky USB or Bluetooth link) would make this loop: stop and let you choose.
+    const flapping = now - this.lastMicRecovery < MIC_FLAP_MS;
+    this.lastMicRecovery = now;
     // The default device; the saved choice stays, so plugging it back in and picking it again is one click.
-    this.replaceMic(null, current)
+    const recovery = flapping ? Promise.reject(new Error("The microphone keeps dropping")) : this.replaceMic(null, { still: current });
+    recovery
       .then((applied) => {
         if (!applied || this.closed) return;
         const label = this.voice?.label;
@@ -688,10 +698,14 @@ export class Call {
       })
       .catch(() => {
         if (!current()) return;
-        // Keep it in place, so Turn on mic swaps a new one in without renegotiating; only its processing stops.
+        // Keep it in place, so Turn on mic swaps a new one in without renegotiating; only its processing and meters stop.
         voice.dispose();
+        this.micMeter?.dispose();
+        this.micMeter = null;
+        this.talkMeter?.dispose();
+        this.talkMeter = null;
         this.state = { ...this.state, hasMic: false };
-        this.notice = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
+        this.notice = MIC_GONE;
         this.broadcastState();
       });
   }
@@ -737,17 +751,19 @@ export class Call {
     this.broadcastState();
   }
 
-  /** Swap the microphone device without renegotiating. */
-  /** Resolves true once the new mic is in use; false if it was skipped (left the room, or `still()` said no). */
-  private replaceMic(deviceId: string | null, still: () => boolean = () => true): Promise<boolean> {
-    const run = this.micQueue.then(() => (still() ? this.replaceMicNow(deviceId) : false));
+  /**
+   * Swap the microphone device without renegotiating. Resolves true once the new mic is in use; false if
+   * it was skipped (left the room, or `still()` said no). `exact` refuses the default mic as a stand-in.
+   */
+  private replaceMic(deviceId: string | null, { still = () => true, exact = false }: { still?: () => boolean; exact?: boolean } = {}): Promise<boolean> {
+    const run = this.micQueue.then(() => (still() ? this.replaceMicNow(deviceId, exact) : false));
     this.micQueue = run.catch(() => undefined);
     return run;
   }
 
-  private async replaceMicNow(deviceId: string | null): Promise<boolean> {
+  private async replaceMicNow(deviceId: string | null, exact: boolean): Promise<boolean> {
     if (this.closed) return false;
-    const raw = await getMic(deviceId);
+    const raw = await getMic(deviceId, { fallback: !exact });
     // Left the room while this mic opened.
     if (this.closed) { this.stopTracks(raw); return false; }
     const picked = raw.getAudioTracks()[0]?.getSettings().deviceId;
@@ -767,17 +783,21 @@ export class Call {
       }
       if (this.closed) { next.dispose(); return false; }
       this.setVoice(next);
+      // A friend who connected during the swap was handed the old mic, which setVoice just stopped.
+      for (const s of this.senders.values()) {
+        if (s.mic && s.mic.sender.track !== track) void s.mic.sender.replaceTrack(track).catch(() => undefined);
+      }
     }
     this.micDeviceId = picked ?? deviceId;
     this.state = { ...this.state, hasMic: true };
+    if (this.notice === MIC_GONE) this.notice = null;
     this.broadcastState();
     return true;
   }
 
-  /** A mic picked by name is remembered for the next call. */
+  /** A mic picked by name is remembered for the next call. A busy or missing one fails rather than standing in the default. */
   async switchMic(deviceId: string): Promise<void> {
-    // Saved as opened: if that mic was gone and the default one opened instead, the default is what's in use.
-    if (await this.replaceMic(deviceId) && this.micDeviceId) saveMic({ id: this.micDeviceId, label: this.voice?.label ?? "" });
+    if (await this.replaceMic(deviceId, { exact: true }) && this.micDeviceId) saveMic({ id: this.micDeviceId, label: this.voice?.label ?? "" });
   }
 
   async enableMic(): Promise<void> {

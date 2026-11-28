@@ -34,6 +34,8 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   // The mic picked last time; if it's gone, getMic opens the default one instead.
   const [deviceId, setDeviceId] = useState<string | null>(() => savedMic()?.id ?? null);
+  /** Bumped by every pick, so picking the mic that just fell back to the default tries it again. */
+  const [attempt, setAttempt] = useState(0);
   const handedOff = useRef(false);
   /** The saved mic is looked up by name once, on the first open. */
   const relinked = useRef(false);
@@ -65,7 +67,8 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
       .then(async (s) => {
         if (cancelled) return s.getTracks().forEach((t) => t.stop());
         stream = s;
-        const list = await listMics();
+        // Not knowing the names only costs the menu; the mic that opened still works.
+        const list = await listMics().catch(() => []);
         if (cancelled) return;
         setDevices(list);
         const opened = s.getAudioTracks()[0]?.getSettings().deviceId;
@@ -73,12 +76,15 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
           relinked.current = true;
           // The browser can give the saved mic a new id on a later visit; find it by name and open that
           // instead. Not ready until then, so Join can't take the wrong mic.
-          const want = findSavedMic(list, savedMic());
+          const saved = savedMic();
+          const want = findSavedMic(list, saved);
           if (want && want !== opened && want !== deviceId) {
             picked.current = true;
             setDeviceId(want);
             return;
           }
+          // It opened as the default under a new id: keep the new id, so next time skips the search.
+          if (saved && want && want === opened && want !== saved.id) saveMic({ id: want, label: saved.label });
         }
         // Only what really opened: a busy or missing mic falls back to the default, which isn't a choice.
         if (picked.current && opened && opened === deviceId) saveMic({ id: opened, label: s.getAudioTracks()[0]?.label ?? "" });
@@ -100,7 +106,7 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
       cancelled = true;
       if (stream && !handedOff.current) stream.getTracks().forEach((t) => t.stop());
     };
-  }, [deviceId]);
+  }, [deviceId, attempt]);
 
   // Level meter for the preview.
   useEffect(() => {
@@ -218,6 +224,7 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
             onChange={(e) => {
               picked.current = true;
               setDeviceId(e.currentTarget.value);
+              setAttempt((n) => n + 1);
             }}
           >
             {devices.length === 0 && <option value="">{mic.kind === "asking" ? "Waiting for permission" : "No microphone"}</option>}

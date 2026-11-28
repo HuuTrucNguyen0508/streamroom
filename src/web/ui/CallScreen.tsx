@@ -205,7 +205,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     const media = matchMedia("(max-width: 900px)");
     const update = () => {
       for (const child of callRef.current?.children ?? []) {
-        if (child instanceof HTMLElement && !child.classList.contains("chat")) child.inert = chatOpen && media.matches;
+        // The announcer stays live: a nudge while chat covers the call still needs reading out.
+        if (child instanceof HTMLElement && !child.classList.contains("chat") && !child.classList.contains("announcer")) child.inert = chatOpen && media.matches;
       }
     };
     update();
@@ -302,9 +303,11 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         setChatOpen(true);
       }}
     >
-      {/* Always present, so screen readers notice its text changing (a region added with its text often goes unread). */}
-      <div class="sr-only" role="status" data-testid="announcer">
-        {[toast, view.mutedTalking ? mutedHint() : null].filter(Boolean).join(" ")}
+      {/* Always present, so screen readers notice the text changing (a region added with its text often
+          goes unread). One region per message, so one coming or going doesn't re-read the other. */}
+      <div class="announcer sr-only" data-testid="announcer">
+        <div role="status">{toast}</div>
+        <div role="status">{view.mutedTalking ? mutedHint() : null}</div>
       </div>
       <header class="rail">
         <div class="rail-left">
@@ -530,9 +533,11 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   );
 }
 
-/** Phones have no M key. */
-const mutedHint = () =>
-  typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches ? "You're muted. Tap Unmute to talk." : "You're muted. Press M to talk.";
+/** Phones have no M key, and in fullscreen the Unmute button is out of sight. */
+const mutedHint = (fullscreen = false) =>
+  typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches
+    ? fullscreen ? "You're muted. Leave fullscreen to unmute." : "You're muted. Tap Unmute to talk."
+    : "You're muted. Press M to talk.";
 
 interface StageProps {
   share: Share;
@@ -541,7 +546,7 @@ interface StageProps {
   unseen: ReadonlySet<Share["id"]>;
   /** The room's passing note ("Cy started sharing"), repeated on the stage while it's fullscreen. */
   toast: string | null;
-  /** The banner's problem ("Your microphone disconnected..."), repeated there too. */
+  /** The banner's problem ("Your microphone disconnected..."): one that comes up in fullscreen shows there for a while. */
   notice: string | null;
   onPick: (id: Share["id"]) => void;
   onShareVolume: (id: MemberId, volume: number) => void;
@@ -591,6 +596,19 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, dr
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     else { onPick(share.id); void stageRef.current?.requestFullscreen?.().catch(() => undefined); }
   };
+  // Only a notice that comes up during fullscreen shows on the picture, and only for a while: an old one
+  // left undismissed would otherwise cover the share with no way to close it.
+  const [freshNotice, setFreshNotice] = useState<string | null>(null);
+  const noticeBefore = useRef(notice);
+  useEffect(() => {
+    if (!full) { noticeBefore.current = notice; setFreshNotice(null); return; }
+    if (!notice) { noticeBefore.current = null; setFreshNotice(null); return; }
+    if (notice === noticeBefore.current) { setFreshNotice(null); return; }
+    noticeBefore.current = notice;
+    setFreshNotice(notice);
+    const t = setTimeout(() => setFreshNotice(null), 8000);
+    return () => clearTimeout(t);
+  }, [full, notice]);
   const stopDrawing = useCallback(() => setDrawing(false), []);
   // Marks belong to one share: switching screens puts the pen down.
   useEffect(() => {
@@ -600,12 +618,12 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, dr
   const names = useMemo(() => new Map(view.members.map((m) => [m.id, m.name])), [view.members]);
   return (
     <section class="stage" ref={stageRef} aria-label={`${share.name === "You" ? "Your" : `${share.name}'s`} screen`}>
-      {full && (toast || notice || view.mutedTalking) && (
+      {full && (toast || freshNotice || view.mutedTalking) && (
         // The call's announcer reads these out; here they only need to be seen.
         <div class="stage-notes" aria-hidden="true" data-testid="stage-notes">
-          {notice && <span class="stage-note is-alert">{notice}</span>}
+          {freshNotice && <span class="stage-note is-alert">{freshNotice}</span>}
           {toast && <span class="stage-note">{toast}</span>}
-          {view.mutedTalking && <span class="stage-note is-alert">{mutedHint()}</span>}
+          {view.mutedTalking && <span class="stage-note is-alert">{mutedHint(true)}</span>}
         </div>
       )}
       <div class="stage-frame" data-testid="stage">

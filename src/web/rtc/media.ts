@@ -16,12 +16,12 @@ export function micConstraints(deviceId: string | null, raw: boolean): MediaTrac
   };
 }
 
-export async function getMic(deviceId: string | null): Promise<MediaStream> {
+/** With `fallback`, a chosen mic that's gone or busy gives way to the default one. */
+export async function getMic(deviceId: string | null, { fallback = true }: { fallback?: boolean } = {}): Promise<MediaStream> {
   try {
     return await navigator.mediaDevices.getUserMedia({ audio: micConstraints(deviceId, false), video: false });
   } catch (err) {
-    // The remembered device may be gone or busy; fall back to the default one.
-    if (deviceId && err instanceof DOMException && ["OverconstrainedError", "NotFoundError", "NotReadableError"].includes(err.name)) {
+    if (fallback && deviceId && err instanceof DOMException && ["OverconstrainedError", "NotFoundError", "NotReadableError"].includes(err.name)) {
       return navigator.mediaDevices.getUserMedia({ audio: micConstraints(null, false), video: false });
     }
     throw err;

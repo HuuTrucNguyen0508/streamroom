@@ -98,7 +98,7 @@ export class Voice {
   async setFiltered(on: boolean): Promise<void> {
     this.wanted = on;
     const graph = this.graph;
-    if (!graph) return;
+    if (!graph || this.disposed) return;
     if (on && !this.filter) {
       this.loading ??= (async () => {
         const [wasmBinary, { GtcrnWorkletNode }] = await Promise.all([modelBinary(), library(), graph.ctx.audioWorklet.addModule(workletUrl)]);

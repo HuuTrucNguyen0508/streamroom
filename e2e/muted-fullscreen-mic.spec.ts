@@ -98,9 +98,22 @@ test("fullscreen keeps the screen tabs and shows who started sharing", async ({ 
     for (const [p, n] of [[ada, "Ada"], [ben, "Ben"], [cy, "Cy"]] as const) await join(p, url, n);
     await share(ada);
     await expect(ben.getByTestId("stage")).toContainText("Ada is sharing");
+    const notice = (text: string) => ben.evaluate((t) => {
+      const call = (window as unknown as { __streamroom: { notice: string | null; emit(): void } }).__streamroom;
+      call.notice = t;
+      call.emit();
+    }, text);
+    // A banner left up from before isn't carried onto the picture...
+    await notice("An old problem.");
     await ben.getByRole("button", { name: "Fullscreen" }).click();
     const fullscreen = () => ben.evaluate(() => document.fullscreenElement?.className ?? null);
     await expect.poll(fullscreen).toBe("stage");
+    await ben.waitForTimeout(500);
+    expect(await ben.getByTestId("stage-notes").count()).toBe(0);
+    // ...but one that comes up during fullscreen shows there, then gets out of the way.
+    await notice("A new problem.");
+    await expect(ben.getByTestId("stage-notes")).toHaveText("A new problem.");
+    await expect(ben.getByTestId("stage-notes")).toHaveCount(0, { timeout: 10_000 });
 
     // Cy starts sharing: Ben stays on Ada's screen, and the note shows on the picture.
     await share(cy);
