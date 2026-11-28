@@ -35,7 +35,7 @@ import { StatsPanel } from "./StatsPanel.tsx";
 
 let nextStagedKey = 1;
 /** A share back within this long after its friend's connection blipped is the same share. */
-const SHARE_RETURN_MS = 15_000;
+const SHARE_RETURN_MS = 30_000;
 
 interface Share {
   id: MemberId | "self";
@@ -139,7 +139,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       // Only a friend who left the room: one who stopped sharing and starts again is a new share.
       const left = !view.members.some((m) => m.id === id);
       if (id !== "" && id !== "self" && left && !shares.some((s) => s.id === id)) {
-        vanished.current.set(id as Share["id"], { at: now, pinned: pinned.current && stageId === id, onStage: stage?.id === id || stageId === id });
+        vanished.current.set(id as Share["id"], { at: now, pinned: pinned.current && stageId === id, onStage: stageId === id });
       }
     }
     for (const [id, gone] of vanished.current) if (now - gone.at > SHARE_RETURN_MS) vanished.current.delete(id);
@@ -161,8 +161,9 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     for (const share of back) {
       const gone = vanished.current.get(share.id)!;
       vanished.current.delete(share.id);
-      // It goes back on stage only if it was there, and not over a screen picked meanwhile.
-      if (!pinned.current && (gone.pinned || gone.onStage)) {
+      // It goes back on stage only if it was there, and not over a screen picked, or a newer share
+      // started, meanwhile.
+      if (!pinned.current && (gone.pinned || (gone.onStage && share.id === started.current.findLast(live)))) {
         next = share.id;
         pinned.current = gone.pinned;
       }

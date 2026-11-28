@@ -103,7 +103,7 @@ const FIRST_OFFER_WAIT_MS = 1500;
 const LEAVE_CUE_DELAY_MS = 3000;
 const CHAT_CUE_GAP_MS = 1500;
 /** A friend who left and isn't back within this long has taken their files with them. */
-const MEMBER_GONE_MS = 15_000;
+const MEMBER_GONE_MS = 30_000;
 /** Retry a failed credentials fetch after this long; a reconnect also refetches. */
 const ICE_RETRY_MS = 60_000;
 const ICE_MIN_REFRESH_MS = 10_000;
@@ -128,6 +128,8 @@ export class Call {
   private iceServers: RTCIceServer[] = [];
   /** Refetches TURN credentials before they expire: a relay allocation is cut soon after its credentials do. */
   private iceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** This call has had relay credentials, so an answer without them is a failure to retry. */
+  private hadTurn = false;
   /** When the relay credentials in `iceServers` expire (0: unknown or none). */
   private iceExpiresAt = 0;
   /** Bumped on every drop. Links from before it only learn they're stale at `joined`; until then their signals stay home. */
@@ -365,11 +367,13 @@ export class Call {
     }
     if (this.closed || fetchId !== this.iceFetch) return true;
     // The Worker answers a failed credentials request with STUN alone. While the relay credentials
-    // we have are still good, keep them and ask again later.
-    if (hasTurn(this.iceServers) && !hasTurn(servers) && Date.now() < this.iceExpiresAt) {
+    // we have are still good, keep them and ask again later; once they've expired, take what came
+    // and keep asking until relay credentials come back.
+    if (this.hadTurn && !hasTurn(servers)) {
       retry();
-      return false;
+      if (Date.now() < this.iceExpiresAt) return false;
     }
+    if (hasTurn(servers)) this.hadTurn = true;
     this.iceServers = servers;
     this.iceExpiresAt = typeof ttlSeconds === "number" && ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : 0;
     for (const remote of this.remotes.values()) remote.link?.setIceServers(servers);
@@ -424,9 +428,6 @@ export class Call {
       case "member-joined": {
         this.dropRemote(msg.member.id);
         this.addRemote(msg.member);
-        // Back under the same id: downloads from them pick up again instead of failing.
-        clearTimeout(this.goneTimers.get(msg.member.id));
-        this.goneTimers.delete(msg.member.id);
         // Back within moments after a blip: neither chime.
         const back = this.leaving.get(msg.member.name);
         if (back) { clearTimeout(back); this.leaving.delete(msg.member.name); }
@@ -437,10 +438,13 @@ export class Call {
       case "member-left": {
         const name = this.remotes.get(msg.id)?.info.name;
         this.dropRemote(msg.id);
-        // Downloads from them pause (dropRemote); they fail only if the friend stays away.
+        // Downloads from them pause (dropRemote). They fail at once if the friend pressed Leave, and
+        // otherwise only if they stay away.
         const id = msg.id;
         clearTimeout(this.goneTimers.get(id));
-        this.goneTimers.set(id, setTimeout(() => { this.goneTimers.delete(id); this.transfers.memberGone(id); }, MEMBER_GONE_MS));
+        this.goneTimers.delete(id);
+        if (msg.gone) this.transfers.memberGone(id);
+        else this.goneTimers.set(id, setTimeout(() => { this.goneTimers.delete(id); this.transfers.memberGone(id); }, MEMBER_GONE_MS));
         if (name !== undefined) {
           clearTimeout(this.leaving.get(name));
           this.leaving.set(name, setTimeout(() => { this.leaving.delete(name); this.cue("leave"); }, LEAVE_CUE_DELAY_MS));
@@ -511,6 +515,9 @@ export class Call {
   // Peers
 
   private addRemote(info: MemberInfo): void {
+    // Here again, by `member-joined` or in our own `joined`: downloads from them carry on.
+    clearTimeout(this.goneTimers.get(info.id));
+    this.goneTimers.delete(info.id);
     const saved = savedVolumes(info.name);
     const remote: Remote = { info, link: null, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
     this.remotes.set(info.id, remote);

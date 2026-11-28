@@ -51,6 +51,11 @@ export function roomIdFromInvite(text: string): RoomId | null {
   return isRoomId(code) ? code : null;
 }
 
+/** How a client closes its socket when the person leaves on purpose (see Signaling.close). */
+export function isDeliberateLeave(code: number, reason: string): boolean {
+  return code === 1000 && reason === "bye";
+}
+
 export function isMemberId(value: unknown): value is MemberId {
   return typeof value === "string" && MEMBER_ID_RE.test(value);
 }
@@ -146,7 +151,8 @@ export type ServerMessage =
   | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[] }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
-  | { t: "member-left"; id: MemberId }
+  /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
+  | { t: "member-left"; id: MemberId; gone?: true }
   | { t: "member-state"; id: MemberId; state: MemberState }
   | { t: "room"; hostId: MemberId | null; locked: boolean }
   | { t: "signal"; from: MemberId; data: SignalData }

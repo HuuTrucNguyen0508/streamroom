@@ -331,6 +331,29 @@ describe("keeping a member id across a drop", () => {
     expect(rooms.join("a3", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: false, error: "locked" });
   });
 
+  it("doesn't hand an id back into a new room at the same invite", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    rooms.leave("a"); // the room empties
+    joinOk(rooms, "b"); // and starts again
+    const back = rooms.join("a2", ROOM, "A", state, a.joined.resume, true);
+    expect(back.ok && back.memberId).not.toBe(a.memberId);
+  });
+
+  it("lets a retry with the previous token take its own place again, through a lock", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    rooms.setLocked("a", true);
+    // The half-open replacement succeeds, but its `joined` is lost on the way.
+    expect(rooms.join("a2", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: true, memberId: a.memberId });
+    // The client retries with the token it still has.
+    const retry = rooms.join("a3", ROOM, "A", state, a.joined.resume, true);
+    expect(retry).toMatchObject({ ok: true, memberId: a.memberId });
+    expect(retry.effects).toContainEqual({ kind: "close", to: "a2", reason: "replaced" });
+    expect(rooms.info(ROOM)!.members).toHaveLength(2);
+  });
+
   it("drops a signal meant for a session the member has since replaced", () => {
     const { rooms } = setup();
     const a = joinOk(rooms, "a");
@@ -348,5 +371,16 @@ describe("keeping a member id across a drop", () => {
     // An older client names no session: still relayed.
     expect(sent(rooms.signal("a", b.memberId, data), "b2")).toHaveLength(1);
     expect(a.memberId).toBeDefined();
+  });
+});
+
+describe("leaving on purpose", () => {
+  it("marks member-left as gone only for a deliberate leave", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    const c = joinOk(rooms, "c");
+    expect(sent(rooms.leave("a", true), "b")).toContainEqual({ t: "member-left", id: a.memberId, gone: true });
+    expect(sent(rooms.leave("c"), "b")).toContainEqual({ t: "member-left", id: c.memberId });
   });
 });

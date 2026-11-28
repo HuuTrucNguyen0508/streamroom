@@ -414,7 +414,18 @@ describe("a drop that keeps the member id", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(gone).not.toHaveBeenCalled();
     signal.events!.message({t:"member-left",id:dana.id});
-    await vi.advanceTimersByTimeAsync(15_500);
+    await vi.advanceTimersByTimeAsync(30_500);
+    expect(gone).toHaveBeenCalledWith(dana.id);
+    gone.mockClear();
+    // We drop too, and find Dana back in our own `joined`: no member-joined, but she's here.
+    signal.events!.message({t:"member-joined",member:dana});
+    signal.events!.message({t:"member-left",id:dana.id});
+    signal.events!.drop();
+    signal.events!.message({t:"joined",you:member,resume:"token2",chat:[],room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }, dana]}});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gone).not.toHaveBeenCalled();
+    // A friend who pressed Leave isn't coming back: their downloads fail at once.
+    signal.events!.message({t:"member-left",id:dana.id,gone:true});
     expect(gone).toHaveBeenCalledWith(dana.id);
   });
 
@@ -434,6 +445,25 @@ describe("a drop that keeps the member id", () => {
     expect(servers()).toEqual(iceBody.iceServers);
     await vi.advanceTimersByTimeAsync(60_000); // the retry
     expect(fetchIce).toHaveBeenCalledTimes(3);
+    expect(servers()).toEqual(iceBody.iceServers);
+  });
+
+  it("keeps asking for relay credentials after they expire during an outage", async () => {
+    vi.useFakeTimers();
+    const stunOnly = { iceServers: [{ urls: ["stun:stun.example:3478"] }], ttlSeconds: null };
+    const replies: unknown[] = [iceBody];
+    const fetchIce = vi.fn(async () => ({ ok: true, json: async () => replies.shift() ?? stunOnly }));
+    vi.stubGlobal("fetch", fetchIce);
+    const call = setup();
+    const servers = () => (call as unknown as { iceServers: RTCIceServer[] }).iceServers;
+    signal.events!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(45_000 + 60_000 * 2); // refresh, then retries past expiry at 60 s
+    expect(servers()).toEqual(stunOnly.iceServers);
+    const calls = fetchIce.mock.calls.length;
+    replies.push(iceBody); // TURN is back
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetchIce.mock.calls.length).toBe(calls + 1);
     expect(servers()).toEqual(iceBody.iceServers);
   });
 

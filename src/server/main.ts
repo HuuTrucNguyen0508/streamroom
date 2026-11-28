@@ -4,7 +4,7 @@
 import type { Server, ServerWebSocket } from "bun";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { type RoomId, MAX_MESSAGE_BYTES, isRoomId, newRoomId, parseSeats, randomId } from "../shared/protocol.ts";
+import { type RoomId, MAX_MESSAGE_BYTES, isDeliberateLeave, isRoomId, newRoomId, parseSeats, randomId } from "../shared/protocol.ts";
 import { Rooms, type ConnId, type Effect } from "./rooms.ts";
 import { SignalingSession, closeCode } from "./signaling.ts";
 import { iceServers } from "./turn.ts";
@@ -215,7 +215,8 @@ function apply(effects: Effect[]): void {
     if (!socket) continue;
     if (effect.kind === "close") {
       sockets.delete(effect.to);
-      socket.close(closeCode(effect.reason), effect.reason);
+      // A half-open socket may refuse to close; the join that replaced it must still go out.
+      try { socket.close(closeCode(effect.reason), effect.reason); } catch { /* Already dead. */ }
       apply(rooms.leave(effect.to));
     } else if (socket.readyState === 1) {
       socket.send(JSON.stringify(effect.msg));
@@ -270,13 +271,13 @@ const server = Bun.serve<SocketData>({
       invites.touch(ws.data.room);
       apply(ws.data.session.receive(typeof raw === "string" ? raw : new ArrayBuffer(0)));
     },
-    close(ws) {
+    close(ws, code, reason) {
       clearInterval(ws.data.heartbeat);
       invites.touch(ws.data.room);
       // A replaced socket was already removed from sockets and from its room.
       if (sockets.get(ws.data.conn) === ws) {
         sockets.delete(ws.data.conn);
-        apply(rooms.leave(ws.data.conn));
+        apply(rooms.leave(ws.data.conn, isDeliberateLeave(code, reason)));
       }
     },
   },
