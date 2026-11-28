@@ -38,7 +38,7 @@ export class SignalingSession {
           message: result.error === "full" ? "Every seat in this room is taken." : "The host locked this room.",
         } }];
       }
-      case "signal": return this.rooms.signal(this.conn, msg.to, msg.data);
+      case "signal": return this.rooms.signal(this.conn, msg.to, msg.data, msg.session);
       case "state": return this.rooms.updateState(this.conn, msg.state);
       case "lock": return this.rooms.setLocked(this.conn, msg.locked);
       case "chat": return this.rooms.chat(this.conn, msg.body);

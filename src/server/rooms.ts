@@ -33,6 +33,8 @@ interface Member {
   name: string;
   state: MemberState;
   resume: string;
+  /** New on every join; see MemberInfo.session. */
+  session: string;
   /** Chat token bucket: burst CHAT_BURST, refilled at one message per second. */
   chatTokens: number;
   chatRefilledAt: number;
@@ -118,9 +120,9 @@ export class Rooms {
   /**
    * Join a room, creating it if needed (rooms are created lazily: a valid 128-bit ID is the invite).
    * A resume token from an earlier session lets a reconnecting client replace its stale presence
-   * and pass a lock it was already inside of. With `keep`, a member whose socket already closed gets
-   * its old id back. Not when the old socket is still open (half-open): a friend may be mid-way
-   * through signaling that presence, and those messages would reach the new connection.
+   * and pass a lock it was already inside of. With `keep` (a live tab, not a reload), it gets its old
+   * member id back, so friends' file cards and screen pins still point at it. Signals carry the
+   * target's per-join session, so ones still on their way to the old presence are dropped.
    */
   join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false): JoinOutcome {
     this.pruneDeparted();
@@ -140,8 +142,11 @@ export class Rooms {
         bucket = stale;
         inheritHost = room.hostId === stale.id;
         mayPassLock = true;
+        if (keep) keptId = stale.id;
         effects.push({ kind: "close", to: stale.conn, reason: "replaced" });
         effects.push(...this.leave(stale.conn));
+        // The token is spent: leaving filed it as departed, but it mustn't let anyone in again.
+        this.departed.delete(resume);
         // Leaving may have emptied and deleted the room, but this client is coming straight back.
         if (!this.rooms.has(roomId)) this.rooms.set(roomId, room);
       }
@@ -151,7 +156,8 @@ export class Rooms {
       if (gone && gone.roomId === roomId) {
         mayPassLock = true;
         bucket = gone;
-        if (keep) keptId = gone.id;
+        // Only into the same room: one that emptied meanwhile starts over, chat seqs included.
+        if (keep && room) keptId = gone.id;
         this.departed.delete(resume);
       }
     }
@@ -166,7 +172,7 @@ export class Rooms {
 
     const id = keptId !== undefined && !room.members.some((m) => m.id === keptId) ? keptId : (this.makeId(9) as MemberId);
     const member: Member = {
-      id, conn, name, state, resume: this.makeId(18), chatTokens: bucket?.chatTokens ?? CHAT_BURST, chatRefilledAt: bucket?.chatRefilledAt ?? this.now(),
+      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), chatTokens: bucket?.chatTokens ?? CHAT_BURST, chatRefilledAt: bucket?.chatRefilledAt ?? this.now(),
     };
     for (const other of room.members) {
       effects.push({ kind: "send", to: other.conn, msg: { t: "member-joined", member: publicInfo(member) } });
@@ -230,11 +236,13 @@ export class Rooms {
   }
 
   /** Relay WebRTC signaling only between members of the same room. */
-  signal(conn: ConnId, to: MemberId, data: SignalData): Effect[] {
+  /** Relay to `to`. A signal naming an earlier session of that member (it reconnected) is dropped. */
+  signal(conn: ConnId, to: MemberId, data: SignalData, session?: string): Effect[] {
     const entry = this.byConn.get(conn);
     if (!entry) return [notJoined(conn)];
     const target = entry.room.members.find((m) => m.id === to);
     if (!target || target === entry.member) return [];
+    if (session !== undefined && session !== target.session) return [];
     return [{ kind: "send", to: target.conn, msg: { t: "signal", from: entry.member.id, data } }];
   }
 
@@ -274,7 +282,7 @@ export class Rooms {
 }
 
 function publicInfo(m: Member): MemberInfo {
-  return { id: m.id, name: m.name, state: m.state };
+  return { id: m.id, name: m.name, state: m.state, session: m.session };
 }
 
 function snapshot(room: Room): RoomInfo {

@@ -88,6 +88,11 @@ export interface MemberInfo {
   id: MemberId;
   name: string;
   state: MemberState;
+  /**
+   * New on every join, even when the member id is kept across a drop. Signals name it, so one meant
+   * for a presence that has since been replaced is dropped. Absent from older servers.
+   */
+  session?: string;
 }
 
 export interface RoomInfo {
@@ -128,7 +133,7 @@ export type ClientMessage =
    * and screen pins still point at it. A reload never sends it: its files and links are gone.
    */
   | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true }
-  | { t: "signal"; to: MemberId; data: SignalData }
+  | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
   | { t: "chat"; body: ChatBody }
@@ -287,7 +292,7 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     case "signal": {
       const data = parseSignal(v.data);
       if (!isMemberId(v.to) || data === null) return null;
-      return { t: "signal", to: v.to, data };
+      return { t: "signal", to: v.to, data, ...(isMemberId(v.session) ? { session: v.session } : {}) };
     }
     case "state": {
       const state = parseState(v.state);

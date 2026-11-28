@@ -37,7 +37,7 @@ describe("Rooms", () => {
     const { rooms } = setup();
     const a = joinOk(rooms, "a");
     const b = joinOk(rooms, "b");
-    expect(sent(b.effects, "a")).toEqual([{ t: "member-joined", member: { id: b.memberId, name: "B", state } }]);
+    expect(sent(b.effects, "a")).toEqual([{ t: "member-joined", member: { id: b.memberId, name: "B", state, session: expect.any(String) } }]);
     expect(b.joined.room.members.map((m) => m.id)).toEqual([a.memberId, b.memberId]);
     expect(b.joined.room.hostId).toBe(a.memberId);
   });
@@ -288,14 +288,14 @@ describe("keeping a member id across a drop", () => {
     expect(sent(left, "b")).toContainEqual({ t: "member-left", id: a.memberId });
     const back = rooms.join("a2", ROOM, "A", state, a.joined.resume, true);
     expect(back).toMatchObject({ ok: true, memberId: a.memberId });
-    expect(sent(back.effects, "b")).toContainEqual({ t: "member-joined", member: { id: a.memberId, name: "A", state } });
+    expect(sent(back.effects, "b")).toContainEqual({ t: "member-joined", member: { id: a.memberId, name: "A", state, session: expect.any(String) } });
     // The token was used up: it can't seat a second copy of that id.
     rooms.leave("a2");
     const again = rooms.join("a3", ROOM, "A", state, a.joined.resume, true);
     expect(again.ok && again.memberId).not.toBe(a.memberId);
   });
 
-  it("gives a new id without keep (a reload), after the grace, or while the old socket is still open", () => {
+  it("gives a new id without keep (a reload), after the grace, or when the room emptied meanwhile", () => {
     const now = { t: 0 };
     const { rooms } = setup(now);
     const a = joinOk(rooms, "a");
@@ -310,10 +310,43 @@ describe("keeping a member id across a drop", () => {
     expect(rooms.join("c2", ROOM, "C", state, c.joined.resume, true)).toMatchObject({ ok: true });
     expect(rooms.memberOf("c2")).not.toBe(c.memberId);
 
-    // Half-open: "b" never closed, and its friends may still be signaling it.
-    const b = rooms.info(ROOM)!.members.find((m) => m.name === "B")!;
-    const bResume = (rooms as unknown as { byConn: Map<string, { member: { resume: string } }> }).byConn.get("b")!.member.resume;
-    expect(rooms.join("b2", ROOM, "B", state, bResume, true)).toMatchObject({ ok: true });
-    expect(rooms.memberOf("b2")).not.toBe(b.id);
+    // Alone in a room that empties: it starts over, so the id isn't handed back.
+    const x = joinOk(rooms, "x", OTHER);
+    rooms.leave("x");
+    expect(rooms.join("x2", OTHER, "X", state, x.joined.resume, true)).toMatchObject({ ok: true });
+    expect(rooms.memberOf("x2")).not.toBe(x.memberId);
+  });
+
+  it("keeps the id over a half-open socket too, and spends the old token", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    rooms.setLocked("a", true);
+    // "a" never closed; the same tab comes back on "a2".
+    const back = rooms.join("a2", ROOM, "A", state, a.joined.resume, true);
+    expect(back).toMatchObject({ ok: true, memberId: a.memberId });
+    expect(back.effects).toContainEqual({ kind: "close", to: "a", reason: "replaced" });
+    // The replaced token can't get past the lock again, nor claim the id.
+    rooms.leave("a2");
+    expect(rooms.join("a3", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: false, error: "locked" });
+  });
+
+  it("drops a signal meant for a session the member has since replaced", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    const oldSession = b.joined.room.members.find((m) => m.id === b.memberId)!.session!;
+    const data = { candidate: { candidate: "x" } };
+    expect(sent(rooms.signal("a", b.memberId, data, oldSession), "b")).toHaveLength(1);
+    rooms.leave("b");
+    const back = rooms.join("b2", ROOM, "B", state, b.joined.resume, true);
+    expect(back.ok && back.memberId).toBe(b.memberId);
+    // A signal Ada sent before she saw Ben leave names his old session: it never reaches the new one.
+    expect(sent(rooms.signal("a", b.memberId, data, oldSession), "b2")).toHaveLength(0);
+    const newSession = (sent(back.effects, "a").find((m) => m.t === "member-joined") as Extract<ServerMessage, { t: "member-joined" }>).member.session!;
+    expect(sent(rooms.signal("a", b.memberId, data, newSession), "b2")).toHaveLength(1);
+    // An older client names no session: still relayed.
+    expect(sent(rooms.signal("a", b.memberId, data), "b2")).toHaveLength(1);
+    expect(a.memberId).toBeDefined();
   });
 });

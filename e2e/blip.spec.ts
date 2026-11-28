@@ -4,6 +4,7 @@
 
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { randomBytes } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 
 const passphrase = process.env.E2E_HOST_PASSPHRASE ?? "streamroom-test-only";
 
@@ -34,18 +35,20 @@ const memberIds = (page: Page) => page.evaluate(() => (window as unknown as { __
 const blip = (page: Page) => page.evaluate(() => (window as unknown as { __streamroom: { sig: { ws: WebSocket | null } } }).__streamroom.sig.ws?.close());
 
 test("a friend who blips keeps their id, their posted file and the viewer's chosen screen", async ({ browser, baseURL }) => {
-  const ada = await friend(browser, "Ada"), ben = await friend(browser, "Ben"), cy = await friend(browser, "Cy");
+  const ada = await friend(browser, "Ada"), ben = await friend(browser, "Ben"), cy = await friend(browser, "Cy"), dee = await friend(browser, "Dee");
   try {
     const host = ada.context().request;
     await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
-    const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! } })).json()) as { id: string };
-    for (const [p, n] of [[ada, "Ada"], [ben, "Ben"], [cy, "Cy"]] as const) await join(p, `${baseURL}/r/${id}`, n);
+    const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! }, data: { seats: 4 } })).json()) as { id: string };
+    for (const [p, n] of [[ada, "Ada"], [ben, "Ben"], [cy, "Cy"], [dee, "Dee"]] as const) await join(p, `${baseURL}/r/${id}`, n);
 
     // Ada and Cy share; Ben chooses Cy's screen. Ada posts a file.
     await share(ada);
     await share(cy);
     await ben.getByRole("tab", { name: /Cy's screen/ }).click();
     await expect(ben.getByTestId("stage")).toContainText("Cy is sharing");
+    // Dee never picks a screen, so she watches the newest share: Cy's.
+    await expect(dee.getByTestId("stage")).toContainText("Cy is sharing");
     await ada.getByTestId("chat-toggle").click();
     await ada.getByTestId("chat-file-input").setInputFiles({ name: "notes.bin", mimeType: "application/octet-stream", buffer: randomBytes(50_000) });
     await ada.getByTestId("chat-send").click();
@@ -70,18 +73,28 @@ test("a friend who blips keeps their id, their posted file and the viewer's chos
     await expect(ben.getByTestId("stage")).toContainText("Cy is sharing");
     await expect(ben.locator(".toast")).toHaveCount(0);
     await expect(ben.getByRole("tab", { name: /Ada's screen/ })).not.toHaveClass(/is-unseen/);
+    // Ada's older share coming back doesn't take Dee's stage either.
+    await expect(dee.getByRole("tab", { name: /Ada's screen/ })).toBeVisible();
+    await expect(dee.getByTestId("stage")).toContainText("Cy is sharing");
 
     // Her file card still works: Ben downloads it from her.
     await card.getByRole("button", { name: "Download" }).click();
     await expect(card.getByRole("button", { name: "Save" })).toBeVisible({ timeout: 20_000 });
 
+    // Cy's only friend's share is Ada's, so it's on his stage; when it blips, it comes back there.
+    await expect(cy.getByTestId("stage")).toContainText("Ada is sharing");
+    await blip(ada);
+    await expect(ada.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
+    await expect(cy.getByTestId("stage")).toContainText("Ada is sharing", { timeout: 15_000 });
+
     // Ben's own blip keeps his id too.
     const benId = await selfId(ben);
     await blip(ben);
+    await expect(ben.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
     await expect(ben.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
     expect(await selfId(ben)).toBe(benId);
   } finally {
-    for (const p of [ada, ben, cy]) await p.context().close();
+    for (const p of [ada, ben, cy, dee]) await p.context().close();
   }
 });
 
@@ -108,6 +121,31 @@ test("TURN credentials refresh before they expire, and live links take the new o
     // Refetched at three quarters of 15 s, and handed to the live link.
     await expect.poll(username, { timeout: 20_000 }).toBe("user2");
     expect(fetched).toBe(2);
+  } finally {
+    for (const p of [ada, ben]) await p.context().close();
+  }
+});
+
+test("a download running when the sender's connection blips picks up again and finishes", async ({ browser, baseURL }, testInfo) => {
+  const ada = await friend(browser, "Ada"), ben = await friend(browser, "Ben");
+  try {
+    const host = ada.context().request;
+    await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
+    const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! } })).json()) as { id: string };
+    await join(ada, `${baseURL}/r/${id}`, "Ada");
+    await join(ben, `${baseURL}/r/${id}`, "Ben");
+    await ada.getByTestId("chat-toggle").click();
+    const path = testInfo.outputPath("film.bin");
+    await writeFile(path, randomBytes(96 * 1024 * 1024));
+    await ada.getByTestId("chat-file-input").setInputFiles(path);
+    await ada.getByTestId("chat-send").click();
+    await ben.getByTestId("chat-toggle").click();
+    const card = ben.locator('[data-testid="file-card"][data-name="film.bin"]');
+    await card.getByRole("button", { name: "Download" }).click();
+    await expect(card).toHaveAttribute("data-state", "receiving");
+    await blip(ada);
+    await expect(ada.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
+    await expect(card).toHaveAttribute("data-state", "done", { timeout: 60_000 });
   } finally {
     for (const p of [ada, ben]) await p.context().close();
   }

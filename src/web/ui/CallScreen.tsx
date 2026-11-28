@@ -131,31 +131,41 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
    * Shares that went away moments ago. A friend whose connection blips leaves and comes back under
    * the same id: their share returns as the same share, keeping your pin and making no announcement.
    */
-  const vanished = useRef(new Map<Share["id"], { at: number; pinned: boolean }>());
+  const vanished = useRef(new Map<Share["id"], { at: number; pinned: boolean; onStage: boolean }>());
   useEffect(() => {
     const before = new Set(prevKey.current.split(","));
     const now = Date.now();
     for (const id of before) {
       // Only a friend who left the room: one who stopped sharing and starts again is a new share.
       const left = !view.members.some((m) => m.id === id);
-      if (id !== "" && id !== "self" && left && !shares.some((s) => s.id === id)) vanished.current.set(id as Share["id"], { at: now, pinned: pinned.current && stageId === id });
+      if (id !== "" && id !== "self" && left && !shares.some((s) => s.id === id)) {
+        vanished.current.set(id as Share["id"], { at: now, pinned: pinned.current && stageId === id, onStage: stage?.id === id || stageId === id });
+      }
     }
     for (const [id, gone] of vanished.current) if (now - gone.at > SHARE_RETURN_MS) vanished.current.delete(id);
+    const live = (id: Share["id"]) => shares.some((s) => s.id === id);
     const fresh = shares.filter((s) => !before.has(s.id) && s.id !== "self");
     const back = fresh.filter((s) => vanished.current.has(s.id));
     const added = fresh.find((s) => !vanished.current.has(s.id));
-    started.current = [...started.current.filter((id) => shares.some((s) => s.id === id)), ...fresh.map((s) => s.id)];
+    // A share that comes back keeps its place in the order; only new ones go to the end.
+    started.current = [
+      ...started.current.filter((id) => live(id) || vanished.current.has(id)),
+      ...fresh.filter((s) => !started.current.includes(s.id)).map((s) => s.id),
+    ];
     let next = stageId;
-    if (!shares.some((s) => s.id === stageId)) {
+    if (!live(stageId as Share["id"])) {
       // The screen you chose stopped: follow the newest again.
       pinned.current = false;
-      next = started.current.at(-1) ?? null;
+      next = started.current.findLast(live) ?? null;
     }
     for (const share of back) {
       const gone = vanished.current.get(share.id)!;
       vanished.current.delete(share.id);
-      if (gone.pinned) { pinned.current = true; next = share.id; }
-      else if (!pinned.current) next = share.id;
+      // It goes back on stage only if it was there, and not over a screen picked meanwhile.
+      if (!pinned.current && (gone.pinned || gone.onStage)) {
+        next = share.id;
+        pinned.current = gone.pinned;
+      }
     }
     if (added && pinned.current) {
       setToast(`${added.name} started sharing`);

@@ -99,9 +99,11 @@ interface LinkSenders {
 
 /** How long the polite side waits for the other side's first offer before offering itself. */
 const FIRST_OFFER_WAIT_MS = 1500;
-/** A friend whose connection blips leaves and rejoins under a new id; wait this long before chiming "left". */
+/** A friend whose connection blips leaves and comes straight back; wait this long before chiming "left". */
 const LEAVE_CUE_DELAY_MS = 3000;
 const CHAT_CUE_GAP_MS = 1500;
+/** A friend who left and isn't back within this long has taken their files with them. */
+const MEMBER_GONE_MS = 15_000;
 /** Retry a failed credentials fetch after this long; a reconnect also refetches. */
 const ICE_RETRY_MS = 60_000;
 const ICE_MIN_REFRESH_MS = 10_000;
@@ -126,6 +128,8 @@ export class Call {
   private iceServers: RTCIceServer[] = [];
   /** Refetches TURN credentials before they expire: a relay allocation is cut soon after its credentials do. */
   private iceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the relay credentials in `iceServers` expire (0: unknown or none). */
+  private iceExpiresAt = 0;
   /** Bumped on every drop. Links from before it only learn they're stale at `joined`; until then their signals stay home. */
   private linkEpoch = 0;
   private resume: string | null;
@@ -141,6 +145,10 @@ export class Call {
    */
   private readonly leaving = new Map<string, ReturnType<typeof setTimeout>>();
   private lastChatCue = 0;
+  /** Friends who left moments ago: their files fail when this fires, unless they come back first. */
+  private readonly goneTimers = new Map<MemberId, ReturnType<typeof setTimeout>>();
+  /** Each credentials fetch; a newer one makes an older one's result moot. */
+  private iceFetch = 0;
   private drops = 0;
   /** Set by leave(), so a mic or screen that finishes opening afterwards is stopped, not adopted. */
   private closed = false;
@@ -300,6 +308,8 @@ export class Call {
     // A clean leave gives the seat up, so a reload shouldn't claim one.
     clearResume(this.roomId);
     this.clearLeaving();
+    for (const timer of this.goneTimers.values()) clearTimeout(timer);
+    this.goneTimers.clear();
     navigator.mediaDevices.removeEventListener("devicechange", this.onDeviceChange);
     this.sig.close();
     for (const pending of [...this.pendingChat]) this.settleChat(pending, true);
@@ -334,23 +344,35 @@ export class Call {
    * expired credentials. Returns false when the fetch failed.
    */
   private async loadIceServers(): Promise<boolean> {
+    if (this.closed) return false;
+    const fetchId = ++this.iceFetch;
     if (this.iceTimer) clearTimeout(this.iceTimer);
     this.iceTimer = null;
-    let ttlSeconds: unknown = null;
+    const retry = () => { if (!this.closed && fetchId === this.iceFetch) this.iceTimer = setTimeout(() => void this.loadIceServers(), ICE_RETRY_MS); };
+    let servers: RTCIceServer[];
+    let ttlSeconds: unknown;
     try {
       const res = await fetch(`/api/ice?room=${this.roomId}`, { cache: "no-store" });
       if (!res.ok) throw new Error(`ICE servers: HTTP ${res.status}`);
       const body = (await res.json()) as { iceServers?: unknown; ttlSeconds?: unknown };
       if (!Array.isArray(body.iceServers)) throw new Error("ICE servers: bad response");
-      this.iceServers = body.iceServers as RTCIceServer[];
+      servers = body.iceServers as RTCIceServer[];
       ttlSeconds = body.ttlSeconds;
     } catch (err) {
       console.warn(err);
-      if (!this.closed) this.iceTimer = setTimeout(() => void this.loadIceServers(), ICE_RETRY_MS);
+      retry();
       return false;
     }
-    if (this.closed) return true;
-    for (const remote of this.remotes.values()) remote.link?.setIceServers(this.iceServers);
+    if (this.closed || fetchId !== this.iceFetch) return true;
+    // The Worker answers a failed credentials request with STUN alone. While the relay credentials
+    // we have are still good, keep them and ask again later.
+    if (hasTurn(this.iceServers) && !hasTurn(servers) && Date.now() < this.iceExpiresAt) {
+      retry();
+      return false;
+    }
+    this.iceServers = servers;
+    this.iceExpiresAt = typeof ttlSeconds === "number" && ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : 0;
+    for (const remote of this.remotes.values()) remote.link?.setIceServers(servers);
     if (typeof ttlSeconds === "number" && ttlSeconds > 0) {
       this.iceTimer = setTimeout(() => void this.loadIceServers(), Math.min(MAX_TIMER_MS, Math.max(ICE_MIN_REFRESH_MS, ttlSeconds * 750)));
     }
@@ -384,7 +406,7 @@ export class Call {
           if (index !== -1) unmatched.splice(index, 1);
         }
         const fromOthers = history.filter((e) => !this.ownIds.has(e.from)).length;
-        // Messages sent while we were away. Member ids are new on every join, so a room that emptied
+        // Messages sent while we were away. The key has the server's timestamp, so a room that emptied
         // and restarted its seqs can't pass for entries we already have.
         const key = (e: ChatEntry) => `${e.from}/${e.seq}/${e.at}`;
         const known = new Set(this.chat.map(key));
@@ -402,6 +424,9 @@ export class Call {
       case "member-joined": {
         this.dropRemote(msg.member.id);
         this.addRemote(msg.member);
+        // Back under the same id: downloads from them pick up again instead of failing.
+        clearTimeout(this.goneTimers.get(msg.member.id));
+        this.goneTimers.delete(msg.member.id);
         // Back within moments after a blip: neither chime.
         const back = this.leaving.get(msg.member.name);
         if (back) { clearTimeout(back); this.leaving.delete(msg.member.name); }
@@ -412,7 +437,10 @@ export class Call {
       case "member-left": {
         const name = this.remotes.get(msg.id)?.info.name;
         this.dropRemote(msg.id);
-        this.transfers.memberGone(msg.id);
+        // Downloads from them pause (dropRemote); they fail only if the friend stays away.
+        const id = msg.id;
+        clearTimeout(this.goneTimers.get(id));
+        this.goneTimers.set(id, setTimeout(() => { this.goneTimers.delete(id); this.transfers.memberGone(id); }, MEMBER_GONE_MS));
         if (name !== undefined) {
           clearTimeout(this.leaving.get(name));
           this.leaving.set(name, setTimeout(() => { this.leaving.delete(name); this.cue("leave"); }, LEAVE_CUE_DELAY_MS));
@@ -494,7 +522,7 @@ export class Call {
       selfId > info.id,
       { iceServers: this.iceServers, iceTransportPolicy: this.options.relayOnly ? "relay" : "all", bundlePolicy: "max-bundle" },
       {
-        signal: (data) => { if (epoch === this.linkEpoch) this.sig.send({ t: "signal", to: info.id, data }); },
+        signal: (data) => { if (epoch === this.linkEpoch) this.sig.send({ t: "signal", to: info.id, data, ...(info.session ? { session: info.session } : {}) }); },
         track: (track, streams) => this.onRemoteTrack(remote, track, streams),
         channel: (dc) => (dc.label === DRAW_LABEL ? this.draw.channel(info.id, dc) : this.transfers.channel(info.id, dc)),
         change: () => this.emit(),
@@ -1063,6 +1091,10 @@ function savedSpeaker(): string {
 
 function savedNoiseFilter(): boolean {
   try { return localStorage.getItem("streamroom:noise-filter") !== "off"; } catch { return true; }
+}
+
+function hasTurn(servers: RTCIceServer[]): boolean {
+  return servers.some((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]).some((url) => /^turns?:/.test(url)));
 }
 
 function savedRoomSounds(): boolean {

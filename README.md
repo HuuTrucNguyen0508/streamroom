@@ -93,7 +93,7 @@ The newest share takes the stage until you choose one yourself: pick its tab, dr
 
 **Deafen** (the headphones next to Mute, or **D**) mutes your friends' voices, their screen sound, room sounds and your mic in one step, and your seat shows "Deafened" to everyone. Turning it off puts your mic back as it was; unmuting also brings the room back. While you share, the arrow next to **Stop sharing** changes the quality without restarting the share, so friends keep watching without a break.
 
-**Room sounds** plays a soft tone when a friend arrives or leaves, and for chat you haven't seen. A friend whose connection blips and comes straight back makes no sound, and keeps their place: their screen returns as the same share, so it doesn't announce itself or take your stage, and the files they posted still download. Sound and video pause for a moment while the call reconnects. Turn it off in the menu next to Mute. The tab title shows how many chat messages you haven't read, including ones sent while your connection was down. Tones are skipped while you share system audio, so friends don't hear them. If the room is deleted or expires while you're reconnecting, the call says the room has ended instead of retrying forever.
+**Room sounds** plays a soft tone when a friend arrives or leaves, and for chat you haven't seen. A friend whose connection drops and comes back within half a minute makes no sound, and keeps their place: their screen returns as the same share, so it doesn't announce itself or take your stage, and the files they posted still download. Sound and video pause for a moment while the call reconnects. A reload, or a restart of the server, still brings everyone back as new arrivals. Turn it off in the menu next to Mute. The tab title shows how many chat messages you haven't read, including ones sent while your connection was down. Tones are skipped while you share system audio, so friends don't hear them. If the room is deleted or expires while you're reconnecting, the call says the room has ended instead of retrying forever.
 
 ## Chat and files
 
@@ -104,7 +104,7 @@ Attach files with the paperclip, or drop them anywhere on the call. A file never
 Limits:
 
 - Each file can be up to 1 GiB. A receiver can hold up to 2 GiB of downloads at once, counting files still arriving and finished files not yet dismissed.
-- The sender must stay in the room with the tab open until everyone has the file. If the sender leaves or reloads the page, their earlier files can no longer be downloaded; share them again. A brief connection drop is fine: once the sender is back, their files download again, though a download that was running when they dropped has to start over.
+- The sender must stay in the room with the tab open until everyone has the file. If the sender leaves or reloads the page, their earlier files can no longer be downloaded; share them again. A brief connection drop is fine: once the sender is back, their files download again, and a download that was running picks up where it stopped.
 - Received files stay in the tab's memory until saved and dismissed, or until the tab leaves the room.
 
 ## Point and draw
