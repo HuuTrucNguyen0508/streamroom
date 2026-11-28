@@ -576,6 +576,7 @@ select.input {
 
 .rail {
   grid-area: rail;
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -598,6 +599,7 @@ select.input {
 .rail-seats {
   color: var(--dust);
   font-size: 0.9375rem;
+  white-space: nowrap;
 }
 
 .badge {
@@ -617,10 +619,23 @@ select.input {
   background: var(--velvet-hi);
 }
 
+/* A passing note ("Invite link copied", "Cy started sharing") hangs just below the rail's buttons
+   rather than taking room in the bar, which would squeeze or overflow it on narrower screens. */
 .toast {
+  position: absolute;
+  top: calc(100% - 0.25rem);
+  right: 0.5rem;
+  z-index: 5;
+  max-width: calc(100% - 1rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
   font-size: 0.875rem;
   color: var(--tungsten);
-  padding-inline: 0.5rem;
+  background: var(--ink-raised);
+  border: 1px solid var(--seam);
 }
 
 .banner {
@@ -1404,9 +1419,15 @@ select.input {
 }
 
 @media (max-width: 720px) {
+  /* Hidden from sight only: the icons are aria-hidden, so the label is still each button's name. */
   .rail .label,
   .dock .label {
-    display: none;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .btn-dock {
@@ -1457,9 +1478,9 @@ select.input {
   }
 }
 
-/* A phone: the seat count and badges drop under the wordmark, and the icon buttons tighten, so the
-   rail fits in one band without clipping the last button. */
-@media (max-width: 480px) {
+/* A phone or narrow window: the seat count and badges drop under the wordmark, and the icon buttons
+   tighten, so the rail fits in one band without clipping the last button. */
+@media (max-width: 600px) {
   .rail {
     gap: 0.5rem;
     padding-inline: 1rem 0.5rem;
@@ -1504,7 +1525,8 @@ select.input {
 .share-audio { grid-area: share-audio; padding: 12px 24px; background: var(--ink-raised); border-top: 1px solid var(--seam); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; }
 /* Its own row above the audio fields: it's about the picture, not the sound. */
 .share-strain { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
-.share-strain-actions { display: flex; gap: 8px; }
+.share-strain-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.share-strain-actions .btn { white-space: nowrap; }
 .share-audio-warning { margin: 0; color: var(--tungsten); font-size: 14px; max-width: 75ch; }
 .share-audio-fields { display: flex; flex-wrap: wrap; gap: 16px; margin-left: auto; }
 .share-audio-field { display: grid; gap: 6px; min-width: 210px; max-width: min(100%, 20rem); }

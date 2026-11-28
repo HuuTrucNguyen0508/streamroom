@@ -473,29 +473,48 @@ test("chat: messages that arrive while you read older ones show a pill that jump
   await arrive("bea", 41, 1, "Seen");
   await expect(messages(ada).last()).toHaveText("Seen 1");
   await expect(pill).toHaveCount(0);
-  // Reading older messages: thirty of Bea's arrive (and one of Ada's own, which doesn't count).
+  // Reading older messages: one of Ada's own arrives (it doesn't count), then thirty of Bea's.
   await scrollTo(0);
-  await arrive("bea", 42, 30, "Missed");
-  await arrive("self", 72, 1, "Mine");
+  await arrive("self", 42, 1, "Mine");
+  await arrive("bea", 43, 30, "Missed");
   await expect(pill).toHaveText("30 new messages");
   expect(await log.evaluate((el) => el.scrollTop)).toBe(0);
-  // The pill takes Ada to the first one she missed, and goes away.
+  // The pill takes Ada to the first one she missed, with Bea's name above it, and goes away.
+  await expect(pill).toHaveAccessibleName("Jump to 30 new messages");
   await pill.click();
   await expect(pill).toHaveCount(0);
-  const offset = () => ada.page.evaluate(() => {
+  const offset = (text: string) => ada.page.evaluate((t) => {
     const list = document.querySelector('[data-testid="chat-log"]')!;
-    const first = [...document.querySelectorAll('[data-testid="chat-message"]')].find((m) => m.textContent === "Missed 1")!;
-    return first.getBoundingClientRect().top - list.getBoundingClientRect().top;
-  });
-  expect(await offset()).toBeGreaterThanOrEqual(0);
-  expect(await offset()).toBeLessThan(40);
-  await expect(ada.page.getByTestId("chat-input")).toBeFocused();
+    const first = [...document.querySelectorAll('[data-testid="chat-message"]')].find((m) => m.textContent === t)!;
+    const group = first.closest(".chat-group")!;
+    return { group: group.getBoundingClientRect().top - list.getBoundingClientRect().top, message: first.getBoundingClientRect().top - list.getBoundingClientRect().top };
+  }, text);
+  // Ada's own message came between, so Bea's "Missed 1" starts a run under her name.
+  const at = await offset("Missed 1");
+  expect(at.group).toBeGreaterThanOrEqual(0);
+  expect(at.group).toBeLessThan(40);
+  // Focus lands on that message, so a screen reader reads it.
+  await expect(messages(ada).filter({ hasText: /^Missed 1$/ })).toBeFocused();
   // Reaching the bottom by scrolling clears it too.
   await scrollTo(0);
   await arrive("bea", 73, 1, "Later");
   await expect(pill).toHaveText("1 new message");
   await scrollTo(1e6);
   await expect(pill).toHaveCount(0);
+  // A picture as the first missed entry: the jump shows its card, not just the line under it.
+  await scrollTo(0);
+  await ada.page.evaluate(() => {
+    const call = (window as unknown as { __streamroom: { onMessage(msg: unknown): void } }).__streamroom;
+    call.onMessage({ t: "chat", entry: { seq: 74, from: "bea0000001", name: "Bea", at: Date.now(), body: { kind: "file", file: { id: "BBBBBBBBBBBBBBBB", name: "clip.bin", size: 1024, mime: "application/octet-stream" } } } });
+  });
+  await arrive("bea", 75, 20, "After");
+  await expect(pill).toHaveText("21 new messages");
+  await pill.click();
+  const card = ada.page.locator('.file-entry:has([data-name="clip.bin"])');
+  await expect(card).toBeFocused();
+  const cardTop = await card.evaluate((el) => el.getBoundingClientRect().top - document.querySelector('[data-testid="chat-log"]')!.getBoundingClientRect().top);
+  expect(cardTop).toBeGreaterThanOrEqual(0);
+  expect(cardTop).toBeLessThan(80);
   await ada.context.close();
 });
 

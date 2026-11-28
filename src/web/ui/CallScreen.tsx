@@ -8,7 +8,7 @@ import { PRESETS } from "../rtc/presets.ts";
 import { ChatPanel, type Staged } from "./ChatPanel.tsx";
 import { DrawLayer } from "./DrawLayer.tsx";
 import { initials, useLevel } from "./hooks.ts";
-import { downloading, leaveNote, strainNote } from "./notes.ts";
+import { downloading, latestNotice, leaveNote, strainNote } from "./notes.ts";
 import {
   ChatIcon,
   ChevronIcon,
@@ -63,6 +63,11 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   // Counts errors raised, so the same one raised again still shows on a fullscreen share.
   const [errorSeq, setErrorSeq] = useState(0);
   const setError = (text: string | null) => { setErrorText(text); if (text) setErrorSeq((n) => n + 1); };
+  // The banner shows one problem: whichever was raised last, this screen's error or the call's notice.
+  const raised = useRef({ error: errorSeq, notice: view.noticeSeq, last: "notice" as "error" | "notice" });
+  if (errorSeq !== raised.current.error) raised.current = { ...raised.current, error: errorSeq, last: "error" };
+  if (view.noticeSeq !== raised.current.notice) raised.current = { ...raised.current, notice: view.noticeSeq, last: "notice" };
+  const shownNotice = latestNotice(raised.current.last, error, errorSeq, view.notice, view.noticeSeq);
   const focusChatInput = useRef(true);
   const callRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
@@ -371,9 +376,10 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           {view.phase === "reconnecting" ? "Connection lost. Reconnecting to the room." : "Connecting to the room."}
         </div>
       )}
-      {(error || view.notice) && (
+      {shownNotice && (
         <div class="banner banner-error" role="alert">
-          {error || view.notice}
+          {/* Keyed, so the same text raised again is new content and is read out again. */}
+          <span key={shownNotice.key}>{shownNotice.text}</span>
           <button class="btn btn-ghost btn-sm" onClick={() => { setError(null); call.clearNotice(); }}>
             Dismiss
           </button>
@@ -382,7 +388,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
       <main class="floor">
         {stage ? (
-          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={error ? { text: error, key: `error ${errorSeq}` } : view.notice ? { text: view.notice, key: `notice ${view.noticeSeq}` } : null} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
+          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={shownNotice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
         ) : (
           <div class="empty-stage">
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
@@ -962,7 +968,8 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
         <p class="share-audio-warning">{strainNote(strain, preset)}</p>
         <div class="share-strain-actions">
           {strain.lower.map((lower) => (
-            <button key={lower} class="btn btn-sm" data-testid={`share-strain-${lower}`} disabled={busy} onClick={() => {
+            // One way down is the obvious move; two (from Max) are equal choices.
+            <button key={lower} class={strain.lower.length === 1 ? "btn btn-primary btn-sm" : "btn btn-sm"} data-testid={`share-strain-${lower}`} disabled={busy} onClick={() => {
               keepFocus();
               setBusy(true); void call.setSharePreset(lower).catch(() => onError("Couldn't change the quality. Stop sharing and share again to pick another.")).finally(() => setBusy(false));
             }}>Switch to {PRESETS[lower].label}</button>

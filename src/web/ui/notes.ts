@@ -28,6 +28,13 @@ export function leaveNote({ names, files }: { names: string[]; files: number }):
   return `${listNames(names)} ${one ? "is" : "are"} still downloading your ${files > 1 ? "files" : "file"}. Leaving now stops ${one && files <= 1 ? "the download" : "the downloads"}.`;
 }
 
+/** The problem to show: the one raised last, or the other if that one was cleared. */
+export function latestNotice(last: "error" | "notice", error: string | null, errorSeq: number, notice: string | null, noticeSeq: number): { text: string; key: string } | null {
+  const fromError = error ? { text: error, key: `error ${errorSeq}` } : null;
+  const fromCall = notice ? { text: notice, key: `notice ${noticeSeq}` } : null;
+  return last === "error" ? (fromError ?? fromCall) : (fromCall ?? fromError);
+}
+
 export function strainNote(strain: ShareStrainView, preset: PresetId): string {
   const who = strain.everyone && strain.names.length > 1 ? "Your friends" : listNames(strain.names);
   const one = strain.names.length === 1;
