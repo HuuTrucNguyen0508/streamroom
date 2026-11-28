@@ -124,6 +124,8 @@ interface LinkSenders {
   screenAudio: RTCRtpTransceiver | null;
 }
 
+/** Strain rounds (2 s) a friend's link may be down and keep their history. */
+const STRAIN_BLIP_ROUNDS = 2;
 /** How long the polite side waits for the other side's first offer before offering itself. */
 const FIRST_OFFER_WAIT_MS = 1500;
 /** A friend whose connection blips leaves and comes straight back; wait this long before chiming "left". */
@@ -206,6 +208,8 @@ export class Call {
   private strainGen = 0;
   /** The generation of the sample reading stats right now, if any. */
   private strainBusy: number | null = null;
+  /** Rounds in a row each screen sender's link has been down. */
+  private readonly strainOffline = new WeakMap<RTCRtpTransceiver, number>();
   private browserAudio: MediaStreamTrack | null = null;
   private audioSource = savedAudioSource();
   private speakerId = "";
@@ -965,8 +969,8 @@ export class Call {
         }
       }
     } catch (error) {
-      await this.undoShareAudio(switched, track, committed, stream);
-      drop();
+      try { await this.undoShareAudio(switched, track, committed, stream); }
+      finally { drop(); }
       throw error;
     }
     if (!current()) return drop();
@@ -974,10 +978,11 @@ export class Call {
     if (track) stream.addTrack(track);
     // A friend whose screen was attached while this switch waited got the old sound, which was just stopped.
     const done = new Set(switched.map((c) => c.s));
+    const catchUp: Promise<void>[] = [];
     for (const [link, s] of this.senders) {
       if (done.has(s) || s.screen.length === 0) continue;
       const t = s.screenAudio;
-      if (t) { if (t.sender.track !== track) void t.sender.replaceTrack(track).catch(() => this.resendShareAudio(link, s, t, stream)); }
+      if (t) { if (t.sender.track !== track) catchUp.push(t.sender.replaceTrack(track).catch(() => this.resendShareAudio(link, s, t, stream))); }
       else if (track) {
         s.screenAudio = link.addTrack(track, stream, { maxBitrate: AUDIO_MAX_BITRATE });
         s.screen.push(s.screenAudio);
@@ -988,6 +993,8 @@ export class Call {
     try { localStorage.setItem("streamroom:share-audio", source); } catch { /* Storage is optional. */ }
     if (this.state.share) this.state = { ...this.state, share: { ...this.state.share, hasAudio: track !== null } };
     this.broadcastState();
+    // Hold the next pick until these settle, so it never works on a sender being replaced.
+    await Promise.all(catchUp);
   }
 
   /** Put friends this switch moved back on `committed`, unless something newer has moved them since. */
@@ -1087,8 +1094,15 @@ export class Call {
         if (!link || !video) return;
         names.set(video, remote.info.name);
         reasons.set(video, undefined);
-        // A connection blip doesn't count either way; a real reconnect brings a new sender anyway.
-        if (link.state !== "connected") return;
+        // A blip doesn't count either way. A longer outage (the link restarts ICE after 4 s, keeping
+        // this sender) is forgotten, so the ramp-up after it gets a fresh warm-up.
+        if (link.state !== "connected") {
+          const out = (this.strainOffline.get(video) ?? 0) + 1;
+          this.strainOffline.set(video, out);
+          if (out > STRAIN_BLIP_ROUNDS) reasons.delete(video);
+          return;
+        }
+        this.strainOffline.delete(video);
         try {
           (await video.sender.getStats()).forEach((r: { type?: string; kind?: string; qualityLimitationReason?: unknown }) => {
             if (r.type === "outbound-rtp" && r.kind === "video") reasons.set(video, typeof r.qualityLimitationReason === "string" ? r.qualityLimitationReason : null);

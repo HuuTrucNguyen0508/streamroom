@@ -939,19 +939,15 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
   // The note goes away under the button just pressed, or by itself; hand focus to the quality menu's button.
   const keepFocus = () => document.querySelector<HTMLElement>('[data-testid="share-quality"]')?.focus();
   const strainRef = useRef<HTMLDivElement>(null);
+  // Read while rendering, when the note is still on the page: removing it moves focus to <body> (and
+  // fires focusout) before any effect could look.
   const focusInStrain = useRef(false);
+  if (!strain) focusInStrain.current = !!strainRef.current?.contains(document.activeElement);
   useEffect(() => {
-    const el = strainRef.current;
-    if (!el) {
-      if (focusInStrain.current && (document.activeElement === document.body || document.activeElement === null)) keepFocus();
-      focusInStrain.current = false;
-      return;
-    }
-    const track = () => { focusInStrain.current = el.contains(document.activeElement); };
-    el.addEventListener("focusin", track);
-    el.addEventListener("focusout", track);
-    return () => { el.removeEventListener("focusin", track); el.removeEventListener("focusout", track); };
-  }, [strain !== null]);
+    if (strain || !focusInStrain.current) return;
+    focusInStrain.current = false;
+    if (document.activeElement === document.body || document.activeElement === null) keepFocus();
+  }, [strain === null]);
   return <section class="share-audio" aria-label="Screen share audio">
     {strain && preset && (
       <div ref={strainRef} class="share-strain" data-testid="share-strain">
