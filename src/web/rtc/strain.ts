@@ -18,8 +18,11 @@ const SHOW_AT = 8;
 /** ...and it stays until 5 or fewer are, so a marginal link doesn't flap it every 2 s. */
 const HIDE_AT = 5;
 
-/** One step down from each preset; Text and code is the lightest. */
-export const LOWER_PRESET: Record<PresetId, PresetId | null> = { max: "motion", motion: "text", text: null };
+/**
+ * The lighter presets to offer from each one. Max serves both games and code, so it offers both:
+ * Motion keeps 60 fps, Text and code keeps text sharp. Text and code is the lightest.
+ */
+export const LOWER_PRESET: Record<PresetId, readonly PresetId[]> = { max: ["motion", "text"], motion: ["text"], text: [] };
 
 export interface Strained<K> {
   /** Viewers whose share is lowered, in the order first seen. */

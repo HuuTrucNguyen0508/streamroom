@@ -21,7 +21,7 @@ test("the share-strain note: its step-down, and keyboard focus when it goes away
     await page.evaluate(() => { (window as unknown as { __streamroom: { sampleStrain(): Promise<void> } }).__streamroom.sampleStrain = async () => {}; });
     const strain = (on: boolean) => page.evaluate((show) => {
       const call = (window as unknown as { __streamroom: { shareStrain: unknown; emit(): void } }).__streamroom;
-      call.shareStrain = show ? { names: ["Ben"], everyone: true, reason: "bandwidth", lower: "motion" } : null;
+      call.shareStrain = show ? { names: ["Ben"], everyone: true, reason: "bandwidth", lower: ["motion", "text"] } : null;
       call.emit();
     }, on);
 
@@ -42,9 +42,10 @@ test("the share-strain note: its step-down, and keyboard focus when it goes away
     await strain(false);
     await expect(page.getByTestId("chat-toggle")).toBeFocused();
 
-    // One click steps down to the next preset.
+    // From Max, both lighter presets are offered; one click picks either.
     await strain(true);
-    await page.getByTestId("share-strain-lower").click();
+    await expect(note.getByRole("button", { name: /^Switch to/ })).toHaveText(["Switch to Motion and games", "Switch to Text and code"]);
+    await page.getByTestId("share-strain-motion").click();
     await expect(page.getByText("You are sharing")).toBeVisible();
     await expect.poll(() => page.evaluate(() => (window as unknown as { __streamroom: { view: { self: { share: { preset: string } | null } } } }).__streamroom.view.self.share?.preset)).toBe("motion");
     await expect(note).toHaveCount(0);

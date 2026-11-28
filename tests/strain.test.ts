@@ -61,8 +61,8 @@ describe("ShareStrain", () => {
     expect(rounds(new ShareStrain<string>(), 30, { sam: null })).toBeNull();
   });
 
-  it("steps down one preset at a time and stops at Text and code", () => {
-    expect(LOWER_PRESET).toEqual({ max: "motion", motion: "text", text: null });
+  it("offers both lighter presets from Max (games or code), one from Motion, none from Text and code", () => {
+    expect(LOWER_PRESET).toEqual({ max: ["motion", "text"], motion: ["text"], text: [] });
   });
 });
 
@@ -93,11 +93,11 @@ describe("leave and strain wording", () => {
   });
 
   it("says who gets a worse share and why, with a tip only when there's nothing lighter", () => {
-    expect(strainNote({ names: ["Sam"], everyone: false, reason: "bandwidth", lower: "motion" }, "max"))
+    expect(strainNote({ names: ["Sam"], everyone: false, reason: "bandwidth", lower: ["motion", "text"] }, "max"))
       .toBe("Sam gets your share at lower quality, because Max (4K) needs more than can be sent right now.");
-    expect(strainNote({ names: ["Sam", "Ana"], everyone: true, reason: "cpu", lower: "text" }, "motion"))
+    expect(strainNote({ names: ["Sam", "Ana"], everyone: true, reason: "cpu", lower: ["text"] }, "motion"))
       .toBe("Your friends get your share at lower quality, because this computer can't encode Motion and games fast enough.");
-    expect(strainNote({ names: ["Sam"], everyone: true, reason: "bandwidth", lower: null }, "text"))
+    expect(strainNote({ names: ["Sam"], everyone: true, reason: "bandwidth", lower: [] }, "text"))
       .toBe("Sam gets your share at lower quality, because Text and code needs more than can be sent right now. Sharing a smaller window can help.");
   });
 });

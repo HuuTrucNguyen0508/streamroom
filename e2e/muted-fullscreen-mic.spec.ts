@@ -114,6 +114,10 @@ test("fullscreen keeps the screen tabs and shows who started sharing", async ({ 
     await notice("A new problem.");
     await expect(ben.getByTestId("stage-notes")).toHaveText("A new problem.");
     await expect(ben.getByTestId("stage-notes")).toHaveCount(0, { timeout: 10_000 });
+    // The same problem again is news too: it shows again.
+    await notice("A new problem.");
+    await expect(ben.getByTestId("stage-notes")).toHaveText("A new problem.");
+    await expect(ben.getByTestId("stage-notes")).toHaveCount(0, { timeout: 10_000 });
 
     // Cy starts sharing: Ben stays on Ada's screen, and the note shows on the picture.
     await share(cy);

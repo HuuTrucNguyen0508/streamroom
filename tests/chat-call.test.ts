@@ -1100,14 +1100,14 @@ describe("share audio and strain", () => {
     await vi.advanceTimersByTimeAsync(38_000);
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(call.view.shareStrain).toEqual({ names: ["Sam"], everyone: true, reason: "bandwidth", lower: "motion" });
+    expect(call.view.shareStrain).toEqual({ names: ["Sam"], everyone: true, reason: "bandwidth", lower: ["motion", "text"] });
     // A lighter quality gets its own warm-up and window before it's judged.
     await call.setSharePreset("motion");
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(38_000);
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(call.view.shareStrain).toMatchObject({ lower: "text" });
+    expect(call.view.shareStrain).toMatchObject({ lower: ["text"] });
     sam.setReason("none");
     await vi.advanceTimersByTimeAsync(10_000);
     expect(call.view.shareStrain).toBeNull();
@@ -1157,7 +1157,7 @@ describe("share audio and strain", () => {
     await vi.advanceTimersByTimeAsync(28_000);
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(call.view.shareStrain).toMatchObject({ lower: "text" });
+    expect(call.view.shareStrain).toMatchObject({ lower: ["text"] });
     call.leave();
   });
 
@@ -1195,4 +1195,21 @@ describe("share audio and strain", () => {
     expect(call.view.shareStrain).not.toBeNull();
     call.leave();
   });
+});
+
+it("numbers each notice raised, so the same text raised again counts as new", async () => {
+  const call = setup();
+  expect(call.view.notice).toBeNull();
+  const seq0 = call.view.noticeSeq;
+  expect(await call.sendChat("   ")).toBe(false);
+  const first = call.view.noticeSeq;
+  expect(call.view.notice).toBe("Write a message with visible text before sending.");
+  expect(first).toBeGreaterThan(seq0);
+  expect(await call.sendChat("   ")).toBe(false);
+  expect(call.view.notice).toBe("Write a message with visible text before sending.");
+  expect(call.view.noticeSeq).toBeGreaterThan(first);
+  // Clearing isn't a new notice.
+  const raised = call.view.noticeSeq;
+  call.clearNotice();
+  expect(call.view.noticeSeq).toBe(raised);
 });

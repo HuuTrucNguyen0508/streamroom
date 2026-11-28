@@ -78,6 +78,8 @@ export interface CallView {
   members: RemoteView[];
   relayOnly: boolean;
   notice: string | null;
+  /** Bumped each time a notice is raised, so the same text raised again counts as new. */
+  noticeSeq: number;
   /** You've been talking while muted; shown once per mute. */
   mutedTalking: boolean;
   /** Friends who get your share below the quality picked, kept lowered by the browser for 20 s or more. */
@@ -95,8 +97,8 @@ export interface ShareStrainView {
   /** Every viewer is affected, not just some. */
   everyone: boolean;
   reason: StrainReason;
-  /** The next lighter preset, or null at the lightest. */
-  lower: PresetId | null;
+  /** The lighter presets to offer, nearest first; none at the lightest. */
+  lower: PresetId[];
 }
 
 interface Remote {
@@ -228,7 +230,14 @@ export class Call {
   private hostId: MemberId | null = null;
   private locked = false;
   private name = "";
-  private notice: string | null = null;
+  private noticeText: string | null = null;
+  private noticeSeq = 0;
+  /** Every `this.notice = …` goes through here, so a notice raised again gets a new number. */
+  private get notice(): string | null { return this.noticeText; }
+  private set notice(text: string | null) {
+    this.noticeText = text;
+    if (text) this.noticeSeq++;
+  }
   private chat: ChatEntry[] = [];
   /** Highest seq this session's room has sent. Kept file cards can carry seqs from an earlier room. */
   private lastSeq = 0;
@@ -319,6 +328,7 @@ export class Call {
       callInDisplayAudio: this.callInDisplayAudio,
       relayOnly: this.options.relayOnly,
       notice: this.notice,
+      noticeSeq: this.noticeSeq,
       mutedTalking: this.mutedTalking,
       shareStrain: this.shareStrain,
       chat: this.chat,
@@ -1119,7 +1129,7 @@ export class Call {
       names: strained.viewers.map((t) => names.get(t) ?? "A friend"),
       everyone: strained.viewers.length === reasons.size,
       reason: strained.reason,
-      lower: LOWER_PRESET[share.preset],
+      lower: [...LOWER_PRESET[share.preset]],
     };
     if (JSON.stringify(next) === JSON.stringify(this.shareStrain)) return;
     this.shareStrain = next;

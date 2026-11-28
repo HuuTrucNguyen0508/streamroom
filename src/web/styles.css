@@ -1457,6 +1457,38 @@ select.input {
   }
 }
 
+/* A phone: the seat count and badges drop under the wordmark, and the icon buttons tighten, so the
+   rail fits in one band without clipping the last button. */
+@media (max-width: 480px) {
+  .rail {
+    gap: 0.5rem;
+    padding-inline: 1rem 0.5rem;
+  }
+
+  .rail-left {
+    flex-wrap: wrap;
+    row-gap: 0.1rem;
+    column-gap: 0.5rem;
+  }
+
+  .rail-left .wordmark {
+    flex-basis: 100%;
+  }
+
+  .rail-seats {
+    font-size: 0.8125rem;
+    white-space: nowrap;
+  }
+
+  .rail-right {
+    flex-shrink: 0;
+  }
+
+  .rail-right .btn {
+    padding-inline: 0.65rem;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -1550,6 +1582,15 @@ select.input {
   flex-direction: column;
   gap: 1rem;
   padding: 0.25rem 1.1rem 1rem;
+}
+
+/* Rides the bottom edge of the log while you read older messages; takes you to the first one you missed. */
+.chat-missed {
+  position: sticky;
+  bottom: 0.5rem;
+  align-self: center;
+  flex-shrink: 0;
+  box-shadow: 0 8px 24px rgb(5 4 14 / 0.6);
 }
 
 .chat-lifetime,

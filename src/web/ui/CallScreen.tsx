@@ -59,7 +59,10 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const [showStats, setShowStats] = useState(false);
   const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | "leave" | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setErrorText] = useState<string | null>(null);
+  // Counts errors raised, so the same one raised again still shows on a fullscreen share.
+  const [errorSeq, setErrorSeq] = useState(0);
+  const setError = (text: string | null) => { setErrorText(text); if (text) setErrorSeq((n) => n + 1); };
   const focusChatInput = useRef(true);
   const callRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
@@ -379,7 +382,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
       <main class="floor">
         {stage ? (
-          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={error || view.notice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
+          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={error ? { text: error, key: `error ${errorSeq}` } : view.notice ? { text: view.notice, key: `notice ${view.noticeSeq}` } : null} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
         ) : (
           <div class="empty-stage">
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
@@ -586,8 +589,11 @@ interface StageProps {
   unseen: ReadonlySet<Share["id"]>;
   /** The room's passing note ("Cy started sharing"), repeated on the stage while it's fullscreen. */
   toast: string | null;
-  /** The banner's problem ("Your microphone disconnected..."): one that comes up in fullscreen shows there for a while. */
-  notice: string | null;
+  /**
+   * The banner's problem ("Your microphone disconnected..."): one that comes up in fullscreen shows
+   * there for a while. The key is new each time one is raised, even with the same text.
+   */
+  notice: { text: string; key: string } | null;
   onPick: (id: Share["id"]) => void;
   onShareVolume: (id: MemberId, volume: number) => void;
   draw: Draw;
@@ -639,16 +645,17 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, dr
   // Only a notice that comes up during fullscreen shows on the picture, and only for a while: an old one
   // left undismissed would otherwise cover the share with no way to close it.
   const [freshNotice, setFreshNotice] = useState<string | null>(null);
-  const noticeBefore = useRef(notice);
+  const noticeKey = notice?.key ?? null;
+  const noticeBefore = useRef(noticeKey);
   useEffect(() => {
-    if (!full) { noticeBefore.current = notice; setFreshNotice(null); return; }
+    if (!full) { noticeBefore.current = noticeKey; setFreshNotice(null); return; }
     if (!notice) { noticeBefore.current = null; setFreshNotice(null); return; }
-    if (notice === noticeBefore.current) { setFreshNotice(null); return; }
-    noticeBefore.current = notice;
-    setFreshNotice(notice);
+    if (noticeKey === noticeBefore.current) { setFreshNotice(null); return; }
+    noticeBefore.current = noticeKey;
+    setFreshNotice(notice.text);
     const t = setTimeout(() => setFreshNotice(null), 8000);
     return () => clearTimeout(t);
-  }, [full, notice]);
+  }, [full, noticeKey]);
   const stopDrawing = useCallback(() => setDrawing(false), []);
   // Marks belong to one share: switching screens puts the pen down.
   useEffect(() => {
@@ -954,13 +961,12 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
         {/* Read out by the announcer: a region mounted with its text often isn't. */}
         <p class="share-audio-warning">{strainNote(strain, preset)}</p>
         <div class="share-strain-actions">
-          {strain.lower && (
-            <button class="btn btn-primary btn-sm" data-testid="share-strain-lower" disabled={busy} onClick={() => {
-              const lower = strain.lower!;
+          {strain.lower.map((lower) => (
+            <button key={lower} class="btn btn-sm" data-testid={`share-strain-${lower}`} disabled={busy} onClick={() => {
               keepFocus();
               setBusy(true); void call.setSharePreset(lower).catch(() => onError("Couldn't change the quality. Stop sharing and share again to pick another.")).finally(() => setBusy(false));
-            }}>Switch to {PRESETS[strain.lower].label}</button>
-          )}
+            }}>Switch to {PRESETS[lower].label}</button>
+          ))}
           <button class="btn btn-ghost btn-sm" aria-label="Dismiss the quality warning" data-testid="share-strain-dismiss" onClick={() => { keepFocus(); call.dismissStrain(); }}>Dismiss</button>
         </div>
       </div>
