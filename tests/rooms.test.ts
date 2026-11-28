@@ -326,9 +326,14 @@ describe("keeping a member id across a drop", () => {
     const back = rooms.join("a2", ROOM, "A", state, a.joined.resume, true);
     expect(back).toMatchObject({ ok: true, memberId: a.memberId });
     expect(back.effects).toContainEqual({ kind: "close", to: "a", reason: "replaced" });
-    // The replaced token can't get past the lock again, nor claim the id.
+    // The replacement's socket closes before its `joined` arrived: the client, still holding the old
+    // token, gets that one departure back once, and both tokens are spent by it.
+    const newToken = (sent(back.effects, "a2").find((m) => m.t === "joined") as Extract<ServerMessage, { t: "joined" }>).resume;
     rooms.leave("a2");
-    expect(rooms.join("a3", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: false, error: "locked" });
+    expect(rooms.join("a3", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: true, memberId: a.memberId });
+    rooms.leave("a3");
+    // a3's own token would work, but neither of a2's does any more.
+    expect(rooms.join("a4", ROOM, "A", state, newToken, true)).toMatchObject({ ok: false, error: "locked" });
   });
 
   it("doesn't hand an id back into a new room at the same invite", () => {

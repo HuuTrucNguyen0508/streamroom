@@ -63,6 +63,8 @@ interface Room {
 }
 
 interface Departed {
+  /** Every token that resumes this departure: the member's, and the one it replaced, if any. Spent together. */
+  tokens: string[];
   /** Handed back to a live tab that reconnects within the grace and asks to keep it. */
   id: MemberId;
   /** Only into the same room: one that emptied and started again at this invite is new. */
@@ -157,7 +159,7 @@ export class Rooms {
         effects.push({ kind: "close", to: stale.conn, reason: "replaced" });
         effects.push(...this.leave(stale.conn));
         // The token is spent: leaving filed it as departed, but it mustn't let anyone in again.
-        this.departed.delete(resume);
+        this.spend(resume);
         // Leaving may have emptied and deleted the room, but this client is coming straight back.
         if (!this.rooms.has(roomId)) this.rooms.set(roomId, room);
       }
@@ -169,7 +171,7 @@ export class Rooms {
         bucket = gone;
         // Only into the same room: one that emptied meanwhile starts over, chat seqs included.
         if (keep && room && room.instance === gone.instance) keptId = gone.id;
-        this.departed.delete(resume);
+        this.spend(resume);
       }
     }
 
@@ -211,7 +213,10 @@ export class Rooms {
     this.byConn.delete(conn);
     room.members = room.members.filter((m) => m !== member);
     const wasHost = room.hostId === member.id;
-    this.departed.set(member.resume, { id: member.id, instance: room.instance, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs });
+    // A client whose `joined` was lost still holds the previous token, so it resumes this departure too.
+    const tokens = member.previousResume ? [member.resume, member.previousResume] : [member.resume];
+    const record: Departed = { tokens, id: member.id, instance: room.instance, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
+    for (const token of tokens) this.departed.set(token, record);
 
     if (room.members.length === 0) {
       this.rooms.delete(room.id);
@@ -223,6 +228,11 @@ export class Rooms {
       effects.push(...this.broadcastRoom(room));
     }
     return effects;
+  }
+
+  /** Use up a departure, under every token that names it. */
+  private spend(token: string): void {
+    for (const t of this.departed.get(token)?.tokens ?? [token]) this.departed.delete(t);
   }
 
   setLocked(conn: ConnId, locked: boolean): Effect[] {

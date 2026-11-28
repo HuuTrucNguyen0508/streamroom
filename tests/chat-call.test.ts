@@ -424,6 +424,18 @@ describe("a drop that keeps the member id", () => {
     signal.events!.message({t:"joined",you:member,resume:"token2",chat:[],room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }, dana]}});
     await vi.advanceTimersByTimeAsync(60_000);
     expect(gone).not.toHaveBeenCalled();
+    // We come back first, while Dana is still away: she gets the same grace, not an instant failure.
+    signal.events!.message({t:"member-joined",member:dana});
+    const transfers = (call as unknown as { transfers: { absentSenders(m: ReadonlySet<string>): string[] } }).transfers;
+    const absent = vi.spyOn(transfers, "absentSenders").mockReturnValue([dana.id]);
+    signal.events!.drop();
+    signal.events!.message({t:"joined",you:member,resume:"token3",chat:[],room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }]}});
+    absent.mockRestore();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(gone).not.toHaveBeenCalled();
+    signal.events!.message({t:"member-joined",member:dana}); // and she's back
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gone).not.toHaveBeenCalled();
     // A friend who pressed Leave isn't coming back: their downloads fail at once.
     signal.events!.message({t:"member-left",id:dana.id,gone:true});
     expect(gone).toHaveBeenCalledWith(dana.id);

@@ -401,7 +401,9 @@ export class Call {
         // Fresh session: rebuild every connection so both ends agree on state.
         for (const id of [...this.remotes.keys()]) this.dropRemote(id);
         for (const m of msg.room.members) if (m.id !== msg.you) this.addRemote(m);
-        this.transfers.keepSenders(new Set(this.remotes.keys()));
+        // A sender missing from the room we came back to may be mid-blip themselves: give them the
+        // same grace as any friend who drops, keeping a deadline that's already running.
+        for (const id of this.transfers.absentSenders(new Set(this.remotes.keys()))) if (!this.goneTimers.has(id)) this.startGoneTimer(id);
         const history = (Array.isArray(msg.chat) ? msg.chat : []).flatMap((e) => validEntry(e) ?? []);
         const unmatched = [...history];
         for (const pending of [...this.pendingChat]) {
@@ -444,7 +446,7 @@ export class Call {
         clearTimeout(this.goneTimers.get(id));
         this.goneTimers.delete(id);
         if (msg.gone) this.transfers.memberGone(id);
-        else this.goneTimers.set(id, setTimeout(() => { this.goneTimers.delete(id); this.transfers.memberGone(id); }, MEMBER_GONE_MS));
+        else this.startGoneTimer(id);
         if (name !== undefined) {
           clearTimeout(this.leaving.get(name));
           this.leaving.set(name, setTimeout(() => { this.leaving.delete(name); this.cue("leave"); }, LEAVE_CUE_DELAY_MS));
@@ -1016,6 +1018,10 @@ export class Call {
     if (Date.now() - this.lastChatCue <= CHAT_CUE_GAP_MS) return;
     this.lastChatCue = Date.now();
     this.cue("chat");
+  }
+
+  private startGoneTimer(id: MemberId): void {
+    this.goneTimers.set(id, setTimeout(() => { this.goneTimers.delete(id); this.transfers.memberGone(id); }, MEMBER_GONE_MS));
   }
 
   private clearLeaving(): void {

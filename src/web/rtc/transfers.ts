@@ -139,9 +139,9 @@ export class FileTransfers {
     this.links.changed();
   }
 
-  /** After a rejoin: downloads from anyone no longer in the room can't finish. */
-  keepSenders(members: ReadonlySet<MemberId>): void {
-    for (const incoming of this.incoming.values()) if (!members.has(incoming.from)) incoming.fail("gone");
+  /** After a rejoin: who we were downloading from that isn't in the room right now. */
+  absentSenders(members: ReadonlySet<MemberId>): MemberId[] {
+    return [...new Set([...this.incoming.values()].map((i) => i.from))].filter((from) => !members.has(from));
   }
 
   // ---------------------------------------------------------------------------
