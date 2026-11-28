@@ -33,6 +33,9 @@ describe("ShareStrain", () => {
     expect(rounds(strain, 2, { sam: "none" })).not.toBeNull(); // 6 of 10: still shown
     expect(rounds(strain, 1, { sam: "none" })).toBeNull(); // 5 of 10
     expect(rounds(strain, 1, { sam: "bandwidth" })).toBeNull(); // 5 of 10 again: stays hidden
+    expect(rounds(strain, 6, { sam: "none" })).toBeNull();
+    expect(rounds(strain, 7, { sam: "bandwidth" })).toBeNull(); // 7 of 10 on the way back up: still hidden
+    expect(rounds(strain, 1, { sam: "bandwidth" })).not.toBeNull(); // 8 of 10
   });
 
   it("names only the viewers affected, and calls the encoder out when it's the cause", () => {
@@ -79,6 +82,8 @@ describe("leave and strain wording", () => {
         ["f3", [{ to: "a", phase: "delivered", sent: 9 }]],
         // Every byte sent, not yet confirmed: Ana's copy still depends on this tab.
         ["f4", [{ to: "a", phase: "sent", sent: 9 }]],
+        // To someone no longer in the room: not counted.
+        ["f5", [{ to: "gone", phase: "sending", sent: 1 }]],
       ]) },
     } as unknown as Pick<CallView, "transfers" | "members">;
     const now = downloading(view);

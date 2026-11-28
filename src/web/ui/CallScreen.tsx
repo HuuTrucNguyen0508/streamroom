@@ -936,11 +936,25 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
   const callCaptured = sharingSystemAudio && view.callInDisplayAudio && !replayer && playingOn === speakers.defaultLabel;
   const strain = view.shareStrain;
   const preset = view.self.share?.preset;
-  // The note goes away under the button just pressed; hand focus to the quality menu's button.
+  // The note goes away under the button just pressed, or by itself; hand focus to the quality menu's button.
   const keepFocus = () => document.querySelector<HTMLElement>('[data-testid="share-quality"]')?.focus();
+  const strainRef = useRef<HTMLDivElement>(null);
+  const focusInStrain = useRef(false);
+  useEffect(() => {
+    const el = strainRef.current;
+    if (!el) {
+      if (focusInStrain.current && (document.activeElement === document.body || document.activeElement === null)) keepFocus();
+      focusInStrain.current = false;
+      return;
+    }
+    const track = () => { focusInStrain.current = el.contains(document.activeElement); };
+    el.addEventListener("focusin", track);
+    el.addEventListener("focusout", track);
+    return () => { el.removeEventListener("focusin", track); el.removeEventListener("focusout", track); };
+  }, [strain !== null]);
   return <section class="share-audio" aria-label="Screen share audio">
     {strain && preset && (
-      <div class="share-strain" data-testid="share-strain">
+      <div ref={strainRef} class="share-strain" data-testid="share-strain">
         {/* Read out by the announcer: a region mounted with its text often isn't. */}
         <p class="share-audio-warning">{strainNote(strain, preset)}</p>
         <div class="share-strain-actions">

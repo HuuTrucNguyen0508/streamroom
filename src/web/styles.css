@@ -1426,6 +1426,8 @@ select.input {
     left: 1rem;
     right: 1rem;
     width: auto;
+    max-width: 320px;
+    margin-inline: auto;
   }
 
   .seat {

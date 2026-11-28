@@ -892,15 +892,113 @@ describe("share audio and strain", () => {
     call.leave();
   });
 
+  it("runs quick picks in order, so the last one is the sound friends get", async () => {
+    const lineA = audioTrack("line-a");
+    const lineB = audioTrack("line-b");
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}), getUserMedia: async (c: { audio: { deviceId?: { exact?: string } } }) => ({ getAudioTracks: () => [JSON.stringify(c).includes("dev-a") ? lineA : lineB] }) } });
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem() {} });
+    const call = setup();
+    const { browser } = await shareWith(call);
+    let release: (() => void) | null = null;
+    const sam = audioSenders(browser, () => (release ? Promise.resolve() : new Promise<void>((r) => { release = r; })));
+    sendersOf(call).set(fakeLink(), sam);
+    const first = call.switchShareAudio("dev-a");
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    const second = call.switchShareAudio("dev-b");
+    // Give the second pick time to reach Sam if nothing holds it back.
+    await new Promise((r) => setTimeout(r, 20));
+    release!();
+    await Promise.all([first, second]);
+    expect(sam.screenAudio!.sender.replaced).toEqual([lineA, lineB]);
+    expect(sam.screenAudio!.sender.track).toBe(lineB);
+    expect(lineA.stopped).toBe(true);
+    expect(call.view.audioSource).toBe("dev-b");
+    call.leave();
+  });
+
+  it("doesn't undo onto a new share that started while the undo waited", async () => {
+    const line = audioTrack("line-in");
+    withDevice(line);
+    const call = setup();
+    // Sam's undo is held; Ben's sound was added by the switch; Ana refuses the switch.
+    await shareWith(call, false);
+    let release!: () => void;
+    let calls = 0;
+    const sam = audioSenders(null, () => (++calls === 2 ? new Promise<void>((r) => { release = r; }) : Promise.resolve()));
+    const benLink = fakeLink();
+    const ben: Senders = { mic: null, screen: [transceiver({ kind: "video" })], screenAudio: null };
+    // In this order: Ben's sound is added before Ana refuses, then the undo holds on Sam.
+    sendersOf(call).set(fakeLink(), sam);
+    sendersOf(call).set(benLink, ben);
+    sendersOf(call).set(fakeLink(), audioSenders(null, failing));
+    const switching = call.switchShareAudio("line-device").catch(() => undefined);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    // A new share starts while Sam's undo waits: Ben gets the new share's sound sender.
+    call.stopShare();
+    const second = await shareWith(call);
+    const newSound = ben.screenAudio;
+    expect(newSound?.sender.track).toBe(second.browser);
+    release();
+    await switching;
+    expect(ben.screenAudio).toBe(newSound);
+    expect(benLink.removed).not.toContain(newSound);
+    call.leave();
+  });
+
+  it("gives a friend whose sender refuses the undo a fresh sender with the share's sound", async () => {
+    const line = audioTrack("line-in");
+    withDevice(line);
+    const call = setup();
+    const { browser } = await shareWith(call);
+    let calls = 0;
+    const samLink = fakeLink();
+    const sam = audioSenders(browser, () => (++calls === 2 ? failing() : Promise.resolve()));
+    const before = sam.screenAudio;
+    sendersOf(call).set(samLink, sam);
+    sendersOf(call).set(fakeLink(), audioSenders(browser, failing));
+    await expect(call.switchShareAudio("line-device")).rejects.toThrow("boom");
+    expect(samLink.removed).toEqual([before]);
+    expect(sam.screenAudio?.sender.track).toBe(browser);
+    expect(sam.screen).toContain(sam.screenAudio);
+    expect(line.stopped).toBe(true);
+    call.leave();
+  });
+
+  it("gives a friend attached mid-switch a fresh sender when theirs refuses the new sound", async () => {
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem() {} });
+    const call = setup();
+    const { browser } = await shareWith(call);
+    const attachingLink = fakeLink();
+    const attaching: Senders = { mic: null, screen: [], screenAudio: null };
+    sendersOf(call).set(attachingLink, attaching);
+    let release!: () => void;
+    sendersOf(call).set(fakeLink(), audioSenders(browser, () => new Promise<void>((r) => { release = r; })));
+    const switching = call.switchShareAudio("none");
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const old = transceiver(browser, failing);
+    attaching.screen = [transceiver({ kind: "video" }), old];
+    attaching.screenAudio = old;
+    release();
+    await switching;
+    // "None": the refused sender is dropped and nothing replaces it, so the browser's sound stops reaching them.
+    await vi.waitFor(() => expect(attachingLink.removed).toEqual([old]));
+    expect(attaching.screenAudio).toBeNull();
+    expect(attaching.screen).toHaveLength(1);
+    expect(call.view.audioSource).toBe("none");
+    call.leave();
+  });
+
   const watchStrain = async (call: Call) => {
     let reason = "bandwidth";
     let reads = 0;
     const link = fakeLink();
-    const video = (): Transceiver & { sender: { getStats(): Promise<Map<string, object>> } } => ({ sender: Object.assign(transceiver({ kind: "video" }).sender, { getStats: async () => { reads++; return new Map([["o", { type: "outbound-rtp", kind: "video", qualityLimitationReason: reason }]]); } }) });
+    let held: Promise<void> | null = null;
+    const video = (): Transceiver & { sender: { getStats(): Promise<Map<string, object>> } } => ({ sender: Object.assign(transceiver({ kind: "video" }).sender, { getStats: async () => { reads++; if (held) await held; return new Map([["o", { type: "outbound-rtp", kind: "video", qualityLimitationReason: reason }]]); } }) });
     const senders: Senders = { mic: null, screen: [video()], screenAudio: null };
     sendersOf(call).set(link, senders);
     (call as unknown as { remotes: Map<string, unknown> }).remotes.set("sam", { info: { id: "sam", name: "Sam", state: { muted: false, hasMic: false, share: null } }, link, streams: new Map(), volume: 1, shareVolume: 1, shareStreams: new Set(), meter: null });
-    return { setReason: (r: string) => { reason = r; }, reads: () => reads, reconnect: () => { senders.screen = [video()]; }, link };
+    return { setReason: (r: string) => { reason = r; }, reads: () => reads, reconnect: () => { senders.screen = [video()]; }, hold: (p: Promise<void> | null) => { held = p; }, link };
   };
   const startSharing = async (call: Call) => {
     const sharing = shareWith(call);
@@ -955,7 +1053,30 @@ describe("share audio and strain", () => {
     call.leave();
   });
 
-  it("gives a friend who reconnects a fresh warm-up, and skips one still connecting", async () => {
+  it("drops a stats read still in flight when the quality changes, without blocking the new one", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+    const call = setup();
+    await startSharing(call);
+    const sam = await watchStrain(call);
+    await vi.advanceTimersByTimeAsync(10_000);
+    // This read is held until after the quality changes.
+    let release!: () => void;
+    sam.hold(new Promise<void>((r) => { release = r; }));
+    await vi.advanceTimersByTimeAsync(2_000);
+    sam.hold(null);
+    await call.setSharePreset("motion");
+    // Motion's reads go ahead while the old one hangs, and the old one doesn't count when it lands.
+    await vi.advanceTimersByTimeAsync(10_000);
+    release();
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect(call.view.shareStrain).toBeNull();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(call.view.shareStrain).toMatchObject({ lower: "text" });
+    call.leave();
+  });
+
+  it("gives a friend who reconnects a fresh warm-up, and holds their count through a blip", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
     const call = setup();
@@ -965,11 +1086,14 @@ describe("share audio and strain", () => {
     sam.reconnect();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(call.view.shareStrain).toBeNull();
-    sam.link.state = "connecting";
+    // A blip neither counts nor wipes what's been seen: 5 samples so far, 15 more after it.
+    sam.link.state = "disconnected";
     await vi.advanceTimersByTimeAsync(60_000);
     expect(call.view.shareStrain).toBeNull();
     sam.link.state = "connected";
-    await vi.advanceTimersByTimeAsync(40_000);
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect(call.view.shareStrain).toBeNull();
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(call.view.shareStrain).not.toBeNull();
     call.leave();
   });

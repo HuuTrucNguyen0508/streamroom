@@ -12,10 +12,11 @@ export function listNames(names: readonly string[]): string {
 
 /** Friends still getting a file from this tab, and how many files: leaving or reloading cuts them off. */
 export function downloading(view: Pick<CallView, "transfers" | "members">): { names: string[]; files: number } {
+  const here = new Set(view.members.map((m) => m.id));
   const ids = new Set<string>();
   let files = 0;
   for (const sends of view.transfers.outgoing.values()) {
-    const open = sends.filter((s) => s.phase !== "delivered");
+    const open = sends.filter((s) => s.phase !== "delivered" && here.has(s.to));
     if (open.length) files++;
     for (const s of open) ids.add(s.to);
   }
