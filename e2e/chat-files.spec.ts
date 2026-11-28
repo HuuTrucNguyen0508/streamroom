@@ -282,7 +282,27 @@ test("files: cancel stops a download, and a sender leaving fails one in progress
 
   await card(ben, "archive.bin").getByRole("button", { name: "Download" }).click();
   await expect.poll(() => receivedOf(ben, "archive.bin"), { intervals: [50] }).toBeGreaterThan(0);
+  // Closing or reloading the tab asks first while Ben is downloading.
+  const dialogs: string[] = [];
+  ada.page.on("dialog", (d) => { dialogs.push(d.type()); void d.dismiss(); });
+  await ada.page.close({ runBeforeUnload: true }).catch(() => undefined);
+  await expect.poll(() => dialogs).toEqual(["beforeunload"]);
+  expect(ada.page.isClosed()).toBe(false);
+  // So does Leave. Stay keeps the call and the download going, with focus back on Leave.
   await ada.page.getByTestId("leave").click();
+  await expect(ada.page.getByTestId("leave-confirm")).toHaveText(/^Ben is still downloading your file\. Leaving now stops the download\./);
+  await expect(ada.page.getByTestId("leave-stay")).toBeFocused();
+  await ada.page.keyboard.press("Escape");
+  await expect(ada.page.getByTestId("leave-confirm")).toHaveCount(0);
+  await expect(ada.page.getByTestId("leave")).toBeFocused();
+  await ada.page.getByTestId("leave").click();
+  await ada.page.getByTestId("leave-stay").click();
+  await expect(ada.page.getByTestId("leave-confirm")).toHaveCount(0);
+  await expect(ada.page.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
+  const before = await receivedOf(ben, "archive.bin");
+  await expect.poll(() => receivedOf(ben, "archive.bin"), { intervals: [50] }).toBeGreaterThan(before);
+  await ada.page.getByTestId("leave").click();
+  await ada.page.getByTestId("leave-anyway").click();
   await expect(card(ben, "archive.bin")).toHaveAttribute("data-state", "failed");
   await expect(card(ben, "archive.bin")).toContainText("Ada left before the file finished.");
   await expect(card(ben, "archive.bin").getByRole("button")).toHaveCount(0);

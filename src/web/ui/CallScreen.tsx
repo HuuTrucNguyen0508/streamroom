@@ -8,6 +8,7 @@ import { PRESETS } from "../rtc/presets.ts";
 import { ChatPanel, type Staged } from "./ChatPanel.tsx";
 import { DrawLayer } from "./DrawLayer.tsx";
 import { initials, useLevel } from "./hooks.ts";
+import { downloading, leaveNote, strainNote } from "./notes.ts";
 import {
   ChatIcon,
   ChevronIcon,
@@ -56,7 +57,7 @@ function sharesOf(view: CallView): Share[] {
 export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const [stageId, setStageId] = useState<Share["id"] | null>(null);
   const [showStats, setShowStats] = useState(false);
-  const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | null>(null);
+  const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | "leave" | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const focusChatInput = useRef(true);
@@ -192,6 +193,24 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   // The quality menu belongs to a running share; it closes when the share ends.
   const sharing = view.self.share !== null;
   useEffect(() => { if (!sharing) setMenu((m) => (m === "share-quality" ? null : m)); }, [sharing]);
+  // Friends still downloading your files: Leave asks first, and so does closing or reloading the tab.
+  const sendingTo = downloading(view);
+  const guardLeave = sendingTo.names.length > 0;
+  useEffect(() => {
+    if (!guardLeave) { setMenu((m) => (m === "leave" ? null : m)); return; }
+    const guard = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [guardLeave]);
+  const stayRef = useRef<HTMLButtonElement>(null);
+  const leaveRef = useRef<HTMLButtonElement>(null);
+  const menuBefore = useRef(menu);
+  useEffect(() => {
+    if (menu === "leave") stayRef.current?.focus();
+    // Closing the check (Stay, Escape) puts focus back on Leave rather than losing it.
+    else if (menuBefore.current === "leave" && (document.activeElement === document.body || document.activeElement === null)) leaveRef.current?.focus();
+    menuBefore.current = menu;
+  }, [menu]);
   // Coming back to the tab with the chat open counts as reading it.
   useEffect(() => {
     if (!chatOpen) return;
@@ -515,10 +534,27 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               </span>
             )}
           </button>
-          <button class="btn btn-dock btn-leave" data-testid="leave" onClick={() => call.leave()}>
-            <LeaveIcon />
-            <span class="label">Leave</span>
-          </button>
+          <div class="menu-anchor">
+            <button
+              ref={leaveRef}
+              class="btn btn-dock btn-leave"
+              data-testid="leave"
+              aria-expanded={guardLeave ? menu === "leave" : undefined}
+              onClick={() => { if (!guardLeave) call.leave(); else setMenu(menu === "leave" ? null : "leave"); }}
+            >
+              <LeaveIcon />
+              <span class="label">Leave</span>
+            </button>
+            {menu === "leave" && guardLeave && (
+              <div class="menu leave-confirm" role="dialog" aria-labelledby="leave-confirm-text" data-testid="leave-confirm">
+                <p id="leave-confirm-text" class="leave-confirm-text">{leaveNote(sendingTo)}</p>
+                <div class="leave-confirm-actions">
+                  <button ref={stayRef} class="btn btn-ghost btn-sm" data-testid="leave-stay" onClick={() => setMenu(null)}>Stay</button>
+                  <button class="btn btn-leave btn-sm" data-testid="leave-anyway" onClick={() => call.leave()}>Leave anyway</button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </footer>
 
@@ -894,7 +930,23 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
   // Without restrictOwnAudio the capture records the default output, call included. Playing the
   // call on another device keeps it out.
   const callCaptured = sharingSystemAudio && view.callInDisplayAudio && !replayer && playingOn === speakers.defaultLabel;
+  const strain = view.shareStrain;
+  const preset = view.self.share?.preset;
   return <section class="share-audio" aria-label="Screen share audio">
+    {strain && preset && (
+      <div class="share-strain" data-testid="share-strain">
+        <p class="share-audio-warning" role="status">{strainNote(strain, preset)}</p>
+        <div class="share-strain-actions">
+          {strain.lower && (
+            <button class="btn btn-primary btn-sm" data-testid="share-strain-lower" disabled={busy} onClick={() => {
+              const lower = strain.lower!;
+              setBusy(true); void call.setSharePreset(lower).catch(() => onError("Couldn't change the quality. Stop sharing and share again to pick another.")).finally(() => setBusy(false));
+            }}>Switch to {PRESETS[strain.lower].label}</button>
+          )}
+          <button class="btn btn-ghost btn-sm" onClick={() => call.dismissStrain()}>Dismiss</button>
+        </div>
+      </div>
+    )}
     {view.noDisplayAudio && view.audioSource === "browser" && <p class="share-audio-warning" role="status" data-testid="no-sound">Your screen has no audio. {tip} You can also share a browser tab and tick "Also share tab audio".</p>}
     {replayer && <p class="share-audio-warning" role="status" data-testid="replayer-echo">The call plays through {replayer}, so your friends hear themselves in your shared sound. In "Call plays on", pick your headset or speakers.</p>}
     {callCaptured && <p class="share-audio-warning" role="status" data-testid="call-captured">Your browser can't leave the call out of your shared sound, so your friends hear themselves.{pickSpeaker ? ' In "Call plays on", pick headphones or speakers that aren\'t your system default, or share a browser tab instead.' : " Share a browser tab instead, or use Chrome or Edge on Windows or macOS."}</p>}

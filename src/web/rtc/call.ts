@@ -22,6 +22,7 @@ import { AudioEngine, type Meter } from "./audio.ts";
 import { Voice } from "./denoise.ts";
 import { Cues } from "./cues.ts";
 import { MutedTalk, TALK_SAMPLE_MS } from "./talk.ts";
+import { LOWER_PRESET, STRAIN_SAMPLE_MS, ShareStrain, type StrainReason } from "./strain.ts";
 import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, saveMic, speakerBehindReplayer } from "./media.ts";
 import { PeerLink } from "./peer.ts";
 import { AUDIO_MAX_BITRATE, PRESETS } from "./presets.ts";
@@ -79,12 +80,23 @@ export interface CallView {
   notice: string | null;
   /** You've been talking while muted; shown once per mute. */
   mutedTalking: boolean;
+  /** Friends who get your share below the quality picked, because the connection or this computer can't keep up. */
+  shareStrain: ShareStrainView | null;
   /** Oldest first. Replaced by the room's history on every (re)join. */
   chat: ChatEntry[];
   unread: number;
   /** Every member id this tab has had in the room, so entries from before a reconnect stay "yours". */
   ownIds: ReadonlySet<MemberId>;
   transfers: TransfersView;
+}
+
+export interface ShareStrainView {
+  names: string[];
+  /** Every viewer is affected, not just some. */
+  everyone: boolean;
+  reason: StrainReason;
+  /** The next lighter preset, or null at the lightest. */
+  lower: PresetId | null;
 }
 
 interface Remote {
@@ -178,6 +190,11 @@ export class Call {
   /** When recent unplug recoveries succeeded. */
   private micRecoveries: number[] = [];
   private screen: MediaStream | null = null;
+  private readonly strain = new ShareStrain();
+  private strainTimer: ReturnType<typeof setInterval> | null = null;
+  private shareStrain: ShareStrainView | null = null;
+  /** Dismissed for this share at this quality. */
+  private strainDismissed = false;
   private browserAudio: MediaStreamTrack | null = null;
   private audioSource = savedAudioSource();
   private speakerId = "";
@@ -288,6 +305,7 @@ export class Call {
       relayOnly: this.options.relayOnly,
       notice: this.notice,
       mutedTalking: this.mutedTalking,
+      shareStrain: this.strainDismissed ? null : this.shareStrain,
       chat: this.chat,
       unread: this.unread,
       ownIds: this.ownIds,
@@ -880,6 +898,7 @@ export class Call {
       s.screenAudio = s.screen.find((t) => t.sender.track?.kind === "audio") ?? null;
     }
     this.state = { ...this.state, share: { streamId: stream.id, preset: presetId, hasAudio: stream.getAudioTracks().length > 0 } };
+    this.watchStrain();
     this.broadcastState();
   }
 
@@ -896,15 +915,31 @@ export class Call {
     }
     if (this.screen !== stream || revision !== this.audioRevision) { if (track !== this.browserAudio) track?.stop(); return; }
     const before = stream.getAudioTracks();
+    // What each friend was sent before, so a switch that fails partway puts everyone back on the old
+    // sound instead of leaving some on a source that's about to be stopped.
+    const switched: { link: PeerLink; s: LinkSenders; previous: MediaStreamTrack | null; added: boolean }[] = [];
     try {
       for (const [link, s] of this.senders) {
-        if (s.screenAudio) await s.screenAudio.sender.replaceTrack(track);
-        else if (track && this.state.share) {
+        if (s.screenAudio) {
+          const previous = s.screenAudio.sender.track;
+          try { await s.screenAudio.sender.replaceTrack(track); }
+          catch (error) {
+            // A friend who left meanwhile doesn't fail the switch for everyone else.
+            if (this.senders.get(link) !== s) continue;
+            throw error;
+          }
+          switched.push({ link, s, previous, added: false });
+        } else if (track && this.state.share) {
           s.screenAudio = link.addTrack(track, stream, { maxBitrate: AUDIO_MAX_BITRATE });
           s.screen.push(s.screenAudio);
+          switched.push({ link, s, previous: null, added: true });
         }
       }
-    } catch (error) { if (track !== this.browserAudio) track?.stop(); throw error; }
+    } catch (error) {
+      await this.undoShareAudio(switched, track);
+      if (track !== this.browserAudio) track?.stop();
+      throw error;
+    }
     if (this.screen !== stream || revision !== this.audioRevision) { if (track !== this.browserAudio) track?.stop(); return; }
     for (const old of before) { stream.removeTrack(old); if (old !== this.browserAudio && old !== track) old.stop(); }
     if (track) stream.addTrack(track);
@@ -913,6 +948,21 @@ export class Call {
     try { localStorage.setItem("streamroom:share-audio", source); } catch { /* Storage is optional. */ }
     if (this.state.share) this.state = { ...this.state, share: { ...this.state.share, hasAudio: track !== null } };
     this.broadcastState();
+  }
+
+  private async undoShareAudio(switched: { link: PeerLink; s: LinkSenders; previous: MediaStreamTrack | null; added: boolean }[], track: MediaStreamTrack | null): Promise<void> {
+    for (const { link, s, previous, added } of switched) {
+      const t = s.screenAudio;
+      if (!t) continue;
+      if (added) {
+        link.removeTrack(t);
+        s.screen = s.screen.filter((x) => x !== t);
+        s.screenAudio = null;
+      } else if (t.sender.track === track) {
+        // Only undo our own change; a newer switch may already have moved this friend on.
+        await t.sender.replaceTrack(previous).catch(() => undefined);
+      }
+    }
   }
 
   /**
@@ -941,11 +991,73 @@ export class Call {
       for (const t of s.screen) if (t !== s.screenAudio) link.setSendOptions(t, options);
     }
     this.state = { ...this.state, share: { ...this.state.share, preset: presetId } };
+    // The new quality ramps up from scratch: judge it on its own.
+    this.watchStrain();
     this.broadcastState();
+  }
+
+  /** Hide the strain note for this share at this quality. */
+  dismissStrain(): void {
+    this.strainDismissed = true;
+    this.emit();
+  }
+
+  private watchStrain(): void {
+    this.strain.reset();
+    this.shareStrain = null;
+    this.strainDismissed = false;
+    if (this.strainTimer) clearInterval(this.strainTimer);
+    this.strainTimer = this.screen ? setInterval(() => void this.sampleStrain(), STRAIN_SAMPLE_MS) : null;
+  }
+
+  private stopStrain(): void {
+    if (this.strainTimer) clearInterval(this.strainTimer);
+    this.strainTimer = null;
+    this.strain.reset();
+    this.shareStrain = null;
+    this.strainDismissed = false;
+  }
+
+  private strainSampling = false;
+  private async sampleStrain(): Promise<void> {
+    const stream = this.screen;
+    const share = this.state.share;
+    if (!stream || !share || this.strainSampling) return;
+    this.strainSampling = true;
+    const reasons = new Map<string, string | null>();
+    const names = new Map<string, string>();
+    try {
+      await Promise.all([...this.remotes.values()].map(async (remote) => {
+        const s = remote.link ? this.senders.get(remote.link) : undefined;
+        const video = s?.screen.find((t) => t !== s.screenAudio && t.sender.track?.kind === "video");
+        if (!video) return;
+        let reason: string | null = null;
+        try {
+          (await video.sender.getStats()).forEach((r: { type?: string; kind?: string; qualityLimitationReason?: unknown }) => {
+            if (r.type === "outbound-rtp" && r.kind === "video" && typeof r.qualityLimitationReason === "string") reason = r.qualityLimitationReason;
+          });
+        } catch { return; }
+        reasons.set(remote.info.id, reason);
+        names.set(remote.info.id, remote.info.name);
+      }));
+    } finally { this.strainSampling = false; }
+    // Stopped, replaced or changed quality while the stats were read.
+    if (this.screen !== stream || this.state.share?.preset !== share.preset) return;
+    const strained = this.strain.round(reasons);
+    const next: ShareStrainView | null = strained && {
+      names: strained.viewers.map((id) => names.get(id) ?? "A friend"),
+      everyone: strained.viewers.length === reasons.size,
+      reason: strained.reason,
+      lower: LOWER_PRESET[share.preset],
+    };
+    if (JSON.stringify(next) === JSON.stringify(this.shareStrain)) return;
+    this.shareStrain = next;
+    this.emit();
   }
 
   stopShare(): void {
     this.audioRevision++;
+    this.stopStrain();
     this.browserAudio?.stop();
     this.browserAudio = null;
     this.noDisplayAudio = false;

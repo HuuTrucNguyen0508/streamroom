@@ -744,3 +744,99 @@ describe("a drop that keeps the member id", () => {
     expect(fetchIce).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("share audio and strain", () => {
+  const audioTrack = (id: string) => ({ id, kind: "audio", contentHint: "", stopped: false, getSettings: () => ({}), stop() { this.stopped = true; } });
+  const shareWith = async (call: Call, extra: object = {}) => {
+    const video = { kind: "video", contentHint: "", stop() {}, addEventListener() {}, getSettings: () => ({}), applyConstraints: async () => undefined };
+    const browser = audioTrack("browser");
+    const tracks: unknown[] = [browser];
+    const stream = { id: "screen9", getTracks: () => [video, ...tracks], getAudioTracks: () => tracks, getVideoTracks: () => [video], addTrack(t: unknown) { tracks.push(t); }, removeTrack(t: unknown) { tracks.splice(tracks.indexOf(t), 1); } } as unknown as MediaStream;
+    const sharing = call.startShare("max");
+    await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+    capture.resolve!(stream);
+    await sharing;
+    capture.resolve = null;
+    return { video, browser, stream, ...extra };
+  };
+  const fakeLink = () => ({ addTrack() {}, removeTrack() {}, setSendOptions() {}, close() {} });
+  const audioSender = (track: unknown, fail = false) => {
+    const sender = { track, replaced: [] as unknown[], replaceTrack(t: unknown) { sender.replaced.push(t); if (fail) return Promise.reject(new Error("boom")); sender.track = t; return Promise.resolve(); } };
+    const screenAudio = { sender };
+    return { mic: null, screen: [screenAudio], screenAudio };
+  };
+
+  it("puts every friend back on the old sound when the switch fails partway", async () => {
+    const line = audioTrack("line-in");
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}), getUserMedia: async () => ({ getAudioTracks: () => [line] }) } });
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem() {} });
+    const call = setup();
+    const { browser } = await shareWith(call);
+    const senders = (call as unknown as { senders: Map<object, ReturnType<typeof audioSender>> }).senders;
+    const sam = audioSender(browser);
+    const ana = audioSender(browser, true);
+    senders.set(fakeLink(), sam);
+    senders.set(fakeLink(), ana);
+    await expect(call.switchShareAudio("line-device")).rejects.toThrow("boom");
+    // Sam was moved, then moved back; nobody is left on a stopped source.
+    expect(sam.screenAudio.sender.replaced).toEqual([line, browser]);
+    expect(sam.screenAudio.sender.track).toBe(browser);
+    expect(line.stopped).toBe(true);
+    expect(browser.stopped).toBe(false);
+    expect(call.view.audioSource).toBe("browser");
+    call.leave();
+  });
+
+  it("doesn't fail the switch for everyone when a friend leaves during it", async () => {
+    const line = audioTrack("line-in");
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}), getUserMedia: async () => ({ getAudioTracks: () => [line] }) } });
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem() {} });
+    const call = setup();
+    const { browser } = await shareWith(call);
+    const senders = (call as unknown as { senders: Map<object, ReturnType<typeof audioSender>> }).senders;
+    const gone = fakeLink();
+    const leaving = audioSender(browser);
+    leaving.screenAudio.sender.replaceTrack = () => { senders.delete(gone); return Promise.reject(new Error("closed")); };
+    const sam = audioSender(browser);
+    senders.set(gone, leaving);
+    senders.set(fakeLink(), sam);
+    await call.switchShareAudio("line-device");
+    expect(sam.screenAudio.sender.track).toBe(line);
+    expect(line.stopped).toBe(false);
+    expect(call.view.audioSource).toBe("line-device");
+    call.leave();
+  });
+
+  it("warns the sharer when a friend's share stays lowered, and switching down starts over", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+    const call = setup();
+    const sharing = shareWith(call);
+    await vi.advanceTimersByTimeAsync(0);
+    await sharing;
+    let reason = "bandwidth";
+    const link = fakeLink();
+    const video = { sender: { track: { kind: "video" }, getStats: async () => new Map([["o", { type: "outbound-rtp", kind: "video", qualityLimitationReason: reason }]]) } };
+    (call as unknown as { senders: Map<object, unknown> }).senders.set(link, { mic: null, screen: [video], screenAudio: null });
+    (call as unknown as { remotes: Map<string, unknown> }).remotes.set("sam", { info: { id: "sam", name: "Sam", state: { muted: false, hasMic: false, share: null } }, link, streams: new Map(), volume: 1, shareVolume: 1, shareStreams: new Set(), meter: null });
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(call.view.shareStrain).toBeNull();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(call.view.shareStrain).toEqual({ names: ["Sam"], everyone: true, reason: "bandwidth", lower: "motion" });
+    call.dismissStrain();
+    expect(call.view.shareStrain).toBeNull();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(call.view.shareStrain).toBeNull();
+    // A lighter quality gets its own 20 s before it's judged.
+    await call.setSharePreset("motion");
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(call.view.shareStrain).toBeNull();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(call.view.shareStrain).toMatchObject({ lower: "text" });
+    reason = "none";
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(call.view.shareStrain).toBeNull();
+    call.stopShare();
+    call.leave();
+  });
+});
