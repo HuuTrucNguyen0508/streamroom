@@ -43,7 +43,7 @@ describe("missed chat", () => {
     expect(firstArrived(fresh, own, entryKey(old.at(-1)!))).toEqual({ fresh: null, replaced: true });
   });
 
-  it("counts from the oldest kept friend's message once the first missed one was trimmed", () => {
+  it("counts the friends' messages sent since the first missed one, once that one was trimmed", () => {
     const chat = seqs(10, bea, 100);
     const trimmed = msg(bea, 50);
     expect(missed(chat, own, firstMissedOf(trimmed))).toEqual({ count: 10, target: chat[0] });
@@ -58,6 +58,14 @@ describe("missed chat", () => {
     expect(result.target).toBe(chat[1]);
   });
 
+  it("breaks a same-millisecond tie with the trimmed first missed message by number", () => {
+    const kept: ChatEntry = { ...msg(bea, 50, 7000), body: { kind: "file", file: { id: "AAAAAAAAAAAAAAAA" as never, name: "p.png", size: 1, mime: "image/png" } } };
+    const chat = [kept, ...seqs(500, bea, 52).map((e) => ({ ...e, at: 7000 }))];
+    const result = missed(chat, own, firstMissedOf(msg(bea, 51, 7000)));
+    expect(result.count).toBe(500);
+    expect(result.target).toBe(chat[1]);
+  });
+
   it("tells same-numbered messages apart by sender and time", () => {
     const a = msg(bea, 7, 100);
     const b = msg(bea, 7, 200);
@@ -67,9 +75,9 @@ describe("missed chat", () => {
 
 describe("the problem shown", () => {
   it("is the one raised last, or the other once that's cleared", () => {
-    expect(latestNotice("notice", "Couldn't switch mic.", 1, "Your microphone disconnected.", 4)).toEqual({ text: "Your microphone disconnected.", key: "notice 4" });
-    expect(latestNotice("error", "Couldn't switch mic.", 2, "Your microphone disconnected.", 4)).toEqual({ text: "Couldn't switch mic.", key: "error 2" });
-    expect(latestNotice("notice", "Couldn't switch mic.", 2, null, 4)).toEqual({ text: "Couldn't switch mic.", key: "error 2" });
-    expect(latestNotice("error", null, 2, null, 4)).toBeNull();
+    expect(latestNotice("notice", "Couldn't switch mic.", "Your microphone disconnected.")).toBe("Your microphone disconnected.");
+    expect(latestNotice("error", "Couldn't switch mic.", "Your microphone disconnected.")).toBe("Couldn't switch mic.");
+    expect(latestNotice("notice", "Couldn't switch mic.", null)).toBe("Couldn't switch mic.");
+    expect(latestNotice("error", null, null)).toBeNull();
   });
 });

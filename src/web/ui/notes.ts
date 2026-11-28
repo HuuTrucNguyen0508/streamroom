@@ -29,10 +29,8 @@ export function leaveNote({ names, files }: { names: string[]; files: number }):
 }
 
 /** The problem to show: the one raised last, or the other if that one was cleared. */
-export function latestNotice(last: "error" | "notice", error: string | null, errorSeq: number, notice: string | null, noticeSeq: number): { text: string; key: string } | null {
-  const fromError = error ? { text: error, key: `error ${errorSeq}` } : null;
-  const fromCall = notice ? { text: notice, key: `notice ${noticeSeq}` } : null;
-  return last === "error" ? (fromError ?? fromCall) : (fromCall ?? fromError);
+export function latestNotice(last: "error" | "notice", error: string | null, notice: string | null): string | null {
+  return last === "error" ? (error || notice || null) : (notice || error || null);
 }
 
 export function strainNote(strain: ShareStrainView, preset: PresetId): string {

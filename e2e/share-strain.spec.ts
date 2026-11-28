@@ -108,7 +108,9 @@ test("on a fullscreen share, the newest problem shows, and a repeat shows again"
       call.notice = null;
       call.emit();
     });
-    await expect(page.getByRole("alert")).toContainText(sourceError);
+    await expect(page.getByTestId("banner")).toContainText(sourceError);
+    // Screen readers aren't told the old error again either.
+    await expect(page.getByTestId("problem-announcer")).toHaveText("");
     // Checked at once, not retried: an old error put back on the picture would clear itself in 8 s.
     await page.waitForTimeout(500);
     expect(await notes.count()).toBe(0);

@@ -67,10 +67,17 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const raised = useRef({ error: errorSeq, notice: view.noticeSeq, last: "notice" as "error" | "notice" });
   if (errorSeq !== raised.current.error) raised.current = { ...raised.current, error: errorSeq, last: "error" };
   if (view.noticeSeq !== raised.current.notice) raised.current = { ...raised.current, notice: view.noticeSeq, last: "notice" };
-  const latest = latestNotice(raised.current.last, error, errorSeq, view.notice, view.noticeSeq);
+  const latestText = latestNotice(raised.current.last, error, view.notice);
   // Keyed by how many problems have been raised, not by which one shows: clearing the newest falls
-  // back to an older one, which isn't news, so it isn't read out again or put on a fullscreen share.
-  const shownNotice = latest && { text: latest.text, key: String(errorSeq + view.noticeSeq) };
+  // back to an older one in the banner, which isn't news, so it isn't put on a fullscreen share.
+  const raises = errorSeq + view.noticeSeq;
+  const shownNotice = latestText === null ? null : { text: latestText, key: String(raises) };
+  // What screen readers are told: only a problem as it's raised. The visible banner falls back on its
+  // own, and text changing inside an alert would be read out as if it were new.
+  const announced = useRef({ raises, text: latestText });
+  if (raises !== announced.current.raises) announced.current = { raises, text: latestText };
+  // Cleared, or fallen back to an older one: empty it (a removal isn't read out).
+  else if (latestText !== announced.current.text) announced.current = { raises, text: null };
   const focusChatInput = useRef(true);
   const callRef = useRef<HTMLDivElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
@@ -340,6 +347,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         <div role="status">{toast}</div>
         <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!document.fullscreenElement) : null}</div>
         <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, view.self.share.preset) : null}</div>
+        {/* Keyed by the raise, so the same problem raised again is new content and is read out again. */}
+        <div role="alert" data-testid="problem-announcer">{announced.current.text && <span key={announced.current.raises}>{announced.current.text}</span>}</div>
       </div>
       <header class="rail">
         <div class="rail-left">
@@ -380,9 +389,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         </div>
       )}
       {shownNotice && (
-        <div class="banner banner-error" role="alert">
-          {/* Keyed, so the same text raised again is new content and is read out again. */}
-          <span key={shownNotice.key}>{shownNotice.text}</span>
+        <div class="banner banner-error" data-testid="banner">
+          {shownNotice.text}
           <button class="btn btn-ghost btn-sm" onClick={() => { setError(null); call.clearNotice(); }}>
             Dismiss
           </button>

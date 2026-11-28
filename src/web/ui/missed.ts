@@ -17,13 +17,14 @@ export function firstArrived(chat: readonly ChatEntry[], own: ReadonlySet<string
   return { fresh: chat.slice(seen + 1).find((e) => !own.has(e.from)) ?? null, replaced: false };
 }
 
-/** The first missed entry, remembered by its key and its time. */
+/** The first missed entry, remembered by its key, its time and its number. */
 export interface FirstMissed {
   key: string;
   at: number;
+  seq: number;
 }
 
-export const firstMissedOf = (e: ChatEntry): FirstMissed => ({ key: entryKey(e), at: e.at });
+export const firstMissedOf = (e: ChatEntry): FirstMissed => ({ key: entryKey(e), at: e.at, seq: e.seq });
 
 /**
  * The friends' entries from the first missed one on, and the one to jump to. If the first missed
@@ -33,6 +34,8 @@ export const firstMissedOf = (e: ChatEntry): FirstMissed => ({ key: entryKey(e),
 export function missed(chat: readonly ChatEntry[], own: ReadonlySet<string>, first: FirstMissed | null): { count: number; target: ChatEntry | null } {
   if (first === null) return { count: 0, target: null };
   const index = chat.findIndex((e) => entryKey(e) === first.key);
-  const rest = (index === -1 ? chat.filter((e) => e.at >= first.at) : chat.slice(index)).filter((e) => !own.has(e.from));
+  // Sent after it, or in the same millisecond with a later number (times come from the server).
+  const since = (e: ChatEntry) => e.at > first.at || (e.at === first.at && e.seq >= first.seq);
+  const rest = (index === -1 ? chat.filter(since) : chat.slice(index)).filter((e) => !own.has(e.from));
   return { count: rest.length, target: rest[0] ?? null };
 }
