@@ -16,6 +16,9 @@ test("the share-strain note: its step-down, and keyboard focus when it goes away
     await page.getByTestId("share").click();
     await page.getByTestId("preset-max").click();
     await expect(page.getByTestId("stop-share")).toBeVisible();
+    // The real check runs every 2 s and, with nobody watching, would clear the note set below. Its
+    // timer calls this method, so replacing it also holds across the restart a quality change does.
+    await page.evaluate(() => { (window as unknown as { __streamroom: { sampleStrain(): Promise<void> } }).__streamroom.sampleStrain = async () => {}; });
     const strain = (on: boolean) => page.evaluate((show) => {
       const call = (window as unknown as { __streamroom: { shareStrain: unknown; emit(): void } }).__streamroom;
       call.shareStrain = show ? { names: ["Ben"], everyone: true, reason: "bandwidth", lower: "motion" } : null;

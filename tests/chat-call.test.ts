@@ -1171,11 +1171,16 @@ describe("share audio and strain", () => {
     sam.reconnect();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(call.view.shareStrain).toBeNull();
-    // A 4 s blip neither counts nor wipes what's been seen: 5 samples so far, 15 more after it.
+    // Two 4 s blips, with the link back in between, neither count nor wipe what's been seen:
+    // 5 samples so far, 15 more after them.
     sam.link.state = "disconnected";
     await vi.advanceTimersByTimeAsync(4_000);
     sam.link.state = "connected";
-    await vi.advanceTimersByTimeAsync(28_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    sam.link.state = "disconnected";
+    await vi.advanceTimersByTimeAsync(4_000);
+    sam.link.state = "connected";
+    await vi.advanceTimersByTimeAsync(26_000);
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(2_000);
     expect(call.view.shareStrain).not.toBeNull();
