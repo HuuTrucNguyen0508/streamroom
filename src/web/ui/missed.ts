@@ -34,7 +34,8 @@ export const firstMissedOf = (e: ChatEntry): FirstMissed => ({ key: entryKey(e),
 export function missed(chat: readonly ChatEntry[], own: ReadonlySet<string>, first: FirstMissed | null): { count: number; target: ChatEntry | null } {
   if (first === null) return { count: 0, target: null };
   const index = chat.findIndex((e) => entryKey(e) === first.key);
-  // Sent after it, or in the same millisecond with a later number (times come from the server).
+  // Sent after it, or in the same millisecond with a later number. Times come from the server, which
+  // this assumes never steps back: numbers can't order across a room restart.
   const since = (e: ChatEntry) => e.at > first.at || (e.at === first.at && e.seq >= first.seq);
   const rest = (index === -1 ? chat.filter(since) : chat.slice(index)).filter((e) => !own.has(e.from));
   return { count: rest.length, target: rest[0] ?? null };

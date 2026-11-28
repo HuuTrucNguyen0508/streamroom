@@ -74,6 +74,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const shownNotice = latestText === null ? null : { text: latestText, key: String(raises) };
   // What screen readers are told: only a problem as it's raised. The visible banner falls back on its
   // own, and text changing inside an alert would be read out as if it were new.
+  // Updated while rendering on purpose, like `raised` above: Preact doesn't throw renders away.
   const announced = useRef({ raises, text: latestText });
   if (raises !== announced.current.raises) announced.current = { raises, text: latestText };
   // Cleared, or fallen back to an older one: empty it (a removal isn't read out).
