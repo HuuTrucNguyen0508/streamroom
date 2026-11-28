@@ -123,7 +123,11 @@ export interface ChatEntry {
 }
 
 export type ClientMessage =
-  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState }
+  /**
+   * `keep`: a live tab reconnecting after a drop asks to keep its member id, so friends' file cards
+   * and screen pins still point at it. A reload never sends it: its files and links are gone.
+   */
+  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true }
   | { t: "signal"; to: MemberId; data: SignalData }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
@@ -278,7 +282,7 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const state = parseState(v.state);
       if (!isRoomId(v.room) || name === null || state === null) return null;
       const resume = typeof v.resume === "string" && TOKEN_RE.test(v.resume) ? v.resume : null;
-      return { t: "join", room: v.room, name, resume, state };
+      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true as const } : {}) };
     }
     case "signal": {
       const data = parseSignal(v.data);

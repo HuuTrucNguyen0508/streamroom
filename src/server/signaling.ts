@@ -31,7 +31,7 @@ export class SignalingSession {
     }
     switch (msg.t) {
       case "join": {
-        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume);
+        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume, msg.keep === true);
         if (result.ok) return result.effects;
         return [...result.effects, { kind: "send", to: this.conn, msg: {
           t: "error", code: result.error,

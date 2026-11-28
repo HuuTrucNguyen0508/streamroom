@@ -102,6 +102,11 @@ const FIRST_OFFER_WAIT_MS = 1500;
 /** A friend whose connection blips leaves and rejoins under a new id; wait this long before chiming "left". */
 const LEAVE_CUE_DELAY_MS = 3000;
 const CHAT_CUE_GAP_MS = 1500;
+/** Retry a failed credentials fetch after this long; a reconnect also refetches. */
+const ICE_RETRY_MS = 60_000;
+const ICE_MIN_REFRESH_MS = 10_000;
+/** setTimeout's ceiling. */
+const MAX_TIMER_MS = 2_147_000_000;
 /** Socket drops in a row before asking whether the room still exists. */
 const DROPS_BEFORE_PROBE = 2;
 /** Live entries kept in the tab; the server's history is shorter. */
@@ -119,6 +124,10 @@ export class Call {
   private readonly senders = new Map<PeerLink, LinkSenders>();
   private readonly listeners = new Set<(v: CallView) => void>();
   private iceServers: RTCIceServer[] = [];
+  /** Refetches TURN credentials before they expire: a relay allocation is cut soon after its credentials do. */
+  private iceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Bumped on every drop. Links from before it only learn they're stale at `joined`; until then their signals stay home. */
+  private linkEpoch = 0;
   private resume: string | null;
   private voice: Voice | null = null;
   /** The voice as sent (`voice.stream`). */
@@ -199,6 +208,7 @@ export class Call {
       message: (msg) => this.onMessage(msg),
       drop: () => {
         if (this.phase === "in-call") this.setPhase("reconnecting");
+        this.linkEpoch++;
         if (++this.drops >= DROPS_BEFORE_PROBE) void this.probeRoom();
       },
     });
@@ -285,6 +295,8 @@ export class Call {
 
   leave(): void {
     this.closed = true;
+    if (this.iceTimer) clearTimeout(this.iceTimer);
+    this.iceTimer = null;
     // A clean leave gives the seat up, so a reload shouldn't claim one.
     clearResume(this.roomId);
     this.clearLeaving();
@@ -311,22 +323,47 @@ export class Call {
 
   private async onOpen(): Promise<void> {
     this.drops = 0;
+    if (!(await this.loadIceServers())) console.warn("could not load ICE servers; using what this tab had");
+    // A live tab asks to keep its member id; a fresh page (no selfId yet) never does.
+    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, ...(this.selfId !== null ? { keep: true as const } : {}) });
+  }
+
+  /**
+   * Fetch ICE servers and schedule the next fetch at three quarters of the credentials' lifetime.
+   * Live links take the new set too, so a later ICE restart or a friend joining late doesn't use
+   * expired credentials. Returns false when the fetch failed.
+   */
+  private async loadIceServers(): Promise<boolean> {
+    if (this.iceTimer) clearTimeout(this.iceTimer);
+    this.iceTimer = null;
+    let ttlSeconds: unknown = null;
     try {
       const res = await fetch(`/api/ice?room=${this.roomId}`, { cache: "no-store" });
-      const body = (await res.json()) as { iceServers: RTCIceServer[] };
-      this.iceServers = body.iceServers;
+      if (!res.ok) throw new Error(`ICE servers: HTTP ${res.status}`);
+      const body = (await res.json()) as { iceServers?: unknown; ttlSeconds?: unknown };
+      if (!Array.isArray(body.iceServers)) throw new Error("ICE servers: bad response");
+      this.iceServers = body.iceServers as RTCIceServer[];
+      ttlSeconds = body.ttlSeconds;
     } catch (err) {
-      console.warn("could not load ICE servers; using host candidates only", err);
+      console.warn(err);
+      if (!this.closed) this.iceTimer = setTimeout(() => void this.loadIceServers(), ICE_RETRY_MS);
+      return false;
     }
-    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state });
+    if (this.closed) return true;
+    for (const remote of this.remotes.values()) remote.link?.setIceServers(this.iceServers);
+    if (typeof ttlSeconds === "number" && ttlSeconds > 0) {
+      this.iceTimer = setTimeout(() => void this.loadIceServers(), Math.min(MAX_TIMER_MS, Math.max(ICE_MIN_REFRESH_MS, ttlSeconds * 750)));
+    }
+    return true;
   }
 
   private onMessage(msg: ServerMessage): void {
     switch (msg.t) {
       case "joined": {
         const rejoining = this.selfId !== null;
-        // A rejoin has a new member id, so nobody can request the old file cards any more.
-        if (rejoining) this.transfers.unshareAll();
+        // A rejoin under a new member id: nobody can request the old file cards any more. With the
+        // same id (kept across a drop), friends' cards still point here, so keep offering them.
+        if (rejoining && msg.you !== this.selfId) this.transfers.unshareAll();
         this.ownIds.add(msg.you);
         this.selfId = msg.you;
         this.resume = msg.resume;
@@ -450,12 +487,14 @@ export class Call {
     const remote: Remote = { info, link: null, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
     this.remotes.set(info.id, remote);
     const selfId = this.selfId!;
+    // With member ids kept across a drop, a link from before it must not reach the friend's new link.
+    const epoch = this.linkEpoch;
     const link = new PeerLink(
       info.id,
       selfId > info.id,
       { iceServers: this.iceServers, iceTransportPolicy: this.options.relayOnly ? "relay" : "all", bundlePolicy: "max-bundle" },
       {
-        signal: (data) => this.sig.send({ t: "signal", to: info.id, data }),
+        signal: (data) => { if (epoch === this.linkEpoch) this.sig.send({ t: "signal", to: info.id, data }); },
         track: (track, streams) => this.onRemoteTrack(remote, track, streams),
         channel: (dc) => (dc.label === DRAW_LABEL ? this.draw.channel(info.id, dc) : this.transfers.channel(info.id, dc)),
         change: () => this.emit(),

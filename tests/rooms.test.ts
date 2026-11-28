@@ -278,3 +278,42 @@ it("carries chat rate limits through replacement and disconnected resume", () =>
   joinOk(rooms, "d", ROOM, c.joined.resume);
   expect(sent(rooms.chat("d", {kind:"text",text:"still blocked"}), "d")).toMatchObject([{t:"error",code:"slow_down"}]);
 });
+
+describe("keeping a member id across a drop", () => {
+  it("gives a live tab its old id back when its socket already closed", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    const left = rooms.leave("a");
+    expect(sent(left, "b")).toContainEqual({ t: "member-left", id: a.memberId });
+    const back = rooms.join("a2", ROOM, "A", state, a.joined.resume, true);
+    expect(back).toMatchObject({ ok: true, memberId: a.memberId });
+    expect(sent(back.effects, "b")).toContainEqual({ t: "member-joined", member: { id: a.memberId, name: "A", state } });
+    // The token was used up: it can't seat a second copy of that id.
+    rooms.leave("a2");
+    const again = rooms.join("a3", ROOM, "A", state, a.joined.resume, true);
+    expect(again.ok && again.memberId).not.toBe(a.memberId);
+  });
+
+  it("gives a new id without keep (a reload), after the grace, or while the old socket is still open", () => {
+    const now = { t: 0 };
+    const { rooms } = setup(now);
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    rooms.leave("a");
+    expect(rooms.join("a2", ROOM, "A", state, a.joined.resume, false)).toMatchObject({ ok: true });
+    expect(rooms.memberOf("a2")).not.toBe(a.memberId);
+
+    const c = joinOk(rooms, "c");
+    rooms.leave("c");
+    now.t = 31_000;
+    expect(rooms.join("c2", ROOM, "C", state, c.joined.resume, true)).toMatchObject({ ok: true });
+    expect(rooms.memberOf("c2")).not.toBe(c.memberId);
+
+    // Half-open: "b" never closed, and its friends may still be signaling it.
+    const b = rooms.info(ROOM)!.members.find((m) => m.name === "B")!;
+    const bResume = (rooms as unknown as { byConn: Map<string, { member: { resume: string } }> }).byConn.get("b")!.member.resume;
+    expect(rooms.join("b2", ROOM, "B", state, bResume, true)).toMatchObject({ ok: true });
+    expect(rooms.memberOf("b2")).not.toBe(b.id);
+  });
+});

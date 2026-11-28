@@ -54,6 +54,8 @@ interface Room {
 }
 
 interface Departed {
+  /** Handed back to a live tab that reconnects within the grace and asks to keep it. */
+  id: MemberId;
   chatTokens: number;
   chatRefilledAt: number;
   roomId: RoomId;
@@ -116,9 +118,11 @@ export class Rooms {
   /**
    * Join a room, creating it if needed (rooms are created lazily: a valid 128-bit ID is the invite).
    * A resume token from an earlier session lets a reconnecting client replace its stale presence
-   * and pass a lock it was already inside of.
+   * and pass a lock it was already inside of. With `keep`, a member whose socket already closed gets
+   * its old id back. Not when the old socket is still open (half-open): a friend may be mid-way
+   * through signaling that presence, and those messages would reach the new connection.
    */
-  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null): JoinOutcome {
+  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false): JoinOutcome {
     this.pruneDeparted();
     const effects: Effect[] = [];
     if (this.byConn.has(conn)) effects.push(...this.leave(conn));
@@ -127,6 +131,7 @@ export class Rooms {
     let inheritHost = false;
     let mayPassLock = false;
     let bucket: Pick<Member, "chatTokens" | "chatRefilledAt"> | undefined;
+    let keptId: MemberId | undefined;
 
     if (resume !== null && room) {
       const stale = room.members.find((m) => m.resume === resume);
@@ -146,6 +151,7 @@ export class Rooms {
       if (gone && gone.roomId === roomId) {
         mayPassLock = true;
         bucket = gone;
+        if (keep) keptId = gone.id;
         this.departed.delete(resume);
       }
     }
@@ -158,8 +164,9 @@ export class Rooms {
       this.rooms.set(roomId, room);
     }
 
+    const id = keptId !== undefined && !room.members.some((m) => m.id === keptId) ? keptId : (this.makeId(9) as MemberId);
     const member: Member = {
-      id: this.makeId(9) as MemberId, conn, name, state, resume: this.makeId(18), chatTokens: bucket?.chatTokens ?? CHAT_BURST, chatRefilledAt: bucket?.chatRefilledAt ?? this.now(),
+      id, conn, name, state, resume: this.makeId(18), chatTokens: bucket?.chatTokens ?? CHAT_BURST, chatRefilledAt: bucket?.chatRefilledAt ?? this.now(),
     };
     for (const other of room.members) {
       effects.push({ kind: "send", to: other.conn, msg: { t: "member-joined", member: publicInfo(member) } });
@@ -187,7 +194,7 @@ export class Rooms {
     this.byConn.delete(conn);
     room.members = room.members.filter((m) => m !== member);
     const wasHost = room.hostId === member.id;
-    this.departed.set(member.resume, { chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs });
+    this.departed.set(member.resume, { id: member.id, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs });
 
     if (room.members.length === 0) {
       this.rooms.delete(room.id);

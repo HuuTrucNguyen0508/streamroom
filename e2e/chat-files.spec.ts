@@ -238,7 +238,8 @@ test("files: a receiver whose connection to the room drops mid-transfer resumes 
   await ben.page.evaluate(() => (window as unknown as { __streamroom: { sig: { ws: WebSocket } } }).__streamroom.sig.ws.close());
   await expect(card(ben, "film.bin")).toHaveAttribute("data-state", "done", { timeout: 60_000 });
   const idAfter = await ben.page.evaluate(() => (window as unknown as { __streamroom: { view: { selfId: string } } }).__streamroom.view.selfId);
-  expect(idAfter).not.toBe(idBefore);
+  // The tab reconnected live, so it kept its member id.
+  expect(idAfter).toBe(idBefore);
 
   const states = await log();
   const paused = states.findIndex((s) => s.state === "paused");
