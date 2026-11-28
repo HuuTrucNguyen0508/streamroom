@@ -93,7 +93,7 @@ The newest share takes the stage until you choose one yourself: pick its tab, dr
 
 **Deafen** (the headphones next to Mute, or **D**) mutes your friends' voices, their screen sound, room sounds and your mic in one step, and your seat shows "Deafened" to everyone. Turning it off puts your mic back as it was; unmuting also brings the room back. While you share, the arrow next to **Stop sharing** changes the quality without restarting the share, so friends keep watching without a break.
 
-**Room sounds** plays a soft tone when a friend arrives or leaves, and for chat you haven't seen. A friend whose connection blips and comes straight back makes no sound. Turn it off in the menu next to Mute. The tab title shows how many chat messages you haven't read, including ones sent while your connection was down. Tones are skipped while you share system audio, so friends don't hear them. If the room is deleted or expires while you're reconnecting, the call says the room has ended instead of retrying forever.
+**Room sounds** plays a soft tone when a friend arrives or leaves, and for chat you haven't seen. A friend whose connection drops and comes back within half a minute keeps their place: their screen returns as the same share, so it doesn't announce itself or take your stage, the files they posted still download, and a download from them that was running picks up again. Room sounds stay quiet if they're back within a few seconds. Sound and video pause for a moment while the call reconnects. A reload, or a restart of the server, still brings everyone back as new arrivals. Turn it off in the menu next to Mute. The tab title shows how many chat messages you haven't read, including ones sent while your connection was down. Tones are skipped while you share system audio, so friends don't hear them. If the room is deleted or expires while you're reconnecting, the call says the room has ended instead of retrying forever.
 
 ## Chat and files
 
@@ -104,7 +104,7 @@ Attach files with the paperclip, or drop them anywhere on the call. A file never
 Limits:
 
 - Each file can be up to 1 GiB. A receiver can hold up to 2 GiB of downloads at once, counting files still arriving and finished files not yet dismissed.
-- The sender must stay in the room with the tab open until everyone has the file. If the sender leaves or reconnects, their earlier files can no longer be downloaded; share them again.
+- The sender must stay in the room with the tab open until everyone has the file. If the sender leaves or reloads the page, their earlier files can no longer be downloaded; share them again. A brief connection drop is fine: once the sender is back, their files download again, and a download that was running picks up where it stopped.
 - Received files stay in the tab's memory until saved and dismissed, or until the tab leaves the room.
 
 ## Point and draw
@@ -135,7 +135,7 @@ The icons in `src/web/public` are rendered from `icon.svg`. After you change it,
 
 Use a desktop Chromium browser for screen capture. Chrome on Windows can share system audio. On Linux, Chrome can capture tab audio but cannot capture whole-system audio through the screen picker. On macOS with Chrome 141 or later, enable system audio when offered. Select a browser tab and enable its audio option in the picker. Available sources depend on the browser and operating system. Mobile browsers can join voice and view shares, but screen capture support varies.
 
-Media travels between peers, directly or through TURN. The signaling server forwards negotiation messages. Links are bearer access, and the app does not provide identity verification. TURN credentials expire after 12 hours by default; long-running connections have no automatic credential renewal.
+Media travels between peers, directly or through TURN. The signaling server forwards negotiation messages. Links are bearer access, and the app does not provide identity verification. TURN credentials expire after 12 hours by default. The call fetches new ones at three quarters of that time and hands them to its live connections, so a long call can still recover through the relay.
 
 ## Develop and test
 

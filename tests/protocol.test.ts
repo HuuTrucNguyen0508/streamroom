@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isDeliberateLeave,
   MAX_CHAT_TEXT,
   MAX_FILE_BYTES,
   MAX_FILE_NAME,
@@ -161,5 +162,30 @@ describe("deafened state", () => {
   });
   it("rejects a deafened that isn't a boolean", () => {
     expect(parse({ deafened: "yes" })).toBeNull();
+  });
+});
+
+describe("kept ids and sessions", () => {
+  const state = { muted: false, hasMic: true, share: null };
+  it("reads join.keep only when it is exactly true", () => {
+    const join = (keep: unknown) => parseClientMessage(JSON.stringify({ t: "join", room: "AAAAAAAAAAAAAAAAAAAAAA", name: "Ada", resume: null, state, keep }));
+    expect(join(true)).toMatchObject({ keep: true });
+    expect(join("yes")).not.toHaveProperty("keep");
+    expect(join(undefined)).not.toHaveProperty("keep");
+  });
+  it("reads a signal's session only when it looks like an id", () => {
+    const sig = (session: unknown) => parseClientMessage(JSON.stringify({ t: "signal", to: "member0001", data: { candidate: { candidate: "x" } }, session }));
+    expect(sig("session0001")).toMatchObject({ session: "session0001" });
+    expect(sig("../bad")).not.toHaveProperty("session");
+  });
+});
+
+describe("isDeliberateLeave", () => {
+  it("is Leave (1000/bye) or a closed or reloaded tab (1001), never a drop", () => {
+    expect(isDeliberateLeave(1000, "bye")).toBe(true);
+    expect(isDeliberateLeave(1001, "")).toBe(true);
+    expect(isDeliberateLeave(1006, "")).toBe(false);
+    expect(isDeliberateLeave(1000, "")).toBe(false);
+    expect(isDeliberateLeave(4000, "replaced")).toBe(false);
   });
 });

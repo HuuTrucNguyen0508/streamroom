@@ -51,6 +51,15 @@ export function roomIdFromInvite(text: string): RoomId | null {
   return isRoomId(code) ? code : null;
 }
 
+/**
+ * The person isn't coming straight back: they pressed Leave (Signaling.close sends 1000/"bye"), or
+ * closed or reloaded the tab (the browser sends 1001, going away), which takes their files with it.
+ * A dropped connection sends neither.
+ */
+export function isDeliberateLeave(code: number, reason: string): boolean {
+  return (code === 1000 && reason === "bye") || code === 1001;
+}
+
 export function isMemberId(value: unknown): value is MemberId {
   return typeof value === "string" && MEMBER_ID_RE.test(value);
 }
@@ -88,6 +97,11 @@ export interface MemberInfo {
   id: MemberId;
   name: string;
   state: MemberState;
+  /**
+   * New on every join, even when the member id is kept across a drop. Signals name it, so one meant
+   * for a presence that has since been replaced is dropped. Absent from older servers.
+   */
+  session?: string;
 }
 
 export interface RoomInfo {
@@ -123,8 +137,12 @@ export interface ChatEntry {
 }
 
 export type ClientMessage =
-  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState }
-  | { t: "signal"; to: MemberId; data: SignalData }
+  /**
+   * `keep`: a live tab reconnecting after a drop asks to keep its member id, so friends' file cards
+   * and screen pins still point at it. A reload never sends it: its files and links are gone.
+   */
+  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true }
+  | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
   | { t: "chat"; body: ChatBody }
@@ -137,7 +155,8 @@ export type ServerMessage =
   | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[] }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
-  | { t: "member-left"; id: MemberId }
+  /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
+  | { t: "member-left"; id: MemberId; gone?: true }
   | { t: "member-state"; id: MemberId; state: MemberState }
   | { t: "room"; hostId: MemberId | null; locked: boolean }
   | { t: "signal"; from: MemberId; data: SignalData }
@@ -278,12 +297,12 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const state = parseState(v.state);
       if (!isRoomId(v.room) || name === null || state === null) return null;
       const resume = typeof v.resume === "string" && TOKEN_RE.test(v.resume) ? v.resume : null;
-      return { t: "join", room: v.room, name, resume, state };
+      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true as const } : {}) };
     }
     case "signal": {
       const data = parseSignal(v.data);
       if (!isMemberId(v.to) || data === null) return null;
-      return { t: "signal", to: v.to, data };
+      return { t: "signal", to: v.to, data, ...(isMemberId(v.session) ? { session: v.session } : {}) };
     }
     case "state": {
       const state = parseState(v.state);

@@ -99,9 +99,16 @@ interface LinkSenders {
 
 /** How long the polite side waits for the other side's first offer before offering itself. */
 const FIRST_OFFER_WAIT_MS = 1500;
-/** A friend whose connection blips leaves and rejoins under a new id; wait this long before chiming "left". */
+/** A friend whose connection blips leaves and comes straight back; wait this long before chiming "left". */
 const LEAVE_CUE_DELAY_MS = 3000;
 const CHAT_CUE_GAP_MS = 1500;
+/** A friend who left and isn't back within this long has taken their files with them. */
+const MEMBER_GONE_MS = 30_000;
+/** Retry a failed credentials fetch after this long; a reconnect also refetches. */
+const ICE_RETRY_MS = 60_000;
+const ICE_MIN_REFRESH_MS = 10_000;
+/** setTimeout's ceiling. */
+const MAX_TIMER_MS = 2_147_000_000;
 /** Socket drops in a row before asking whether the room still exists. */
 const DROPS_BEFORE_PROBE = 2;
 /** Live entries kept in the tab; the server's history is shorter. */
@@ -119,6 +126,14 @@ export class Call {
   private readonly senders = new Map<PeerLink, LinkSenders>();
   private readonly listeners = new Set<(v: CallView) => void>();
   private iceServers: RTCIceServer[] = [];
+  /** Refetches TURN credentials before they expire: a relay allocation is cut soon after its credentials do. */
+  private iceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** This call has had relay credentials, so an answer without them is a failure to retry. */
+  private hadTurn = false;
+  /** When the relay credentials in `iceServers` expire (0: unknown or none). */
+  private iceExpiresAt = 0;
+  /** Bumped on every drop. Links from before it only learn they're stale at `joined`; until then their signals stay home. */
+  private linkEpoch = 0;
   private resume: string | null;
   private voice: Voice | null = null;
   /** The voice as sent (`voice.stream`). */
@@ -132,6 +147,10 @@ export class Call {
    */
   private readonly leaving = new Map<string, ReturnType<typeof setTimeout>>();
   private lastChatCue = 0;
+  /** Friends who left moments ago: their files fail when this fires, unless they come back first. */
+  private readonly goneTimers = new Map<MemberId, ReturnType<typeof setTimeout>>();
+  /** Each credentials fetch; a newer one makes an older one's result moot. */
+  private iceFetch = 0;
   private drops = 0;
   /** Set by leave(), so a mic or screen that finishes opening afterwards is stopped, not adopted. */
   private closed = false;
@@ -199,6 +218,7 @@ export class Call {
       message: (msg) => this.onMessage(msg),
       drop: () => {
         if (this.phase === "in-call") this.setPhase("reconnecting");
+        this.linkEpoch++;
         if (++this.drops >= DROPS_BEFORE_PROBE) void this.probeRoom();
       },
     });
@@ -285,9 +305,13 @@ export class Call {
 
   leave(): void {
     this.closed = true;
+    if (this.iceTimer) clearTimeout(this.iceTimer);
+    this.iceTimer = null;
     // A clean leave gives the seat up, so a reload shouldn't claim one.
     clearResume(this.roomId);
     this.clearLeaving();
+    for (const timer of this.goneTimers.values()) clearTimeout(timer);
+    this.goneTimers.clear();
     navigator.mediaDevices.removeEventListener("devicechange", this.onDeviceChange);
     this.sig.close();
     for (const pending of [...this.pendingChat]) this.settleChat(pending, true);
@@ -311,22 +335,61 @@ export class Call {
 
   private async onOpen(): Promise<void> {
     this.drops = 0;
+    if (!(await this.loadIceServers())) console.warn("could not load ICE servers; using what this tab had");
+    // A live tab asks to keep its member id; a fresh page (no selfId yet) never does.
+    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, ...(this.selfId !== null ? { keep: true as const } : {}) });
+  }
+
+  /**
+   * Fetch ICE servers and schedule the next fetch at three quarters of the credentials' lifetime.
+   * Live links take the new set too, so a later ICE restart or a friend joining late doesn't use
+   * expired credentials. Returns false when the fetch failed.
+   */
+  private async loadIceServers(): Promise<boolean> {
+    if (this.closed) return false;
+    const fetchId = ++this.iceFetch;
+    if (this.iceTimer) clearTimeout(this.iceTimer);
+    this.iceTimer = null;
+    const retry = () => { if (!this.closed && fetchId === this.iceFetch) this.iceTimer = setTimeout(() => void this.loadIceServers(), ICE_RETRY_MS); };
+    let servers: RTCIceServer[];
+    let ttlSeconds: unknown;
     try {
       const res = await fetch(`/api/ice?room=${this.roomId}`, { cache: "no-store" });
-      const body = (await res.json()) as { iceServers: RTCIceServer[] };
-      this.iceServers = body.iceServers;
+      if (!res.ok) throw new Error(`ICE servers: HTTP ${res.status}`);
+      const body = (await res.json()) as { iceServers?: unknown; ttlSeconds?: unknown };
+      if (!Array.isArray(body.iceServers)) throw new Error("ICE servers: bad response");
+      servers = body.iceServers as RTCIceServer[];
+      ttlSeconds = body.ttlSeconds;
     } catch (err) {
-      console.warn("could not load ICE servers; using host candidates only", err);
+      console.warn(err);
+      retry();
+      return false;
     }
-    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state });
+    if (this.closed || fetchId !== this.iceFetch) return true;
+    // The Worker answers a failed credentials request with STUN alone. While the relay credentials
+    // we have are still good, keep them and ask again later; once they've expired, take what came
+    // and keep asking until relay credentials come back.
+    if (this.hadTurn && !hasTurn(servers)) {
+      retry();
+      if (Date.now() < this.iceExpiresAt) return false;
+    }
+    if (hasTurn(servers)) this.hadTurn = true;
+    this.iceServers = servers;
+    this.iceExpiresAt = typeof ttlSeconds === "number" && ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : 0;
+    for (const remote of this.remotes.values()) remote.link?.setIceServers(servers);
+    if (typeof ttlSeconds === "number" && ttlSeconds > 0) {
+      this.iceTimer = setTimeout(() => void this.loadIceServers(), Math.min(MAX_TIMER_MS, Math.max(ICE_MIN_REFRESH_MS, ttlSeconds * 750)));
+    }
+    return true;
   }
 
   private onMessage(msg: ServerMessage): void {
     switch (msg.t) {
       case "joined": {
         const rejoining = this.selfId !== null;
-        // A rejoin has a new member id, so nobody can request the old file cards any more.
-        if (rejoining) this.transfers.unshareAll();
+        // A rejoin under a new member id: nobody can request the old file cards any more. With the
+        // same id (kept across a drop), friends' cards still point here, so keep offering them.
+        if (rejoining && msg.you !== this.selfId) this.transfers.unshareAll();
         this.ownIds.add(msg.you);
         this.selfId = msg.you;
         this.resume = msg.resume;
@@ -338,7 +401,9 @@ export class Call {
         // Fresh session: rebuild every connection so both ends agree on state.
         for (const id of [...this.remotes.keys()]) this.dropRemote(id);
         for (const m of msg.room.members) if (m.id !== msg.you) this.addRemote(m);
-        this.transfers.keepSenders(new Set(this.remotes.keys()));
+        // A sender missing from the room we came back to may be mid-blip themselves: give them the
+        // same grace as any friend who drops, keeping a deadline that's already running.
+        for (const id of this.transfers.absentSenders(new Set(this.remotes.keys()))) if (!this.goneTimers.has(id)) this.startGoneTimer(id);
         const history = (Array.isArray(msg.chat) ? msg.chat : []).flatMap((e) => validEntry(e) ?? []);
         const unmatched = [...history];
         for (const pending of [...this.pendingChat]) {
@@ -347,7 +412,7 @@ export class Call {
           if (index !== -1) unmatched.splice(index, 1);
         }
         const fromOthers = history.filter((e) => !this.ownIds.has(e.from)).length;
-        // Messages sent while we were away. Member ids are new on every join, so a room that emptied
+        // Messages sent while we were away. The key has the server's timestamp, so a room that emptied
         // and restarted its seqs can't pass for entries we already have.
         const key = (e: ChatEntry) => `${e.from}/${e.seq}/${e.at}`;
         const known = new Set(this.chat.map(key));
@@ -375,7 +440,13 @@ export class Call {
       case "member-left": {
         const name = this.remotes.get(msg.id)?.info.name;
         this.dropRemote(msg.id);
-        this.transfers.memberGone(msg.id);
+        // Downloads from them pause (dropRemote). They fail at once if the friend pressed Leave, and
+        // otherwise only if they stay away.
+        const id = msg.id;
+        clearTimeout(this.goneTimers.get(id));
+        this.goneTimers.delete(id);
+        if (msg.gone) this.transfers.memberGone(id);
+        else this.startGoneTimer(id);
         if (name !== undefined) {
           clearTimeout(this.leaving.get(name));
           this.leaving.set(name, setTimeout(() => { this.leaving.delete(name); this.cue("leave"); }, LEAVE_CUE_DELAY_MS));
@@ -424,7 +495,9 @@ export class Call {
         // not_host answers a lock request, never a chat message.
         if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
-          // Any seat this tab held is gone; the lobby shouldn't promise it on "Try again".
+          // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
+          // the old page), so drop the token and don't let the lobby promise a held seat. The server
+          // still keeps the departure for its grace, for a client that retries in place.
           clearResume(this.roomId);
           this.sig.close();
           this.setPhase(msg.code);
@@ -446,16 +519,21 @@ export class Call {
   // Peers
 
   private addRemote(info: MemberInfo): void {
+    // Here again, by `member-joined` or in our own `joined`: downloads from them carry on.
+    clearTimeout(this.goneTimers.get(info.id));
+    this.goneTimers.delete(info.id);
     const saved = savedVolumes(info.name);
     const remote: Remote = { info, link: null, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
     this.remotes.set(info.id, remote);
     const selfId = this.selfId!;
+    // With member ids kept across a drop, a link from before it must not reach the friend's new link.
+    const epoch = this.linkEpoch;
     const link = new PeerLink(
       info.id,
       selfId > info.id,
       { iceServers: this.iceServers, iceTransportPolicy: this.options.relayOnly ? "relay" : "all", bundlePolicy: "max-bundle" },
       {
-        signal: (data) => this.sig.send({ t: "signal", to: info.id, data }),
+        signal: (data) => { if (epoch === this.linkEpoch) this.sig.send({ t: "signal", to: info.id, data, ...(info.session ? { session: info.session } : {}) }); },
         track: (track, streams) => this.onRemoteTrack(remote, track, streams),
         channel: (dc) => (dc.label === DRAW_LABEL ? this.draw.channel(info.id, dc) : this.transfers.channel(info.id, dc)),
         change: () => this.emit(),
@@ -944,6 +1022,10 @@ export class Call {
     this.cue("chat");
   }
 
+  private startGoneTimer(id: MemberId): void {
+    this.goneTimers.set(id, setTimeout(() => { this.goneTimers.delete(id); this.transfers.memberGone(id); }, MEMBER_GONE_MS));
+  }
+
   private clearLeaving(): void {
     for (const timer of this.leaving.values()) clearTimeout(timer);
     this.leaving.clear();
@@ -1024,6 +1106,10 @@ function savedSpeaker(): string {
 
 function savedNoiseFilter(): boolean {
   try { return localStorage.getItem("streamroom:noise-filter") !== "off"; } catch { return true; }
+}
+
+function hasTurn(servers: RTCIceServer[]): boolean {
+  return servers.some((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]).some((url) => /^turns?:/.test(url)));
 }
 
 function savedRoomSounds(): boolean {

@@ -33,6 +33,13 @@ interface Member {
   name: string;
   state: MemberState;
   resume: string;
+  /** New on every join; see MemberInfo.session. */
+  session: string;
+  /**
+   * The token this member replaced a half-open presence with. If the `joined` carrying the new one
+   * was lost, the client retries with this one; it may take this member's place, nothing more.
+   */
+  previousResume: string | null;
   /** Chat token bucket: burst CHAT_BURST, refilled at one message per second. */
   chatTokens: number;
   chatRefilledAt: number;
@@ -51,9 +58,17 @@ interface Room {
   chat: { entry: ChatEntry; bytes: number }[];
   chatBytes: number;
   nextSeq: number;
+  /** Tells this room apart from a later one at the same invite after it empties. */
+  instance: string;
 }
 
 interface Departed {
+  /** Every token that resumes this departure: the member's, and the one it replaced, if any. Spent together. */
+  tokens: string[];
+  /** Handed back to a live tab that reconnects within the grace and asks to keep it. */
+  id: MemberId;
+  /** Only into the same room: one that emptied and started again at this invite is new. */
+  instance: string;
   chatTokens: number;
   chatRefilledAt: number;
   roomId: RoomId;
@@ -116,9 +131,11 @@ export class Rooms {
   /**
    * Join a room, creating it if needed (rooms are created lazily: a valid 128-bit ID is the invite).
    * A resume token from an earlier session lets a reconnecting client replace its stale presence
-   * and pass a lock it was already inside of.
+   * and pass a lock it was already inside of. With `keep` (a live tab, not a reload), it gets its old
+   * member id back, so friends' file cards and screen pins still point at it. Signals carry the
+   * target's per-join session, so ones still on their way to the old presence are dropped.
    */
-  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null): JoinOutcome {
+  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false): JoinOutcome {
     this.pruneDeparted();
     const effects: Effect[] = [];
     if (this.byConn.has(conn)) effects.push(...this.leave(conn));
@@ -127,16 +144,23 @@ export class Rooms {
     let inheritHost = false;
     let mayPassLock = false;
     let bucket: Pick<Member, "chatTokens" | "chatRefilledAt"> | undefined;
+    let keptId: MemberId | undefined;
+    let replacedResume: string | null = null;
+    let spendOnJoin: string | null = null;
 
     if (resume !== null && room) {
-      const stale = room.members.find((m) => m.resume === resume);
+      const stale = room.members.find((m) => m.resume === resume || m.previousResume === resume);
       if (stale) {
         // Half-open socket from the same client: drop the old presence first.
         bucket = stale;
         inheritHost = room.hostId === stale.id;
         mayPassLock = true;
+        if (keep) keptId = stale.id;
+        replacedResume = resume;
         effects.push({ kind: "close", to: stale.conn, reason: "replaced" });
         effects.push(...this.leave(stale.conn));
+        // The token is spent: leaving filed it as departed, but it mustn't let anyone in again.
+        this.spend(resume);
         // Leaving may have emptied and deleted the room, but this client is coming straight back.
         if (!this.rooms.has(roomId)) this.rooms.set(roomId, room);
       }
@@ -144,9 +168,16 @@ export class Rooms {
     if (resume !== null && !mayPassLock) {
       const gone = this.departed.get(resume);
       if (gone && gone.roomId === roomId) {
-        mayPassLock = true;
+        // Only back into the same room: one that emptied and started again at this invite is new,
+        // so its lock holds and its chat seqs and member ids start over.
+        const sameRoom = room !== undefined && room.instance === gone.instance;
+        mayPassLock = sameRoom;
         bucket = gone;
-        this.departed.delete(resume);
+        if (keep && sameRoom) keptId = gone.id;
+        // If the `joined` for this rejoin is lost, the client retries with the same token.
+        replacedResume = resume;
+        // Spent only once the join gets in: a full room mustn't cost the friend their place.
+        spendOnJoin = resume;
       }
     }
 
@@ -154,12 +185,14 @@ export class Rooms {
       if (room.members.length >= this.seats(roomId)) return { ok: false, error: "full", effects };
       if (room.locked && !mayPassLock) return { ok: false, error: "locked", effects };
     } else {
-      room = { id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1 };
+      room = { id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9) };
       this.rooms.set(roomId, room);
     }
+    if (spendOnJoin !== null) this.spend(spendOnJoin);
 
+    const id = keptId !== undefined && !room.members.some((m) => m.id === keptId) ? keptId : (this.makeId(9) as MemberId);
     const member: Member = {
-      id: this.makeId(9) as MemberId, conn, name, state, resume: this.makeId(18), chatTokens: bucket?.chatTokens ?? CHAT_BURST, chatRefilledAt: bucket?.chatRefilledAt ?? this.now(),
+      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, chatTokens: bucket?.chatTokens ?? CHAT_BURST, chatRefilledAt: bucket?.chatRefilledAt ?? this.now(),
     };
     for (const other of room.members) {
       effects.push({ kind: "send", to: other.conn, msg: { t: "member-joined", member: publicInfo(member) } });
@@ -180,25 +213,33 @@ export class Rooms {
   }
 
   /** Socket closed or member left. Passes host to the longest-present member; deletes empty rooms. */
-  leave(conn: ConnId): Effect[] {
+  leave(conn: ConnId, deliberate = false): Effect[] {
     const entry = this.byConn.get(conn);
     if (!entry) return [];
     const { room, member } = entry;
     this.byConn.delete(conn);
     room.members = room.members.filter((m) => m !== member);
     const wasHost = room.hostId === member.id;
-    this.departed.set(member.resume, { chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs });
+    // A client whose `joined` was lost still holds the previous token, so it resumes this departure too.
+    const tokens = member.previousResume ? [member.resume, member.previousResume] : [member.resume];
+    const record: Departed = { tokens, id: member.id, instance: room.instance, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
+    for (const token of tokens) this.departed.set(token, record);
 
     if (room.members.length === 0) {
       this.rooms.delete(room.id);
       return [];
     }
-    const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id: member.id } }));
+    const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id: member.id, ...(deliberate ? { gone: true as const } : {}) } }));
     if (wasHost) {
       room.hostId = room.members[0]!.id;
       effects.push(...this.broadcastRoom(room));
     }
     return effects;
+  }
+
+  /** Use up a departure, under every token that names it. */
+  private spend(token: string): void {
+    for (const t of this.departed.get(token)?.tokens ?? [token]) this.departed.delete(t);
   }
 
   setLocked(conn: ConnId, locked: boolean): Effect[] {
@@ -222,12 +263,17 @@ export class Rooms {
       .map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-state", id: entry.member.id, state } }));
   }
 
-  /** Relay WebRTC signaling only between members of the same room. */
-  signal(conn: ConnId, to: MemberId, data: SignalData): Effect[] {
+  /**
+   * Relay WebRTC signaling only between members of the same room. A signal naming an earlier session
+   * of the target (it reconnected) is dropped. Older clients name none; theirs are relayed as before,
+   * which leaves them the old race with a kept id until they reload.
+   */
+  signal(conn: ConnId, to: MemberId, data: SignalData, session?: string): Effect[] {
     const entry = this.byConn.get(conn);
     if (!entry) return [notJoined(conn)];
     const target = entry.room.members.find((m) => m.id === to);
     if (!target || target === entry.member) return [];
+    if (session !== undefined && session !== target.session) return [];
     return [{ kind: "send", to: target.conn, msg: { t: "signal", from: entry.member.id, data } }];
   }
 
@@ -267,7 +313,7 @@ export class Rooms {
 }
 
 function publicInfo(m: Member): MemberInfo {
-  return { id: m.id, name: m.name, state: m.state };
+  return { id: m.id, name: m.name, state: m.state, session: m.session };
 }
 
 function snapshot(room: Room): RoomInfo {

@@ -114,3 +114,9 @@ it("tells the receiver when the transfer channel can't be opened, and the receiv
   expect(t.download(member, meta)).toBeNull();
   expect(asks()).toHaveLength(2);
 });
+it("names the senders of downloads that aren't in the room", () => {
+  const {t} = setup();
+  expect(t.download(member, meta)).toBeNull();
+  expect(t.absentSenders(new Set([member]))).toEqual([]);
+  expect(t.absentSenders(new Set())).toEqual([member]);
+});

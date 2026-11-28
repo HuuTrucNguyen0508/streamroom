@@ -31,14 +31,14 @@ export class SignalingSession {
     }
     switch (msg.t) {
       case "join": {
-        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume);
+        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume, msg.keep === true);
         if (result.ok) return result.effects;
         return [...result.effects, { kind: "send", to: this.conn, msg: {
           t: "error", code: result.error,
           message: result.error === "full" ? "Every seat in this room is taken." : "The host locked this room.",
         } }];
       }
-      case "signal": return this.rooms.signal(this.conn, msg.to, msg.data);
+      case "signal": return this.rooms.signal(this.conn, msg.to, msg.data, msg.session);
       case "state": return this.rooms.updateState(this.conn, msg.state);
       case "lock": return this.rooms.setLocked(this.conn, msg.locked);
       case "chat": return this.rooms.chat(this.conn, msg.body);

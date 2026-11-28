@@ -125,6 +125,16 @@ export class PeerLink {
     return this.pc.connectionState;
   }
 
+  /** Fresh TURN credentials for later ICE gathering and restarts; the current path keeps running. */
+  setIceServers(iceServers: RTCIceServer[]): void {
+    if (this.closed) return;
+    try {
+      this.pc.setConfiguration({ ...this.pc.getConfiguration(), iceServers });
+    } catch (err) {
+      console.warn(`[${this.remoteId}] couldn't update ICE servers`, err);
+    }
+  }
+
   restartIce(): void {
     if (this.closed) return;
     this.iceRestarts++;

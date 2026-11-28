@@ -1,4 +1,4 @@
-import { DEFAULT_SEATS, PING_INTERVAL_MS, SILENT_DROP_MS, cleanName, isRoomId, newRoomId, parseSeats, randomId, type RoomId } from "../shared/protocol.ts";
+import { DEFAULT_SEATS, PING_INTERVAL_MS, SILENT_DROP_MS, cleanName, isDeliberateLeave, isRoomId, newRoomId, parseSeats, randomId, type RoomId } from "../shared/protocol.ts";
 import { Rooms, type Effect } from "../server/rooms.ts";
 import { SignalingSession, closeCode } from "../server/signaling.ts";
 import { cloudflareIce, type TurnSecrets } from "./turn.ts";
@@ -182,19 +182,19 @@ export class Room {
     this.sockets.set(conn, socket);
     this.lastHeard.set(conn, Date.now());
     this.sweeper ??= setInterval(() => this.sweep(), PING_INTERVAL_MS / 2);
-    const cleanup = () => {
+    const cleanup = (deliberate = false) => {
       if (this.sockets.get(conn) !== socket) return;
       this.sockets.delete(conn);
       this.forget(conn);
       this.ctx.waitUntil(this.touch());
-      this.apply(this.rooms.leave(conn));
+      this.apply(this.rooms.leave(conn, deliberate));
     };
     socket.addEventListener("message", (event) => {
       this.lastHeard.set(conn, Date.now());
       this.apply(session.receive(event.data));
     });
     this.closers.set(conn, () => { cleanup(); try { socket.close(4000, "silent"); } catch { /* Already gone. */ } });
-    socket.addEventListener("close", cleanup);
+    socket.addEventListener("close", (event) => cleanup(isDeliberateLeave(event.code, event.reason)));
     socket.addEventListener("error", () => { cleanup(); socket.close(1011, "socket error"); });
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -228,7 +228,8 @@ export class Room {
       if (effect.kind === "close") {
         this.sockets.delete(effect.to);
         this.forget(effect.to);
-        socket.close(closeCode(effect.reason), effect.reason);
+        // A half-open socket may refuse to close; the join that replaced it must still go out.
+        try { socket.close(closeCode(effect.reason), effect.reason); } catch { /* Already dead. */ }
         // Replaced connections were already removed by Rooms.join().
         this.apply(this.rooms.leave(effect.to));
       } else if (socket.readyState === WebSocket.OPEN) {

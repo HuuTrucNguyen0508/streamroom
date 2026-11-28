@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Call, retainFileCards, savedVolumes } from "../src/web/rtc/call.ts";
 import type { ChatEntry, ClientMessage, FileId, FileMeta, MemberId, RoomId } from "../src/shared/protocol.ts";
 import type { SignalingEvents } from "../src/web/rtc/signaling.ts";
@@ -348,4 +348,175 @@ it("drops a queued quality pick when its share was replaced meanwhile", async ()
   clearInterval(settle);
   expect(call.view.self.share).toMatchObject({ streamId: "s2", preset: "motion" });
   expect(second.applyConstraints).not.toHaveBeenCalled();
+});
+
+describe("a drop that keeps the member id", () => {
+  const pcStub = class { addEventListener() {} createDataChannel() { return { addEventListener() {} }; } close() {} getTransceivers() { return []; } getConfiguration() { return {}; } setConfiguration() {} };
+  const iceBody = { iceServers: [{ urls: ["turn:relay.example:3478"], username: "u", credential: "c" }], ttlSeconds: 60 };
+  const lastJoin = () => signal.sent.filter((m) => m.t === "join").at(-1) as Extract<ClientMessage, { t: "join" }>;
+
+  it("asks to keep the id only when reconnecting a live tab, and keeps offering files under it", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => iceBody })));
+    const call = new Call("AAAAAAAAAAAAAAAAAAAAAA" as RoomId, { relayOnly: false });
+    signal.events!.open();
+    await vi.waitFor(() => expect(lastJoin()).toBeDefined());
+    expect(lastJoin().keep).toBeUndefined();
+    signal.events!.message({t:"joined",you:member,resume:"token",chat:[],room:{hostId:member,locked:false,members:[]}});
+    call.shareFiles([new File(["hello"], "hello.txt")]);
+    expect(call.view.transfers.offered.size).toBe(1);
+    const card = (signal.sent.find((m) => m.t === "chat") as Extract<ClientMessage, { t: "chat" }>).body;
+    const entry = { seq: 1, from: member, name: "Sender", at: 1, body: card };
+    signal.events!.message({ t: "chat", entry });
+
+    signal.events!.drop();
+    signal.sent = [];
+    signal.events!.open();
+    await vi.waitFor(() => expect(lastJoin()?.keep).toBe(true));
+    signal.events!.message({t:"joined",you:member,resume:"token2",chat:[entry],room:{hostId:member,locked:false,members:[]}});
+    expect(call.view.transfers.offered.size).toBe(1);
+    // Back under a new id (the server couldn't keep it): the old cards can't be requested any more.
+    signal.events!.drop();
+    signal.events!.message({t:"joined",you:"sender0009" as MemberId,resume:"token3",chat:[],room:{hostId:member,locked:false,members:[]}});
+    expect(call.view.transfers.offered.size).toBe(0);
+  });
+
+  it("keeps a link from before the drop from signaling the friend's new link", () => {
+    vi.stubGlobal("RTCPeerConnection", pcStub);
+    const call = setup();
+    signal.events!.message({t:"member-joined",member:{ id: "friend0001" as MemberId, name: "Dana", state: { muted: false, hasMic: false, share: null } }});
+    const link = (call as unknown as { remotes: Map<string, { link: { events: { signal(d: object): void } } }> }).remotes.get("friend0001")!.link;
+    link.events.signal({ candidate: { candidate: "a" } });
+    expect(signal.sent.filter((m) => m.t === "signal")).toHaveLength(1);
+    signal.events!.drop();
+    link.events.signal({ candidate: { candidate: "b" } });
+    expect(signal.sent.filter((m) => m.t === "signal")).toHaveLength(1);
+  });
+
+  it("addresses signals to the friend's current session", () => {
+    vi.stubGlobal("RTCPeerConnection", pcStub);
+    const call = setup();
+    signal.events!.message({t:"member-joined",member:{ id: "friend0001" as MemberId, name: "Dana", state: { muted: false, hasMic: false, share: null }, session: "session0001" }});
+    const link = (call as unknown as { remotes: Map<string, { link: { events: { signal(d: object): void } } }> }).remotes.get("friend0001")!.link;
+    link.events.signal({ candidate: { candidate: "a" } });
+    expect(signal.sent.filter((m) => m.t === "signal").at(-1)).toMatchObject({ to: "friend0001", session: "session0001" });
+  });
+
+  it("fails a friend's downloads only if they stay away", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("RTCPeerConnection", pcStub);
+    const call = setup();
+    const gone = vi.spyOn((call as unknown as { transfers: { memberGone(id: string): void } }).transfers, "memberGone");
+    const dana = { id: "friend0001" as MemberId, name: "Dana", state: { muted: false, hasMic: false, share: null } };
+    signal.events!.message({t:"member-joined",member:dana});
+    signal.events!.message({t:"member-left",id:dana.id});
+    await vi.advanceTimersByTimeAsync(5_000);
+    signal.events!.message({t:"member-joined",member:dana});
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(gone).not.toHaveBeenCalled();
+    signal.events!.message({t:"member-left",id:dana.id});
+    await vi.advanceTimersByTimeAsync(30_500);
+    expect(gone).toHaveBeenCalledWith(dana.id);
+    gone.mockClear();
+    // We drop too, and find Dana back in our own `joined`: no member-joined, but she's here.
+    signal.events!.message({t:"member-joined",member:dana});
+    signal.events!.message({t:"member-left",id:dana.id});
+    signal.events!.drop();
+    signal.events!.message({t:"joined",you:member,resume:"token2",chat:[],room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }, dana]}});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gone).not.toHaveBeenCalled();
+    // We come back first, while Dana is still away: she gets the same grace, not an instant failure.
+    signal.events!.message({t:"member-joined",member:dana});
+    const transfers = (call as unknown as { transfers: { absentSenders(m: ReadonlySet<string>): string[] } }).transfers;
+    const absent = vi.spyOn(transfers, "absentSenders").mockReturnValue([dana.id]);
+    signal.events!.drop();
+    signal.events!.message({t:"joined",you:member,resume:"token3",chat:[],room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }]}});
+    absent.mockRestore();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(gone).not.toHaveBeenCalled();
+    signal.events!.message({t:"member-joined",member:dana}); // and she's back
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gone).not.toHaveBeenCalled();
+    // A friend who pressed Leave isn't coming back: their downloads fail at once.
+    signal.events!.message({t:"member-left",id:dana.id,gone:true});
+    expect(gone).toHaveBeenCalledWith(dana.id);
+  });
+
+  it("keeps good TURN credentials when a refresh comes back with STUN only, and asks again", async () => {
+    vi.useFakeTimers();
+    const stunOnly = { iceServers: [{ urls: ["stun:stun.example:3478"] }], ttlSeconds: null };
+    const replies = [iceBody, stunOnly, iceBody];
+    const fetchIce = vi.fn(async () => ({ ok: true, json: async () => replies.shift() }));
+    vi.stubGlobal("fetch", fetchIce);
+    const call = setup();
+    const servers = () => (call as unknown as { iceServers: RTCIceServer[] }).iceServers;
+    signal.events!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(servers()).toEqual(iceBody.iceServers);
+    await vi.advanceTimersByTimeAsync(45_000); // the refresh: STUN only
+    expect(fetchIce).toHaveBeenCalledTimes(2);
+    expect(servers()).toEqual(iceBody.iceServers);
+    await vi.advanceTimersByTimeAsync(60_000); // the retry
+    expect(fetchIce).toHaveBeenCalledTimes(3);
+    expect(servers()).toEqual(iceBody.iceServers);
+  });
+
+  it("keeps asking for relay credentials after they expire during an outage", async () => {
+    vi.useFakeTimers();
+    const stunOnly = { iceServers: [{ urls: ["stun:stun.example:3478"] }], ttlSeconds: null };
+    const replies: unknown[] = [iceBody];
+    const fetchIce = vi.fn(async () => ({ ok: true, json: async () => replies.shift() ?? stunOnly }));
+    vi.stubGlobal("fetch", fetchIce);
+    const call = setup();
+    const servers = () => (call as unknown as { iceServers: RTCIceServer[] }).iceServers;
+    signal.events!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(45_000 + 60_000 * 2); // refresh, then retries past expiry at 60 s
+    expect(servers()).toEqual(stunOnly.iceServers);
+    const calls = fetchIce.mock.calls.length;
+    replies.push(iceBody); // TURN is back
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetchIce.mock.calls.length).toBe(calls + 1);
+    expect(servers()).toEqual(iceBody.iceServers);
+  });
+
+  it("runs one refresh schedule even when two fetches overlap", async () => {
+    vi.useFakeTimers();
+    const fetchIce = vi.fn(async () => ({ ok: true, json: async () => iceBody }));
+    vi.stubGlobal("fetch", fetchIce);
+    const call = setup();
+    signal.events!.open();
+    signal.events!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchIce).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(45_500);
+    expect(fetchIce).toHaveBeenCalledTimes(3);
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+    call.leave();
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect(fetchIce).toHaveBeenCalledTimes(3);
+  });
+
+  it("refreshes TURN credentials before they expire and hands them to live links", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("RTCPeerConnection", pcStub);
+    const fetchIce = vi.fn(async () => ({ ok: true, json: async () => iceBody }));
+    vi.stubGlobal("fetch", fetchIce);
+    const call = setup();
+    signal.events!.message({t:"member-joined",member:{ id: "friend0001" as MemberId, name: "Dana", state: { muted: false, hasMic: false, share: null } }});
+    const link = (call as unknown as { remotes: Map<string, { link: { setIceServers(s: RTCIceServer[]): void } }> }).remotes.get("friend0001")!.link;
+    const pushed = vi.spyOn(link, "setIceServers");
+    signal.events!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchIce).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(44_000);
+    expect(fetchIce).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(fetchIce).toHaveBeenCalledTimes(2);
+    expect(pushed).toHaveBeenLastCalledWith(iceBody.iceServers);
+    // Leaving stops the refresh.
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {} } });
+    call.leave();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(fetchIce).toHaveBeenCalledTimes(2);
+  });
 });
