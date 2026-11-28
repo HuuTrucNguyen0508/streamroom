@@ -286,7 +286,8 @@ const server = Bun.serve<SocketData>({
 console.log(`streamroom listening on http://${HOST}:${PORT} (static: ${PUBLIC_DIR}, turn: ${TURN_SECRET ? "on" : "off"}, permanent rooms: ${invites.permanent().length} in ${ROOMS_FILE})`);
 
 function shutdown(): void {
-  for (const ws of sockets.values()) ws.close(1001, "server restarting");
+  // 1012 (service restart), not 1001: friends shouldn't read a restart as everyone leaving on purpose.
+  for (const ws of sockets.values()) ws.close(1012, "server restarting");
   void server.stop().then(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();
 }

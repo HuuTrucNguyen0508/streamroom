@@ -146,6 +146,7 @@ export class Rooms {
     let bucket: Pick<Member, "chatTokens" | "chatRefilledAt"> | undefined;
     let keptId: MemberId | undefined;
     let replacedResume: string | null = null;
+    let spendOnJoin: string | null = null;
 
     if (resume !== null && room) {
       const stale = room.members.find((m) => m.resume === resume || m.previousResume === resume);
@@ -175,7 +176,8 @@ export class Rooms {
         if (keep && sameRoom) keptId = gone.id;
         // If the `joined` for this rejoin is lost, the client retries with the same token.
         replacedResume = resume;
-        this.spend(resume);
+        // Spent only once the join gets in: a full room mustn't cost the friend their place.
+        spendOnJoin = resume;
       }
     }
 
@@ -186,6 +188,7 @@ export class Rooms {
       room = { id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9) };
       this.rooms.set(roomId, room);
     }
+    if (spendOnJoin !== null) this.spend(spendOnJoin);
 
     const id = keptId !== undefined && !room.members.some((m) => m.id === keptId) ? keptId : (this.makeId(9) as MemberId);
     const member: Member = {

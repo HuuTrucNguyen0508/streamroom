@@ -414,3 +414,16 @@ describe("departures and new rooms at the same invite", () => {
     expect(rooms.info(ROOM)!.members).toHaveLength(2);
   });
 });
+
+it("keeps a departure for later when the room is full right now", () => {
+  const now = { t: 0 };
+  let n = 0;
+  const rooms = new Rooms({ now: () => now.t, makeId: (bytes) => `id${String(++n).padStart(bytes, "0")}`, capacityOf: () => 2 });
+  const a = joinOk(rooms, "a");
+  joinOk(rooms, "b");
+  rooms.leave("a");
+  joinOk(rooms, "c"); // takes the seat
+  expect(rooms.join("a2", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: false, error: "full" });
+  rooms.leave("c"); // the seat frees up within the grace
+  expect(rooms.join("a3", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: true, memberId: a.memberId });
+});
