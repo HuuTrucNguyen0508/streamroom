@@ -167,10 +167,14 @@ export class Rooms {
     if (resume !== null && !mayPassLock) {
       const gone = this.departed.get(resume);
       if (gone && gone.roomId === roomId) {
-        mayPassLock = true;
+        // Only back into the same room: one that emptied and started again at this invite is new,
+        // so its lock holds and its chat seqs and member ids start over.
+        const sameRoom = room !== undefined && room.instance === gone.instance;
+        mayPassLock = sameRoom;
         bucket = gone;
-        // Only into the same room: one that emptied meanwhile starts over, chat seqs included.
-        if (keep && room && room.instance === gone.instance) keptId = gone.id;
+        if (keep && sameRoom) keptId = gone.id;
+        // If the `joined` for this rejoin is lost, the client retries with the same token.
+        replacedResume = resume;
         this.spend(resume);
       }
     }

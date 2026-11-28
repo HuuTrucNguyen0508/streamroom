@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isDeliberateLeave,
   MAX_CHAT_TEXT,
   MAX_FILE_BYTES,
   MAX_FILE_NAME,
@@ -176,5 +177,15 @@ describe("kept ids and sessions", () => {
     const sig = (session: unknown) => parseClientMessage(JSON.stringify({ t: "signal", to: "member0001", data: { candidate: { candidate: "x" } }, session }));
     expect(sig("session0001")).toMatchObject({ session: "session0001" });
     expect(sig("../bad")).not.toHaveProperty("session");
+  });
+});
+
+describe("isDeliberateLeave", () => {
+  it("is Leave (1000/bye) or a closed or reloaded tab (1001), never a drop", () => {
+    expect(isDeliberateLeave(1000, "bye")).toBe(true);
+    expect(isDeliberateLeave(1001, "")).toBe(true);
+    expect(isDeliberateLeave(1006, "")).toBe(false);
+    expect(isDeliberateLeave(1000, "")).toBe(false);
+    expect(isDeliberateLeave(4000, "replaced")).toBe(false);
   });
 });

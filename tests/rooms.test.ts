@@ -289,10 +289,12 @@ describe("keeping a member id across a drop", () => {
     const back = rooms.join("a2", ROOM, "A", state, a.joined.resume, true);
     expect(back).toMatchObject({ ok: true, memberId: a.memberId });
     expect(sent(back.effects, "b")).toContainEqual({ t: "member-joined", member: { id: a.memberId, name: "A", state, session: expect.any(String) } });
-    // The token was used up: it can't seat a second copy of that id.
-    rooms.leave("a2");
+    // The old token can only take that same place again (a retry after a lost `joined`): never a
+    // second copy of the member beside it.
     const again = rooms.join("a3", ROOM, "A", state, a.joined.resume, true);
-    expect(again.ok && again.memberId).not.toBe(a.memberId);
+    expect(again).toMatchObject({ ok: true, memberId: a.memberId });
+    expect(again.effects).toContainEqual({ kind: "close", to: "a2", reason: "replaced" });
+    expect(rooms.info(ROOM)!.members.filter((m) => m.id === a.memberId)).toHaveLength(1);
   });
 
   it("gives a new id without keep (a reload), after the grace, or when the room emptied meanwhile", () => {
@@ -387,5 +389,28 @@ describe("leaving on purpose", () => {
     const c = joinOk(rooms, "c");
     expect(sent(rooms.leave("a", true), "b")).toContainEqual({ t: "member-left", id: a.memberId, gone: true });
     expect(sent(rooms.leave("c"), "b")).toContainEqual({ t: "member-left", id: c.memberId });
+  });
+});
+
+describe("departures and new rooms at the same invite", () => {
+  it("doesn't let a departed member past the lock of a room started again at the invite", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    rooms.leave("a"); // the room empties
+    joinOk(rooms, "b"); // someone starts it again
+    rooms.setLocked("b", true);
+    expect(rooms.join("a2", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: false, error: "locked" });
+  });
+
+  it("lets a retry after a lost joined back in through the lock, on the dropped path too", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    rooms.setLocked("a", true);
+    rooms.leave("a"); // a's socket closed
+    expect(rooms.join("a2", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: true, memberId: a.memberId });
+    // That joined never arrived; the client retries with the token it still has.
+    expect(rooms.join("a3", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: true, memberId: a.memberId });
+    expect(rooms.info(ROOM)!.members).toHaveLength(2);
   });
 });

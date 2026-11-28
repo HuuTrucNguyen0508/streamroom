@@ -51,9 +51,13 @@ export function roomIdFromInvite(text: string): RoomId | null {
   return isRoomId(code) ? code : null;
 }
 
-/** How a client closes its socket when the person leaves on purpose (see Signaling.close). */
+/**
+ * The person isn't coming straight back: they pressed Leave (Signaling.close sends 1000/"bye"), or
+ * closed or reloaded the tab (the browser sends 1001, going away), which takes their files with it.
+ * A dropped connection sends neither.
+ */
 export function isDeliberateLeave(code: number, reason: string): boolean {
-  return code === 1000 && reason === "bye";
+  return (code === 1000 && reason === "bye") || code === 1001;
 }
 
 export function isMemberId(value: unknown): value is MemberId {
