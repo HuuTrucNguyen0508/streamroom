@@ -2,8 +2,10 @@
 // sees it) and level meters for speaking indicators.
 
 export interface Meter {
-  /** 0..1, roughly perceptual (-60 dBFS .. 0 dBFS). */
+  /** 0..1, roughly perceptual (-60 dBFS .. 0 dBFS), smoothed for a per-frame speaking ring. */
   level(): number;
+  /** The same scale without smoothing: what the mic hears right now. */
+  instant(): number;
   dispose(): void;
 }
 
@@ -29,13 +31,17 @@ export class AudioEngine {
     source.connect(analyser);
     const buf = new Float32Array(analyser.fftSize);
     let smoothed = 0;
+    const instant = () => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (const v of buf) sum += v * v;
+      const db = 20 * Math.log10(Math.sqrt(sum / buf.length) || 1e-8);
+      return Math.min(1, Math.max(0, (db + 60) / 60));
+    };
     return {
+      instant,
       level() {
-        analyser.getFloatTimeDomainData(buf);
-        let sum = 0;
-        for (const v of buf) sum += v * v;
-        const db = 20 * Math.log10(Math.sqrt(sum / buf.length) || 1e-8);
-        const target = Math.min(1, Math.max(0, (db + 60) / 60));
+        const target = instant();
         // Fast attack, slow release reads as "speaking" without flicker.
         smoothed = target > smoothed ? target : smoothed * 0.88 + target * 0.12;
         return smoothed;

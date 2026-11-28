@@ -16,16 +16,43 @@ export function micConstraints(deviceId: string | null, raw: boolean): MediaTrac
   };
 }
 
-export async function getMic(deviceId: string | null): Promise<MediaStream> {
+/** With `fallback`, a chosen mic that's gone or busy gives way to the default one. */
+export async function getMic(deviceId: string | null, { fallback = true }: { fallback?: boolean } = {}): Promise<MediaStream> {
   try {
     return await navigator.mediaDevices.getUserMedia({ audio: micConstraints(deviceId, false), video: false });
   } catch (err) {
-    // The remembered device may be gone; fall back to the default one.
-    if (deviceId && err instanceof DOMException && err.name === "OverconstrainedError") {
+    if (fallback && deviceId && err instanceof DOMException && ["OverconstrainedError", "NotFoundError", "NotReadableError"].includes(err.name)) {
       return navigator.mediaDevices.getUserMedia({ audio: micConstraints(null, false), video: false });
     }
     throw err;
   }
+}
+
+const MIC_KEY = "streamroom:mic";
+
+/** The microphone last picked by name. Its id can change between visits, so its label is kept too. */
+export interface SavedMic {
+  id: string;
+  label: string;
+}
+
+export function savedMic(): SavedMic | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(MIC_KEY) ?? "null") as Partial<SavedMic> | null;
+    return typeof saved?.id === "string" && saved.id !== "" ? { id: saved.id, label: typeof saved.label === "string" ? saved.label : "" } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveMic(mic: SavedMic): void {
+  try { localStorage.setItem(MIC_KEY, JSON.stringify(mic)); } catch { /* Storage is optional. */ }
+}
+
+/** The saved mic among these devices: by id, or by label when the browser has given it a new id. */
+export function findSavedMic(devices: Pick<MediaDeviceInfo, "deviceId" | "label">[], saved: SavedMic | null): string | null {
+  if (!saved) return null;
+  return (devices.find((d) => d.deviceId === saved.id) ?? devices.find((d) => saved.label !== "" && d.label === saved.label))?.deviceId ?? null;
 }
 
 export async function listMics(): Promise<MediaDeviceInfo[]> {

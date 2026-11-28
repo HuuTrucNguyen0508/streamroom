@@ -21,7 +21,8 @@ import {
 import { AudioEngine, type Meter } from "./audio.ts";
 import { Voice } from "./denoise.ts";
 import { Cues } from "./cues.ts";
-import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, speakerBehindReplayer } from "./media.ts";
+import { MutedTalk, TALK_SAMPLE_MS } from "./talk.ts";
+import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, saveMic, speakerBehindReplayer } from "./media.ts";
 import { PeerLink } from "./peer.ts";
 import { AUDIO_MAX_BITRATE, PRESETS } from "./presets.ts";
 import { Signaling } from "./signaling.ts";
@@ -45,6 +46,10 @@ export interface RemoteView {
   shareVolume: number;
   screen: MediaStream | null;
 }
+
+/** After two recoveries this close together, a third drop stops recovering: the device keeps dropping. */
+const MIC_FLAP_MS = 10_000;
+const MIC_GONE = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
 
 export interface CallView {
   phase: Phase;
@@ -72,6 +77,8 @@ export interface CallView {
   members: RemoteView[];
   relayOnly: boolean;
   notice: string | null;
+  /** You've been talking while muted; shown once per mute. */
+  mutedTalking: boolean;
   /** Oldest first. Replaced by the room's history on every (re)join. */
   chat: ChatEntry[];
   unread: number;
@@ -160,6 +167,16 @@ export class Call {
   /** Mic switches run one at a time, in the order picked, so the last pick is the one that stays. */
   private micQueue: Promise<unknown> = Promise.resolve();
   private micMeter: Meter | null = null;
+  /** Hears your mic even while you're muted, only to notice you talking on mute. */
+  private talkMeter: Meter | null = null;
+  private readonly mutedTalk = new MutedTalk();
+  private talkTimer: ReturnType<typeof setInterval> | null = null;
+  private talkHide: ReturnType<typeof setTimeout> | null = null;
+  /** The nudge already showed during this mute. */
+  private talkNudged = false;
+  private mutedTalking = false;
+  /** When recent unplug recoveries succeeded. */
+  private micRecoveries: number[] = [];
   private screen: MediaStream | null = null;
   private browserAudio: MediaStreamTrack | null = null;
   private audioSource = savedAudioSource();
@@ -270,6 +287,7 @@ export class Call {
       callInDisplayAudio: this.callInDisplayAudio,
       relayOnly: this.options.relayOnly,
       notice: this.notice,
+      mutedTalking: this.mutedTalking,
       chat: this.chat,
       unread: this.unread,
       ownIds: this.ownIds,
@@ -615,13 +633,87 @@ export class Call {
     if (this.voice !== voice) this.voice?.dispose();
     this.micMeter?.dispose();
     this.micMeter = null;
+    this.talkMeter?.dispose();
+    this.talkMeter = null;
     this.voice = voice;
     this.mic = voice?.stream ?? null;
-    if (!voice) return;
+    if (!voice) return this.watchMutedTalk();
     for (const t of voice.stream.getAudioTracks()) t.enabled = !this.state.muted;
     // Metered after the filter, so a click doesn't light the speaking ring either.
     if (voice.stream.getAudioTracks().length > 0) this.micMeter = this.audio.meter(voice.stream);
+    if (voice.monitor.getAudioTracks().length > 0) this.talkMeter = this.audio.meter(voice.monitor);
+    voice.watchEnded(() => this.micEnded(voice));
     this.applyNoiseFilter(voice);
+    this.watchMutedTalk();
+  }
+
+  /**
+   * Listen for talking only while muted on purpose (not deafened, which is a choice to be away), and
+   * only until the nudge has shown once. Any change of mute starts it over.
+   */
+  private watchMutedTalk(): void {
+    const watch = this.state.muted && this.state.deafened !== true && this.state.hasMic && this.talkMeter !== null && !this.closed;
+    if (watch) {
+      if (this.talkTimer || this.talkNudged) return;
+      this.talkTimer = setInterval(() => {
+        // A hidden tab can't show the nudge, so it isn't spent there.
+        if (typeof document !== "undefined" && document.hidden) return this.mutedTalk.reset();
+        if (!this.mutedTalk.sample(this.talkMeter?.instant() ?? 0)) return;
+        this.stopTalkTimer();
+        this.talkNudged = true;
+        this.mutedTalking = true;
+        this.talkHide = setTimeout(() => { this.talkHide = null; this.mutedTalking = false; this.emit(); }, 6000);
+        this.emit();
+      }, TALK_SAMPLE_MS);
+      return;
+    }
+    this.stopTalkTimer();
+    this.talkNudged = false;
+    if (this.talkHide) clearTimeout(this.talkHide);
+    this.talkHide = null;
+    this.mutedTalking = false;
+  }
+
+  private stopTalkTimer(): void {
+    if (this.talkTimer) clearInterval(this.talkTimer);
+    this.talkTimer = null;
+    this.mutedTalk.reset();
+  }
+
+  /** The mic went away mid-call (unplugged, or turned off in the system): move to another one if there is one. */
+  private micEnded(voice: Voice): void {
+    // Checked when its turn in the queue comes: a mic picked meanwhile has already replaced this one.
+    const current = () => voice === this.voice && !this.closed;
+    const still = () => {
+      if (!current()) return false;
+      // A device that keeps dropping (a flaky USB or Bluetooth link) would make this loop: stop and let you choose.
+      // Two quick ones are allowed; a Bluetooth headset often reconnects once right after it's picked up.
+      const now = Date.now();
+      this.micRecoveries = this.micRecoveries.filter((at) => now - at < MIC_FLAP_MS);
+      if (this.micRecoveries.length >= 2) throw new Error("The microphone keeps dropping");
+      return true;
+    };
+    // The default device; the saved choice stays, so plugging it back in and picking it again is one click.
+    this.replaceMic(null, { still })
+      .then((applied) => {
+        if (!applied || this.closed) return;
+        this.micRecoveries.push(Date.now());
+        const label = this.voice?.label;
+        this.notice = label ? `Your microphone disconnected. Switched to ${label}.` : "Your microphone disconnected. Switched to another microphone.";
+        this.emit();
+      })
+      .catch(() => {
+        if (!current()) return;
+        // Keep it in place, so Turn on mic swaps a new one in without renegotiating; only its processing and meters stop.
+        voice.dispose();
+        this.micMeter?.dispose();
+        this.micMeter = null;
+        this.talkMeter?.dispose();
+        this.talkMeter = null;
+        this.state = { ...this.state, hasMic: false };
+        this.notice = MIC_GONE;
+        this.broadcastState();
+      });
   }
 
   private applyNoiseFilter(voice: Voice): void {
@@ -642,6 +734,7 @@ export class Call {
 
   private broadcastState(): void {
     this.sig.send({ t: "state", state: this.state });
+    this.watchMutedTalk();
     this.emit();
   }
 
@@ -664,18 +757,21 @@ export class Call {
     this.broadcastState();
   }
 
-  /** Swap the microphone device without renegotiating. */
-  private replaceMic(deviceId: string | null): Promise<void> {
-    const run = this.micQueue.then(() => this.replaceMicNow(deviceId));
+  /**
+   * Swap the microphone device without renegotiating. Resolves true once the new mic is in use; false if
+   * it was skipped (left the room, or `still()` said no). `exact` refuses the default mic as a stand-in.
+   */
+  private replaceMic(deviceId: string | null, { still = () => true, exact = false }: { still?: () => boolean; exact?: boolean } = {}): Promise<boolean> {
+    const run = this.micQueue.then(() => (still() ? this.replaceMicNow(deviceId, exact) : false));
     this.micQueue = run.catch(() => undefined);
     return run;
   }
 
-  private async replaceMicNow(deviceId: string | null): Promise<void> {
-    if (this.closed) return;
-    const raw = await getMic(deviceId);
+  private async replaceMicNow(deviceId: string | null, exact: boolean): Promise<boolean> {
+    if (this.closed) return false;
+    const raw = await getMic(deviceId, { fallback: !exact });
     // Left the room while this mic opened.
-    if (this.closed) return this.stopTracks(raw);
+    if (this.closed) { this.stopTracks(raw); return false; }
     const picked = raw.getAudioTracks()[0]?.getSettings().deviceId;
     const next = new Voice(raw);
     const track = next.stream.getAudioTracks()[0] ?? null;
@@ -691,20 +787,30 @@ export class Call {
         next.dispose();
         throw err;
       }
-      if (this.closed) return next.dispose();
+      if (this.closed) { next.dispose(); return false; }
       this.setVoice(next);
+      // A friend who connected during the swap was handed the old mic, which setVoice just stopped.
+      for (const s of this.senders.values()) {
+        if (s.mic && s.mic.sender.track !== track) void s.mic.sender.replaceTrack(track).catch(() => undefined);
+      }
     }
     this.micDeviceId = picked ?? deviceId;
     this.state = { ...this.state, hasMic: true };
+    if (this.notice === MIC_GONE) this.notice = null;
     this.broadcastState();
+    return true;
   }
 
-  switchMic(deviceId: string): Promise<void> {
-    return this.replaceMic(deviceId);
+  /** A mic picked by name is remembered for the next call. A busy or missing one fails rather than standing in the default. */
+  async switchMic(deviceId: string): Promise<void> {
+    if (!(await this.replaceMic(deviceId, { exact: true }))) return;
+    // A mic you chose starts a fresh count of drops.
+    this.micRecoveries = [];
+    if (this.micDeviceId) saveMic({ id: this.micDeviceId, label: this.voice?.label ?? "" });
   }
 
-  enableMic(): Promise<void> {
-    return this.replaceMic(this.micDeviceId);
+  async enableMic(): Promise<void> {
+    if (await this.replaceMic(this.micDeviceId)) this.micRecoveries = [];
   }
 
   async setSpeaker(deviceId: string): Promise<void> {
