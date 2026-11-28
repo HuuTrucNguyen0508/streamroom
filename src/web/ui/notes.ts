@@ -31,7 +31,8 @@ export function strainNote(strain: ShareStrainView, preset: PresetId): string {
   const who = strain.everyone && strain.names.length > 1 ? "Your friends" : listNames(strain.names);
   const one = strain.names.length === 1;
   const label = PRESETS[preset].label;
-  const cause = strain.reason === "cpu" ? `This computer can't encode ${label} fast enough.` : `The connection can't keep up with ${label}.`;
+  // "bandwidth" covers a slow connection and the preset's own bitrate cap alike, so don't blame either.
+  const cause = strain.reason === "cpu" ? `this computer can't encode ${label} fast enough` : `${label} needs more than can be sent right now`;
   const help = strain.lower ? "" : strain.reason === "cpu" ? " Closing other heavy apps can help." : " Sharing a smaller window can help.";
-  return `${who} ${one ? "gets" : "get"} your share at lower quality. ${cause}${help}`;
+  return `${who} ${one ? "gets" : "get"} your share at lower quality, because ${cause}.${help}`;
 }

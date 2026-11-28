@@ -198,7 +198,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const guardLeave = sendingTo.names.length > 0;
   useEffect(() => {
     if (!guardLeave) { setMenu((m) => (m === "leave" ? null : m)); return; }
-    const guard = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    // returnValue for browsers that predate preventDefault() here.
+    const guard = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = "leave"; };
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
   }, [guardLeave]);
@@ -327,6 +328,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       <div class="announcer sr-only" data-testid="announcer">
         <div role="status">{toast}</div>
         <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!document.fullscreenElement) : null}</div>
+        <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, view.self.share.preset) : null}</div>
       </div>
       <header class="rail">
         <div class="rail-left">
@@ -534,11 +536,13 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               </span>
             )}
           </button>
-          <div class="menu-anchor">
+          <div class="menu-anchor leave-anchor">
             <button
               ref={leaveRef}
               class="btn btn-dock btn-leave"
               data-testid="leave"
+              aria-label="Leave"
+              aria-haspopup={guardLeave ? "dialog" : undefined}
               aria-expanded={guardLeave ? menu === "leave" : undefined}
               onClick={() => { if (!guardLeave) call.leave(); else setMenu(menu === "leave" ? null : "leave"); }}
             >
@@ -549,8 +553,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               <div class="menu leave-confirm" role="dialog" aria-labelledby="leave-confirm-text" data-testid="leave-confirm">
                 <p id="leave-confirm-text" class="leave-confirm-text">{leaveNote(sendingTo)}</p>
                 <div class="leave-confirm-actions">
-                  <button ref={stayRef} class="btn btn-ghost btn-sm" data-testid="leave-stay" onClick={() => setMenu(null)}>Stay</button>
-                  <button class="btn btn-leave btn-sm" data-testid="leave-anyway" onClick={() => call.leave()}>Leave anyway</button>
+                  <button ref={stayRef} class="btn btn-ghost" data-testid="leave-stay" onClick={() => setMenu(null)}>Stay</button>
+                  <button class="btn btn-leave" data-testid="leave-anyway" onClick={() => call.leave()}>Leave anyway</button>
                 </div>
               </div>
             )}
@@ -932,18 +936,22 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
   const callCaptured = sharingSystemAudio && view.callInDisplayAudio && !replayer && playingOn === speakers.defaultLabel;
   const strain = view.shareStrain;
   const preset = view.self.share?.preset;
+  // The note goes away under the button just pressed; hand focus to the quality menu's button.
+  const keepFocus = () => document.querySelector<HTMLElement>('[data-testid="share-quality"]')?.focus();
   return <section class="share-audio" aria-label="Screen share audio">
     {strain && preset && (
       <div class="share-strain" data-testid="share-strain">
-        <p class="share-audio-warning" role="status">{strainNote(strain, preset)}</p>
+        {/* Read out by the announcer: a region mounted with its text often isn't. */}
+        <p class="share-audio-warning">{strainNote(strain, preset)}</p>
         <div class="share-strain-actions">
           {strain.lower && (
             <button class="btn btn-primary btn-sm" data-testid="share-strain-lower" disabled={busy} onClick={() => {
               const lower = strain.lower!;
+              keepFocus();
               setBusy(true); void call.setSharePreset(lower).catch(() => onError("Couldn't change the quality. Stop sharing and share again to pick another.")).finally(() => setBusy(false));
             }}>Switch to {PRESETS[strain.lower].label}</button>
           )}
-          <button class="btn btn-ghost btn-sm" onClick={() => call.dismissStrain()}>Dismiss</button>
+          <button class="btn btn-ghost btn-sm" aria-label="Dismiss the quality warning" data-testid="share-strain-dismiss" onClick={() => { keepFocus(); call.dismissStrain(); }}>Dismiss</button>
         </div>
       </div>
     )}

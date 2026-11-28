@@ -270,9 +270,13 @@ test("files: cancel stops a download, and a sender leaving fails one in progress
   await card(ben, "archive.bin").getByRole("button", { name: "Download" }).click();
   await expect.poll(() => receivedOf(ben, "archive.bin"), { intervals: [50] }).toBeGreaterThan(0);
   await expect(card(ada, "archive.bin")).toContainText("Ben");
+  // Closing the tab asks first while Ben downloads, and stops asking once he cancels.
+  const guarded = () => ada.page.evaluate(() => { const e = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; });
+  expect(await guarded()).toBe(true);
   await card(ben, "archive.bin").getByRole("button", { name: "Cancel" }).click();
   await expect(card(ben, "archive.bin")).toHaveAttribute("data-state", "available");
   await expect(card(ada, "archive.bin")).toContainText("Shared from this tab");
+  await expect.poll(guarded).toBe(false);
   const activity = () => ada.page.evaluate(() => ({...(window as unknown as {__streamroom: {transfers: {activity: {reads: number; sends: number}}}}).__streamroom.transfers.activity}));
   await ada.page.waitForTimeout(100);
   const stopped = await activity();

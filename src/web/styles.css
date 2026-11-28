@@ -1045,6 +1045,8 @@ select.input {
 
 .dock {
   grid-area: dock;
+  /* The leave check is placed against the dock on phones. */
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
@@ -1413,6 +1415,17 @@ select.input {
 
   .dock {
     gap: 0.5rem 0.75rem;
+  }
+
+  /* The dock wraps here, so Leave can sit mid-row: span the check across the dock instead. */
+  .leave-anchor {
+    position: static;
+  }
+
+  .menu.leave-confirm {
+    left: 1rem;
+    right: 1rem;
+    width: auto;
   }
 
   .seat {
