@@ -27,8 +27,9 @@ const modelBinary = (): Promise<ArrayBuffer> => {
 export class Voice {
   readonly stream: MediaStream;
   readonly monitor: MediaStream;
-  /** Called once if the microphone goes away on its own (unplugged, or turned off in the system). */
-  onEnded: (() => void) | null = null;
+  private onEnded: (() => void) | null = null;
+  /** The microphone went away before anyone was listening for it. */
+  private endedEarly = false;
   private readonly graph: { ctx: AudioContext; source: MediaStreamAudioSourceNode; out: MediaStreamAudioDestinationNode; monitor: MediaStreamAudioDestinationNode } | null;
   private filter: GtcrnWorkletNode | null = null;
   private loading: Promise<GtcrnWorkletNode> | null = null;
@@ -66,9 +67,21 @@ export class Voice {
     const ended = () => {
       if (this.disposed) return;
       for (const t of raw.getAudioTracks()) t.removeEventListener("ended", ended);
-      this.onEnded?.();
+      if (this.onEnded) this.onEnded();
+      else this.endedEarly = true;
     };
     for (const t of raw.getAudioTracks()) t.addEventListener("ended", ended);
+    // Unplugged before the call took it (in the lobby, say): no event will come.
+    if (raw.getAudioTracks().some((t) => t.readyState === "ended")) this.endedEarly = true;
+  }
+
+  /** Call `then` once if the microphone goes away on its own (unplugged, or turned off in the system), even if it already has. */
+  watchEnded(then: () => void): void {
+    this.onEnded = then;
+    if (this.endedEarly) {
+      this.endedEarly = false;
+      queueMicrotask(() => { if (!this.disposed) then(); });
+    }
   }
 
   /** The microphone's name, when the browser gives one. */

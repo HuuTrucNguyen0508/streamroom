@@ -20,8 +20,8 @@ export async function getMic(deviceId: string | null): Promise<MediaStream> {
   try {
     return await navigator.mediaDevices.getUserMedia({ audio: micConstraints(deviceId, false), video: false });
   } catch (err) {
-    // The remembered device may be gone; fall back to the default one.
-    if (deviceId && err instanceof DOMException && err.name === "OverconstrainedError") {
+    // The remembered device may be gone or busy; fall back to the default one.
+    if (deviceId && err instanceof DOMException && ["OverconstrainedError", "NotFoundError", "NotReadableError"].includes(err.name)) {
       return navigator.mediaDevices.getUserMedia({ audio: micConstraints(null, false), video: false });
     }
     throw err;

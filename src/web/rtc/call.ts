@@ -636,7 +636,7 @@ export class Call {
     // Metered after the filter, so a click doesn't light the speaking ring either.
     if (voice.stream.getAudioTracks().length > 0) this.micMeter = this.audio.meter(voice.stream);
     if (voice.monitor.getAudioTracks().length > 0) this.talkMeter = this.audio.meter(voice.monitor);
-    voice.onEnded = () => this.micEnded(voice);
+    voice.watchEnded(() => this.micEnded(voice));
     this.applyNoiseFilter(voice);
     this.watchMutedTalk();
   }
@@ -650,7 +650,9 @@ export class Call {
     if (watch) {
       if (this.talkTimer || this.talkNudged) return;
       this.talkTimer = setInterval(() => {
-        if (!this.mutedTalk.sample(this.talkMeter?.level() ?? 0)) return;
+        // A hidden tab can't show the nudge, so it isn't spent there.
+        if (typeof document !== "undefined" && document.hidden) return this.mutedTalk.reset();
+        if (!this.mutedTalk.sample(this.talkMeter?.instant() ?? 0)) return;
         this.stopTalkTimer();
         this.talkNudged = true;
         this.mutedTalking = true;
@@ -674,17 +676,20 @@ export class Call {
 
   /** The mic went away mid-call (unplugged, or turned off in the system): move to another one if there is one. */
   private micEnded(voice: Voice): void {
-    if (voice !== this.voice || this.closed) return;
+    // Checked when its turn in the queue comes: a mic picked meanwhile has already replaced this one.
+    const current = () => voice === this.voice && !this.closed;
     // The default device; the saved choice stays, so plugging it back in and picking it again is one click.
-    this.replaceMic(null)
-      .then(() => {
-        if (this.closed) return;
+    this.replaceMic(null, current)
+      .then((applied) => {
+        if (!applied || this.closed) return;
         const label = this.voice?.label;
-        this.notice = label ? `Your microphone disconnected. Friends now hear you on ${label}.` : "Your microphone disconnected. Friends now hear you on another microphone.";
+        this.notice = label ? `Your microphone disconnected. Switched to ${label}.` : "Your microphone disconnected. Switched to another microphone.";
         this.emit();
       })
       .catch(() => {
-        if (this.closed || voice !== this.voice) return;
+        if (!current()) return;
+        // Keep it in place, so Turn on mic swaps a new one in without renegotiating; only its processing stops.
+        voice.dispose();
         this.state = { ...this.state, hasMic: false };
         this.notice = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
         this.broadcastState();
@@ -733,17 +738,18 @@ export class Call {
   }
 
   /** Swap the microphone device without renegotiating. */
-  private replaceMic(deviceId: string | null): Promise<void> {
-    const run = this.micQueue.then(() => this.replaceMicNow(deviceId));
+  /** Resolves true once the new mic is in use; false if it was skipped (left the room, or `still()` said no). */
+  private replaceMic(deviceId: string | null, still: () => boolean = () => true): Promise<boolean> {
+    const run = this.micQueue.then(() => (still() ? this.replaceMicNow(deviceId) : false));
     this.micQueue = run.catch(() => undefined);
     return run;
   }
 
-  private async replaceMicNow(deviceId: string | null): Promise<void> {
-    if (this.closed) return;
+  private async replaceMicNow(deviceId: string | null): Promise<boolean> {
+    if (this.closed) return false;
     const raw = await getMic(deviceId);
     // Left the room while this mic opened.
-    if (this.closed) return this.stopTracks(raw);
+    if (this.closed) { this.stopTracks(raw); return false; }
     const picked = raw.getAudioTracks()[0]?.getSettings().deviceId;
     const next = new Voice(raw);
     const track = next.stream.getAudioTracks()[0] ?? null;
@@ -759,22 +765,23 @@ export class Call {
         next.dispose();
         throw err;
       }
-      if (this.closed) return next.dispose();
+      if (this.closed) { next.dispose(); return false; }
       this.setVoice(next);
     }
     this.micDeviceId = picked ?? deviceId;
     this.state = { ...this.state, hasMic: true };
     this.broadcastState();
+    return true;
   }
 
   /** A mic picked by name is remembered for the next call. */
   async switchMic(deviceId: string): Promise<void> {
-    await this.replaceMic(deviceId);
-    saveMic({ id: deviceId, label: this.voice?.label ?? "" });
+    // Saved as opened: if that mic was gone and the default one opened instead, the default is what's in use.
+    if (await this.replaceMic(deviceId) && this.micDeviceId) saveMic({ id: this.micDeviceId, label: this.voice?.label ?? "" });
   }
 
-  enableMic(): Promise<void> {
-    return this.replaceMic(this.micDeviceId);
+  async enableMic(): Promise<void> {
+    await this.replaceMic(this.micDeviceId);
   }
 
   async setSpeaker(deviceId: string): Promise<void> {

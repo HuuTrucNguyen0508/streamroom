@@ -35,6 +35,10 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
   // The mic picked last time; if it's gone, getMic opens the default one instead.
   const [deviceId, setDeviceId] = useState<string | null>(() => savedMic()?.id ?? null);
   const handedOff = useRef(false);
+  /** The saved mic is looked up by name once, on the first open. */
+  const relinked = useRef(false);
+  /** A mic was chosen here (or re-found by name): remember it once it opens. */
+  const picked = useRef(false);
   const meterRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -61,15 +65,24 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
       .then(async (s) => {
         if (cancelled) return s.getTracks().forEach((t) => t.stop());
         stream = s;
-        setMic({ kind: "ready", stream: s });
         const list = await listMics();
         if (cancelled) return;
         setDevices(list);
-        // The browser can give the saved mic a new id on a later visit; find it by name and open it.
-        const saved = savedMic();
-        const want = findSavedMic(list, saved);
-        if (saved && want && want !== saved.id) saveMic({ ...saved, id: want });
-        if (want && want !== deviceId && want !== s.getAudioTracks()[0]?.getSettings().deviceId) setDeviceId(want);
+        const opened = s.getAudioTracks()[0]?.getSettings().deviceId;
+        if (!relinked.current) {
+          relinked.current = true;
+          // The browser can give the saved mic a new id on a later visit; find it by name and open that
+          // instead. Not ready until then, so Join can't take the wrong mic.
+          const want = findSavedMic(list, savedMic());
+          if (want && want !== opened && want !== deviceId) {
+            picked.current = true;
+            setDeviceId(want);
+            return;
+          }
+        }
+        // Only what really opened: a busy or missing mic falls back to the default, which isn't a choice.
+        if (picked.current && opened && opened === deviceId) saveMic({ id: opened, label: s.getAudioTracks()[0]?.label ?? "" });
+        setMic({ kind: "ready", stream: s });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -203,9 +216,8 @@ export function Lobby({ roomId, relayOnly, onJoin }: { roomId: RoomId; relayOnly
             disabled={devices.length === 0}
             value={(mic.kind === "ready" ? mic.stream.getAudioTracks()[0]?.getSettings().deviceId : null) ?? deviceId ?? ""}
             onChange={(e) => {
-              const id = e.currentTarget.value;
-              setDeviceId(id);
-              saveMic({ id, label: devices.find((d) => d.deviceId === id)?.label ?? "" });
+              picked.current = true;
+              setDeviceId(e.currentTarget.value);
             }}
           >
             {devices.length === 0 && <option value="">{mic.kind === "asking" ? "Waiting for permission" : "No microphone"}</option>}

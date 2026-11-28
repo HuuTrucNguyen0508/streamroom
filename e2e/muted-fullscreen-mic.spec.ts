@@ -79,6 +79,7 @@ test("talking on mute brings up a nudge, once per mute, and never while deafened
     await expect(hint).toHaveCount(0);
     await ada.keyboard.press("m");
     await expect(hint).toHaveText("You're muted. Press M to talk.", { timeout: 5000 });
+    await expect(ada.getByTestId("announcer")).toHaveText("You're muted. Press M to talk.");
     await ada.keyboard.press("m");
     await expect(hint).toHaveCount(0);
     // Deafened on purpose: no nudge, however long the mic hears talking.
@@ -111,6 +112,9 @@ test("fullscreen keeps the screen tabs and shows who started sharing", async ({ 
     await tab.click();
     await expect(ben.getByTestId("stage")).toContainText("Cy is sharing");
     expect(await fullscreen()).toBe("stage");
+    // Talking on mute shows on the picture too: the dock is out of sight.
+    await ben.keyboard.press("m");
+    await expect(ben.getByTestId("stage-notes")).toContainText("You're muted. Press M to talk.", { timeout: 5000 });
     await ben.getByRole("button", { name: "Exit fullscreen" }).click();
     await expect.poll(fullscreen).toBe(null);
   } finally {
@@ -129,6 +133,8 @@ test("the mic picked in the lobby is picked again next time, even under a new de
     expect(options.length).toBeGreaterThan(1);
     const picked = options[1]!;
     await select.selectOption(picked.value);
+    // Remembered once it opens.
+    await expect.poll(() => ada.evaluate(() => JSON.parse(localStorage.getItem("streamroom:mic") ?? "null")?.label ?? null)).toBe(picked.label);
     // Chrome hands out new device ids on this reload, so only the name says which mic it was.
     await ada.reload();
     await expect(select).toBeEnabled();
@@ -156,7 +162,7 @@ test("an unplugged mic moves the call to another one and says so", async ({ brow
       const call = (window as unknown as { __streamroom: { voice: { raw: MediaStream } } }).__streamroom;
       call.voice.raw.getAudioTracks()[0]!.dispatchEvent(new Event("ended"));
     });
-    await expect(ada.getByRole("alert")).toContainText("Your microphone disconnected. Friends now hear you on");
+    await expect(ada.getByRole("alert")).toContainText("Your microphone disconnected. Switched to");
     await expect(ada.getByTestId("mute")).toBeVisible();
     // Ben still hears Ada: her seat isn't muted.
     await expect(ben.locator(".seat", { hasText: "Ada" })).not.toHaveClass(/is-muted/);

@@ -10,7 +10,7 @@ vi.mock("../src/web/rtc/signaling.ts", () => ({ Signaling: class {
   connect() {}
   close() {}
 } }));
-vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { deafened = false; resume() {} setDeafened(on: boolean) { this.deafened = on; } stop() {} setVolume() {} play() {} close() {} meter() { return { level: () => talkLevel.value, dispose() {} }; } } }));
+vi.mock("../src/web/rtc/audio.ts", () => ({ AudioEngine: class { deafened = false; resume() {} setDeafened(on: boolean) { this.deafened = on; } stop() {} setVolume() {} play() {} close() {} meter() { return { level: () => 0.99, instant: () => talkLevel.value, dispose() {} }; } } }));
 const talkLevel = vi.hoisted(() => ({ value: 0 }));
 const cues = vi.hoisted(() => [] as string[]);
 vi.mock("../src/web/rtc/cues.ts", () => ({ Cues: class { prepare() {} play(cue: string) { cues.push(cue); } } }));
@@ -22,12 +22,14 @@ vi.mock("../src/web/rtc/media.ts", async (real) => ({
 }));
 vi.mock("../src/web/rtc/denoise.ts", () => ({ Voice: class {
   canFilter = false;
-  onEnded: (() => void) | null = null;
+  ended: (() => void) | null = null;
+  disposed = false;
   readonly monitor: MediaStream;
   constructor(readonly stream: MediaStream) { this.monitor = stream; }
   get label() { return (this.stream.getAudioTracks()[0] as unknown as { label?: string } | undefined)?.label ?? ""; }
   setFiltered() { return Promise.resolve(); }
-  dispose() {}
+  watchEnded(then: () => void) { this.ended = then; }
+  dispose() { this.disposed = true; }
 } }));
 const member = "sender0001" as MemberId;
 const meta: FileMeta = { id: "AAAAAAAAAAAAAAAA" as FileId, name:"f.bin",size:64,mime:"" };
@@ -253,8 +255,13 @@ function joinWithMic() {
 }
 it("nudges once per mute when you talk while muted, and never while deafened", () => {
   vi.useFakeTimers();
-  talkLevel.value = 0.9;
   const call = joinWithMic();
+  // Silence on mute (the speaking ring's slow fade doesn't count): nothing.
+  call.setMuted(true);
+  vi.advanceTimersByTime(3000);
+  expect(call.view.mutedTalking).toBe(false);
+  call.setMuted(false);
+  talkLevel.value = 0.9;
   // Talking while unmuted is just talking.
   vi.advanceTimersByTime(3000);
   expect(call.view.mutedTalking).toBe(false);
@@ -289,11 +296,11 @@ it("nudges once per mute when you talk while muted, and never while deafened", (
 it("moves to another mic when yours is unplugged, and keeps the one you picked for next time", async () => {
   capture.asked = [];
   const call = joinWithMic();
-  const voice = (call as unknown as { voice: { onEnded: (() => void) | null } }).voice;
-  voice.onEnded!();
+  const voice = (call as unknown as { voice: { ended: (() => void) | null } }).voice;
+  voice.ended!();
   await vi.waitFor(() => expect(capture.asked).toEqual([null]));
   capture.resolve!(fakeMic("B", "Laptop mic"));
-  await vi.waitFor(() => expect(call.view.notice).toBe("Your microphone disconnected. Friends now hear you on Laptop mic."));
+  await vi.waitFor(() => expect(call.view.notice).toBe("Your microphone disconnected. Switched to Laptop mic."));
   expect(call.view.self.hasMic).toBe(true);
   expect(call.view.micDeviceId).toBe("B");
   call.leave();
@@ -301,15 +308,66 @@ it("moves to another mic when yours is unplugged, and keeps the one you picked f
 it("says so when your mic is unplugged and there's no other one", async () => {
   capture.asked = [];
   const call = joinWithMic();
-  const voice = (call as unknown as { voice: { onEnded: (() => void) | null } }).voice;
-  voice.onEnded!();
+  const voice = (call as unknown as { voice: { ended: (() => void) | null } }).voice;
+  voice.ended!();
   await vi.waitFor(() => expect(capture.asked).toEqual([null]));
   capture.reject!(new DOMException("No mic", "NotFoundError"));
   await vi.waitFor(() => expect(call.view.notice).toBe("Your microphone disconnected. Plug it back in, then choose Turn on mic."));
   expect(call.view.self.hasMic).toBe(false);
+  // Its processing stops, but it stays in place for Turn on mic to swap a new one in.
+  expect(voice).toMatchObject({ disposed: true });
+  expect((call as unknown as { voice: unknown }).voice).toBe(voice);
   const lastState = signal.sent.filter((m) => m.t === "state").at(-1) as { state: { hasMic: boolean } };
   expect(lastState.state.hasMic).toBe(false);
   call.leave();
+});
+it("a mic picked while the old one is unplugged stays; the unplug doesn't override it", async () => {
+  capture.asked = [];
+  const call = joinWithMic();
+  const voice = (call as unknown as { voice: { ended: (() => void) | null } }).voice;
+  const pick = call.switchMic("B");
+  await vi.waitFor(() => expect(capture.asked).toEqual(["B"]));
+  voice.ended!();
+  capture.resolve!(fakeMic("B", "USB mic"));
+  await pick;
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(capture.asked).toEqual(["B"]);
+  expect(call.view.micDeviceId).toBe("B");
+  expect(call.view.notice).toBe(null);
+  call.leave();
+});
+it("doesn't listen for talking on mute while the tab is hidden", () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("document", { hidden: true });
+  talkLevel.value = 0.9;
+  const call = joinWithMic();
+  call.setMuted(true);
+  vi.advanceTimersByTime(5000);
+  expect(call.view.mutedTalking).toBe(false);
+  vi.stubGlobal("document", { hidden: false });
+  vi.advanceTimersByTime(1000);
+  expect(call.view.mutedTalking).toBe(true);
+  talkLevel.value = 0;
+  call.leave();
+});
+it("remembers a mic picked in the call as it opened, and nothing when the call ended first", async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v) });
+  capture.asked = [];
+  const call = joinWithMic();
+  const pick = call.switchMic("B");
+  await vi.waitFor(() => expect(capture.asked).toEqual(["B"]));
+  capture.resolve!(fakeMic("B", "USB mic"));
+  await pick;
+  expect(JSON.parse(store.get("streamroom:mic")!)).toEqual({ id: "B", label: "USB mic" });
+  store.clear();
+  const late = call.switchMic("C");
+  await vi.waitFor(() => expect(capture.asked).toEqual(["B", "C"]));
+  call.leave();
+  capture.resolve!(fakeMic("C", "Webcam mic"));
+  await late;
+  expect(store.size).toBe(0);
 });
 it("counts chat sent while we were reconnecting, even when we'd read everything before", () => {
   vi.useFakeTimers();

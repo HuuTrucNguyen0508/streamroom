@@ -302,6 +302,10 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         setChatOpen(true);
       }}
     >
+      {/* Always present, so screen readers notice its text changing (a region added with its text often goes unread). */}
+      <div class="sr-only" role="status" data-testid="announcer">
+        {[toast, view.mutedTalking ? mutedHint() : null].filter(Boolean).join(" ")}
+      </div>
       <header class="rail">
         <div class="rail-left">
           <span class="wordmark">Streamroom</span>
@@ -317,7 +321,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         </div>
         <div class="rail-right">
           {toast && (
-            <span class="toast" role="status">
+            <span class="toast" aria-hidden="true">
               {toast}
             </span>
           )}
@@ -351,7 +355,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
       <main class="floor">
         {stage ? (
-          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
+          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={error || view.notice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
         ) : (
           <div class="empty-stage">
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
@@ -398,8 +402,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           {view.self.hasMic ? (
             <span class="mute-anchor">
               {view.mutedTalking && (
-                <span class="muted-hint" role="status" data-testid="muted-hint">
-                  {MUTED_HINT}
+                <span class="muted-hint" aria-hidden="true" data-testid="muted-hint">
+                  {mutedHint()}
                 </span>
               )}
               <button
@@ -526,7 +530,9 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   );
 }
 
-const MUTED_HINT = "You're muted. Press M to talk.";
+/** Phones have no M key. */
+const mutedHint = () =>
+  typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches ? "You're muted. Tap Unmute to talk." : "You're muted. Press M to talk.";
 
 interface StageProps {
   share: Share;
@@ -535,6 +541,8 @@ interface StageProps {
   unseen: ReadonlySet<Share["id"]>;
   /** The room's passing note ("Cy started sharing"), repeated on the stage while it's fullscreen. */
   toast: string | null;
+  /** The banner's problem ("Your microphone disconnected..."), repeated there too. */
+  notice: string | null;
   onPick: (id: Share["id"]) => void;
   onShareVolume: (id: MemberId, volume: number) => void;
   draw: Draw;
@@ -544,7 +552,7 @@ interface StageProps {
 
 const canPopOut = typeof document !== "undefined" && document.pictureInPictureEnabled === true;
 
-function Stage({ share, shares, unseen, toast, onPick, onShareVolume, draw, glass, view }: StageProps) {
+function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, draw, glass, view }: StageProps) {
   // Fullscreen takes the whole stage, so the screen tabs and the room's notes come along.
   const stageRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -592,11 +600,12 @@ function Stage({ share, shares, unseen, toast, onPick, onShareVolume, draw, glas
   const names = useMemo(() => new Map(view.members.map((m) => [m.id, m.name])), [view.members]);
   return (
     <section class="stage" ref={stageRef} aria-label={`${share.name === "You" ? "Your" : `${share.name}'s`} screen`}>
-      {full && (toast || view.mutedTalking) && (
-        // The rail and dock announce these; here they only need to be seen.
+      {full && (toast || notice || view.mutedTalking) && (
+        // The call's announcer reads these out; here they only need to be seen.
         <div class="stage-notes" aria-hidden="true" data-testid="stage-notes">
+          {notice && <span class="stage-note is-alert">{notice}</span>}
           {toast && <span class="stage-note">{toast}</span>}
-          {view.mutedTalking && <span class="stage-note is-muted">{MUTED_HINT}</span>}
+          {view.mutedTalking && <span class="stage-note is-alert">{mutedHint()}</span>}
         </div>
       )}
       <div class="stage-frame" data-testid="stage">
