@@ -89,9 +89,11 @@ Voice uses Opus with the browser's echo cancellation and noise suppression. Scre
 
 Each friend's seat has a slider for their voice. When a friend shares a screen with sound, the share's caption has its own volume and mute, so you can turn a loud game down and still hear them talk. Both volumes are remembered by the friend's name in this browser, across reconnects and later calls.
 
-The newest share takes the stage until you choose one yourself: pick its tab, draw on it, open it in fullscreen, or pop it out. After that, a friend who starts sharing gets a lit tab and a short note instead of taking over your screen. **Pop out** puts the share in a floating picture-in-picture window, so you can keep watching while you use another app. Fullscreen keeps the screen tabs under the picture, and shows notes like "Cy started sharing" on it.
+The newest share takes the stage until you choose one yourself: pick its tab, draw on it, open it in fullscreen, or pop it out. After that, a friend who starts sharing gets a lit tab and a short note instead of taking over your screen. **Pop out** puts the share in a floating picture-in-picture window, so you can keep watching while you use another app. Fullscreen keeps the screen tabs under the picture, and shows notes like "Cy started sharing" on it, along with any problem raised while you watch, even one you've seen before.
 
 **Deafen** (the headphones next to Mute, or **D**) mutes your friends' voices, their screen sound, room sounds and your mic in one step, and your seat shows "Deafened" to everyone. Turning it off puts your mic back as it was; unmuting also brings the room back. While you share, the arrow next to **Stop sharing** changes the quality without restarting the share, so friends keep watching without a break.
+
+If the browser keeps sending your share to a friend at lower quality than you picked, because the connection, the preset's own bitrate cap or your computer can't keep up, a note under the share says who gets a lower-quality share and why. It ignores each friend's first 20 seconds, while the picture ramps up, then appears once the share has stayed lowered for most of the next 20. It offers each lighter preset as a button: from Max (4K) both Motion and games and Text and code, and from Motion and games, Text and code. **Dismiss** hides it until you change the quality or share again.
 
 If you talk for a moment while muted, a note above Mute says so, once per mute (never while deafened). Your mic is only listened to on your own computer for this; nothing is sent, but it does keep the browser's microphone indicator on while you're muted. The microphone you pick is remembered for the next call. If it's unplugged during a call, the call switches to another mic and tells you which one.
 
@@ -99,14 +101,14 @@ If you talk for a moment while muted, a note above Mute says so, once per mute (
 
 ## Chat and files
 
-Open **Chat** in the call controls to message the room. Web links (http and https) in messages open in a new tab. Messages travel over the signaling connection. People who join later see the recent history: the newest 100 messages, up to 256 KiB. Each person can send 10 messages in a burst, then one per second. History lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts.
+Open **Chat** in the call controls to message the room. Web links (http and https) in messages open in a new tab. If friends' messages arrive while you're scrolled up reading older ones, a button at the bottom of the chat says how many and takes you to the first one you missed. Messages travel over the signaling connection. People who join later see the recent history: the newest 100 messages, up to 256 KiB. Each person can send 10 messages in a burst, then one per second. History lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts.
 
 Attach files with the paperclip, or drop them anywhere on the call. A file never touches the server. The chat shows its name and size, and each friend who chooses **Download** receives it directly from the sender's browser over the call's peer connection. The receiver checks the whole file against the sender's SHA-256 before offering **Save**. If the receiver's connection to the room drops, the download pauses and continues from where it stopped once the call reconnects.
 
 Limits:
 
 - Each file can be up to 1 GiB. A receiver can hold up to 2 GiB of downloads at once, counting files still arriving and finished files not yet dismissed.
-- The sender must stay in the room with the tab open until everyone has the file. If the sender leaves or reloads the page, their earlier files can no longer be downloaded; share them again. A brief connection drop is fine: once the sender is back, their files download again, and a download that was running picks up where it stopped.
+- The sender must stay in the room with the tab open until everyone has the file. If the sender leaves or reloads the page, their earlier files can no longer be downloaded; share them again. While a friend is still downloading one of your files, **Leave** asks first, and so does closing or reloading the tab. A brief connection drop is fine: once the sender is back, their files download again, and a download that was running picks up where it stopped.
 - Received files stay in the tab's memory until saved and dismissed, or until the tab leaves the room.
 
 ## Point and draw
@@ -180,7 +182,7 @@ Guests request ICE with `/api/ice?room=<invite-id>`; a host cookie also authoriz
 
 ## Sharing game audio on Linux
 
-Chrome on Linux doesn't capture a game's system audio through `getDisplayMedia`. During a share, use **Audio source** to choose a normal audio input, Browser audio, or None. Inputs send stereo with echo cancellation, noise suppression and automatic gain control off. Switching sources keeps the same screen-audio path, volume control and stats label. The choice is remembered in this browser and capture stops with the share. The app warns when Browser audio has no captured audio track.
+Chrome on Linux doesn't capture a game's system audio through `getDisplayMedia`. During a share, use **Audio source** to choose a normal audio input, Browser audio, or None. Inputs send stereo with echo cancellation, noise suppression and automatic gain control off. Switching sources keeps the same screen-audio path, volume control and stats label. If a switch fails partway, every friend stays on the sound they had. The choice is remembered in this browser and capture stops with the share. The app warns when Browser audio has no captured audio track.
 
 To make a game-only input with PulseAudio or PipeWire's PulseAudio compatibility server, install `pactl` and run:
 
