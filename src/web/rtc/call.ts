@@ -495,7 +495,9 @@ export class Call {
         // not_host answers a lock request, never a chat message.
         if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
-          // Any seat this tab held is gone; the lobby shouldn't promise it on "Try again".
+          // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
+          // the old page), so drop the token and don't let the lobby promise a held seat. The server
+          // still keeps the departure for its grace, for a client that retries in place.
           clearResume(this.roomId);
           this.sig.close();
           this.setPhase(msg.code);
