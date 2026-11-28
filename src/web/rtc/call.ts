@@ -22,6 +22,7 @@ import { AudioEngine, type Meter } from "./audio.ts";
 import { Voice } from "./denoise.ts";
 import { Cues } from "./cues.ts";
 import { MutedTalk, TALK_SAMPLE_MS } from "./talk.ts";
+import { LOWER_PRESET, STRAIN_SAMPLE_MS, ShareStrain, type StrainReason } from "./strain.ts";
 import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, saveMic, speakerBehindReplayer } from "./media.ts";
 import { PeerLink } from "./peer.ts";
 import { AUDIO_MAX_BITRATE, PRESETS } from "./presets.ts";
@@ -79,12 +80,23 @@ export interface CallView {
   notice: string | null;
   /** You've been talking while muted; shown once per mute. */
   mutedTalking: boolean;
+  /** Friends who get your share below the quality picked, kept lowered by the browser for 20 s or more. */
+  shareStrain: ShareStrainView | null;
   /** Oldest first. Replaced by the room's history on every (re)join. */
   chat: ChatEntry[];
   unread: number;
   /** Every member id this tab has had in the room, so entries from before a reconnect stay "yours". */
   ownIds: ReadonlySet<MemberId>;
   transfers: TransfersView;
+}
+
+export interface ShareStrainView {
+  names: string[];
+  /** Every viewer is affected, not just some. */
+  everyone: boolean;
+  reason: StrainReason;
+  /** The next lighter preset, or null at the lightest. */
+  lower: PresetId | null;
 }
 
 interface Remote {
@@ -98,12 +110,22 @@ interface Remote {
   meter: { streamId: string; meter: Meter } | null;
 }
 
+/** One friend's share sound as changed by a switch, so a failed switch can put it back. */
+interface ShareAudioChange {
+  link: PeerLink;
+  s: LinkSenders;
+  t: RTCRtpTransceiver;
+  added: boolean;
+}
+
 interface LinkSenders {
   mic: RTCRtpTransceiver | null;
   screen: RTCRtpTransceiver[];
   screenAudio: RTCRtpTransceiver | null;
 }
 
+/** Strain rounds (2 s) a friend's link may be down and keep their history. */
+const STRAIN_BLIP_ROUNDS = 2;
 /** How long the polite side waits for the other side's first offer before offering itself. */
 const FIRST_OFFER_WAIT_MS = 1500;
 /** A friend whose connection blips leaves and comes straight back; wait this long before chiming "left". */
@@ -162,6 +184,7 @@ export class Call {
   /** Set by leave(), so a mic or screen that finishes opening afterwards is stopped, not adopted. */
   private closed = false;
   private presetQueue: Promise<unknown> = Promise.resolve();
+  private shareAudioQueue: Promise<unknown> = Promise.resolve();
   /** The mic's state when deafen was turned on, restored when it's turned off. */
   private mutedBeforeDeafen = false;
   /** Mic switches run one at a time, in the order picked, so the last pick is the one that stays. */
@@ -178,6 +201,15 @@ export class Call {
   /** When recent unplug recoveries succeeded. */
   private micRecoveries: number[] = [];
   private screen: MediaStream | null = null;
+  private readonly strain = new ShareStrain<RTCRtpTransceiver>();
+  private strainTimer: ReturnType<typeof setInterval> | null = null;
+  private shareStrain: ShareStrainView | null = null;
+  /** Bumped whenever the check starts over or stops. */
+  private strainGen = 0;
+  /** The generation of the sample reading stats right now, if any. */
+  private strainBusy: number | null = null;
+  /** Rounds in a row each screen sender's link has been down. */
+  private readonly strainOffline = new WeakMap<RTCRtpTransceiver, number>();
   private browserAudio: MediaStreamTrack | null = null;
   private audioSource = savedAudioSource();
   private speakerId = "";
@@ -288,6 +320,7 @@ export class Call {
       relayOnly: this.options.relayOnly,
       notice: this.notice,
       mutedTalking: this.mutedTalking,
+      shareStrain: this.shareStrain,
       chat: this.chat,
       unread: this.unread,
       ownIds: this.ownIds,
@@ -880,13 +913,27 @@ export class Call {
       s.screenAudio = s.screen.find((t) => t.sender.track?.kind === "audio") ?? null;
     }
     this.state = { ...this.state, share: { streamId: stream.id, preset: presetId, hasAudio: stream.getAudioTracks().length > 0 } };
+    this.watchStrain();
     this.broadcastState();
   }
 
-  async switchShareAudio(source: string): Promise<void> {
+  /**
+   * Change where the share's sound comes from. Switches run one at a time in the order picked, so
+   * two quick picks can't interleave on a friend's sender and leave them on a stopped source.
+   */
+  switchShareAudio(source: string): Promise<void> {
+    // A pick belongs to the share it was made on, not one started while it waited in line.
     const stream = this.screen;
-    if (!stream) return;
-    const revision = ++this.audioRevision;
+    const run = this.shareAudioQueue.then(() => this.switchShareAudioNow(source, stream));
+    this.shareAudioQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async switchShareAudioNow(source: string, stream: MediaStream | null): Promise<void> {
+    if (!stream || this.screen !== stream) return;
+    // Bumped by stopShare: a share stopped (or replaced) mid-switch takes its senders with it.
+    const revision = this.audioRevision;
+    const current = () => this.screen === stream && revision === this.audioRevision;
     let track: MediaStreamTrack | null = null;
     if (source === "browser") track = this.browserAudio;
     else if (source !== "none") {
@@ -894,25 +941,90 @@ export class Call {
       track = capture.getAudioTracks()[0] ?? null;
       if (track) track.contentHint = "music";
     }
-    if (this.screen !== stream || revision !== this.audioRevision) { if (track !== this.browserAudio) track?.stop(); return; }
-    const before = stream.getAudioTracks();
+    const drop = () => { if (track !== this.browserAudio) track?.stop(); };
+    if (!current()) return drop();
+    // The sound friends get now. A switch that fails partway puts everyone back on it, instead of
+    // leaving some on a source that's about to be stopped.
+    const committed = stream.getAudioTracks()[0] ?? null;
+    const switched: ShareAudioChange[] = [];
     try {
       for (const [link, s] of this.senders) {
-        if (s.screenAudio) await s.screenAudio.sender.replaceTrack(track);
-        else if (track && this.state.share) {
-          s.screenAudio = link.addTrack(track, stream, { maxBitrate: AUDIO_MAX_BITRATE });
-          s.screen.push(s.screenAudio);
+        if (!current()) break;
+        // Not attached yet (a friend still joining): attach() sends the stream as it is by then.
+        if (s.screen.length === 0) continue;
+        const t = s.screenAudio;
+        if (t) {
+          try { await t.sender.replaceTrack(track); }
+          catch (error) {
+            // A friend who left meanwhile, or a share stopped meanwhile, doesn't fail the switch.
+            if (this.senders.get(link) !== s || !current()) continue;
+            throw error;
+          }
+          switched.push({ link, s, t, added: false });
+        } else if (track) {
+          const added = link.addTrack(track, stream, { maxBitrate: AUDIO_MAX_BITRATE });
+          s.screenAudio = added;
+          s.screen.push(added);
+          switched.push({ link, s, t: added, added: true });
         }
       }
-    } catch (error) { if (track !== this.browserAudio) track?.stop(); throw error; }
-    if (this.screen !== stream || revision !== this.audioRevision) { if (track !== this.browserAudio) track?.stop(); return; }
-    for (const old of before) { stream.removeTrack(old); if (old !== this.browserAudio && old !== track) old.stop(); }
+    } catch (error) {
+      try { await this.undoShareAudio(switched, track, committed, stream); }
+      finally { drop(); }
+      throw error;
+    }
+    if (!current()) return drop();
+    for (const old of stream.getAudioTracks()) { stream.removeTrack(old); if (old !== this.browserAudio && old !== track) old.stop(); }
     if (track) stream.addTrack(track);
+    // A friend whose screen was attached while this switch waited got the old sound, which was just stopped.
+    const done = new Set(switched.map((c) => c.s));
+    const catchUp: Promise<void>[] = [];
+    for (const [link, s] of this.senders) {
+      if (done.has(s) || s.screen.length === 0) continue;
+      const t = s.screenAudio;
+      if (t) { if (t.sender.track !== track) catchUp.push(t.sender.replaceTrack(track).catch(() => this.resendShareAudio(link, s, t, stream))); }
+      else if (track) {
+        s.screenAudio = link.addTrack(track, stream, { maxBitrate: AUDIO_MAX_BITRATE });
+        s.screen.push(s.screenAudio);
+      }
+    }
     this.audioSource = source;
     this.notice = null;
     try { localStorage.setItem("streamroom:share-audio", source); } catch { /* Storage is optional. */ }
     if (this.state.share) this.state = { ...this.state, share: { ...this.state.share, hasAudio: track !== null } };
     this.broadcastState();
+    // Hold the next pick until these settle, so it never works on a sender being replaced.
+    await Promise.all(catchUp);
+  }
+
+  /** Put friends this switch moved back on `committed`, unless something newer has moved them since. */
+  private async undoShareAudio(switched: ShareAudioChange[], track: MediaStreamTrack | null, committed: MediaStreamTrack | null, stream: MediaStream): Promise<void> {
+    for (const { link, s, t, added } of switched) {
+      if (this.senders.get(link) !== s || s.screenAudio !== t || t.sender.track !== track) continue;
+      if (added) {
+        link.removeTrack(t);
+        s.screen = s.screen.filter((x) => x !== t);
+        s.screenAudio = null;
+      } else {
+        await t.sender.replaceTrack(committed).catch(() => this.resendShareAudio(link, s, t, stream));
+      }
+    }
+  }
+
+  /**
+   * A friend's sender refused a track, so it may still carry one that's about to be stopped (or the
+   * sound they should no longer get). Replace the sender with a fresh one carrying the share's sound.
+   */
+  private resendShareAudio(link: PeerLink, s: LinkSenders, t: RTCRtpTransceiver, stream: MediaStream): void {
+    if (this.senders.get(link) !== s || s.screenAudio !== t || this.screen !== stream) return;
+    link.removeTrack(t);
+    s.screen = s.screen.filter((x) => x !== t);
+    s.screenAudio = null;
+    const sound = stream.getAudioTracks()[0];
+    if (sound) {
+      s.screenAudio = link.addTrack(sound, stream, { maxBitrate: AUDIO_MAX_BITRATE });
+      s.screen.push(s.screenAudio);
+    }
   }
 
   /**
@@ -941,11 +1053,85 @@ export class Call {
       for (const t of s.screen) if (t !== s.screenAudio) link.setSendOptions(t, options);
     }
     this.state = { ...this.state, share: { ...this.state.share, preset: presetId } };
+    // The new quality ramps up from scratch: judge it on its own.
+    this.watchStrain();
     this.broadcastState();
+  }
+
+  /** Hide the strain note for this share at this quality, and stop checking until the quality changes. */
+  dismissStrain(): void {
+    this.stopStrain();
+    this.emit();
+  }
+
+  private watchStrain(): void {
+    this.stopStrain();
+    if (this.screen) this.strainTimer = setInterval(() => void this.sampleStrain(), STRAIN_SAMPLE_MS);
+  }
+
+  private stopStrain(): void {
+    if (this.strainTimer) clearInterval(this.strainTimer);
+    this.strainTimer = null;
+    // A sample still reading stats belongs to the old share or quality: it's dropped when it lands.
+    this.strainGen++;
+    this.strain.reset();
+    this.shareStrain = null;
+  }
+
+  private async sampleStrain(): Promise<void> {
+    const gen = this.strainGen;
+    const share = this.state.share;
+    if (!this.screen || !share || this.strainBusy === gen) return;
+    this.strainBusy = gen;
+    // Keyed by the screen sender, not the friend: a reconnect gets a new one and its own warm-up.
+    const reasons = new Map<RTCRtpTransceiver, string | null | undefined>();
+    const names = new Map<RTCRtpTransceiver, string>();
+    try {
+      await Promise.all([...this.remotes.values()].map(async (remote) => {
+        const link = remote.link;
+        const s = link ? this.senders.get(link) : undefined;
+        const video = s?.screen.find((t) => t !== s.screenAudio && t.sender.track?.kind === "video");
+        if (!link || !video) return;
+        names.set(video, remote.info.name);
+        reasons.set(video, undefined);
+        // A blip doesn't count either way. A longer outage (the link restarts ICE after 4 s, keeping
+        // this sender) is forgotten, so the ramp-up after it gets a fresh warm-up.
+        if (link.state !== "connected") {
+          const out = (this.strainOffline.get(video) ?? 0) + 1;
+          this.strainOffline.set(video, out);
+          if (out > STRAIN_BLIP_ROUNDS) reasons.delete(video);
+          return;
+        }
+        this.strainOffline.delete(video);
+        try {
+          (await video.sender.getStats()).forEach((r: { type?: string; kind?: string; qualityLimitationReason?: unknown }) => {
+            if (r.type === "outbound-rtp" && r.kind === "video") reasons.set(video, typeof r.qualityLimitationReason === "string" ? r.qualityLimitationReason : null);
+          });
+        } catch { /* Unread this round; the friend keeps their history. */ }
+      }));
+    } finally {
+      if (this.strainBusy === gen) this.strainBusy = null;
+    }
+    // Stopped, replaced, dismissed or changed quality while the stats were read.
+    if (gen !== this.strainGen) return;
+    const strained = this.strain.round(reasons);
+    const next: ShareStrainView | null = strained && {
+      names: strained.viewers.map((t) => names.get(t) ?? "A friend"),
+      everyone: strained.viewers.length === reasons.size,
+      reason: strained.reason,
+      lower: LOWER_PRESET[share.preset],
+    };
+    if (JSON.stringify(next) === JSON.stringify(this.shareStrain)) return;
+    this.shareStrain = next;
+    this.emit();
   }
 
   stopShare(): void {
     this.audioRevision++;
+    // A switch still running belongs to this share and gives up (see audioRevision); the next
+    // share's switches don't wait for it.
+    this.shareAudioQueue = Promise.resolve();
+    this.stopStrain();
     this.browserAudio?.stop();
     this.browserAudio = null;
     this.noDisplayAudio = false;

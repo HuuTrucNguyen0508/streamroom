@@ -8,6 +8,7 @@ import { PRESETS } from "../rtc/presets.ts";
 import { ChatPanel, type Staged } from "./ChatPanel.tsx";
 import { DrawLayer } from "./DrawLayer.tsx";
 import { initials, useLevel } from "./hooks.ts";
+import { downloading, leaveNote, strainNote } from "./notes.ts";
 import {
   ChatIcon,
   ChevronIcon,
@@ -56,7 +57,7 @@ function sharesOf(view: CallView): Share[] {
 export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const [stageId, setStageId] = useState<Share["id"] | null>(null);
   const [showStats, setShowStats] = useState(false);
-  const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | null>(null);
+  const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | "leave" | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const focusChatInput = useRef(true);
@@ -192,6 +193,25 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   // The quality menu belongs to a running share; it closes when the share ends.
   const sharing = view.self.share !== null;
   useEffect(() => { if (!sharing) setMenu((m) => (m === "share-quality" ? null : m)); }, [sharing]);
+  // Friends still downloading your files: Leave asks first, and so does closing or reloading the tab.
+  const sendingTo = downloading(view);
+  const guardLeave = sendingTo.names.length > 0;
+  useEffect(() => {
+    if (!guardLeave) { setMenu((m) => (m === "leave" ? null : m)); return; }
+    // returnValue for browsers that predate preventDefault() here.
+    const guard = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = "leave"; };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [guardLeave]);
+  const stayRef = useRef<HTMLButtonElement>(null);
+  const leaveRef = useRef<HTMLButtonElement>(null);
+  const menuBefore = useRef(menu);
+  useEffect(() => {
+    if (menu === "leave") stayRef.current?.focus();
+    // Closing the check (Stay, Escape) puts focus back on Leave rather than losing it.
+    else if (menuBefore.current === "leave" && (document.activeElement === document.body || document.activeElement === null)) leaveRef.current?.focus();
+    menuBefore.current = menu;
+  }, [menu]);
   // Coming back to the tab with the chat open counts as reading it.
   useEffect(() => {
     if (!chatOpen) return;
@@ -308,6 +328,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       <div class="announcer sr-only" data-testid="announcer">
         <div role="status">{toast}</div>
         <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!document.fullscreenElement) : null}</div>
+        <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, view.self.share.preset) : null}</div>
       </div>
       <header class="rail">
         <div class="rail-left">
@@ -515,10 +536,29 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               </span>
             )}
           </button>
-          <button class="btn btn-dock btn-leave" data-testid="leave" onClick={() => call.leave()}>
-            <LeaveIcon />
-            <span class="label">Leave</span>
-          </button>
+          <div class="menu-anchor leave-anchor">
+            <button
+              ref={leaveRef}
+              class="btn btn-dock btn-leave"
+              data-testid="leave"
+              aria-label="Leave"
+              aria-haspopup={guardLeave ? "dialog" : undefined}
+              aria-expanded={guardLeave ? menu === "leave" : undefined}
+              onClick={() => { if (!guardLeave) call.leave(); else setMenu(menu === "leave" ? null : "leave"); }}
+            >
+              <LeaveIcon />
+              <span class="label">Leave</span>
+            </button>
+            {menu === "leave" && guardLeave && (
+              <div class="menu leave-confirm" role="dialog" aria-labelledby="leave-confirm-text" data-testid="leave-confirm">
+                <p id="leave-confirm-text" class="leave-confirm-text">{leaveNote(sendingTo)}</p>
+                <div class="leave-confirm-actions">
+                  <button ref={stayRef} class="btn btn-ghost" data-testid="leave-stay" onClick={() => setMenu(null)}>Stay</button>
+                  <button class="btn btn-leave" data-testid="leave-anyway" onClick={() => call.leave()}>Leave anyway</button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </footer>
 
@@ -894,7 +934,37 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
   // Without restrictOwnAudio the capture records the default output, call included. Playing the
   // call on another device keeps it out.
   const callCaptured = sharingSystemAudio && view.callInDisplayAudio && !replayer && playingOn === speakers.defaultLabel;
+  const strain = view.shareStrain;
+  const preset = view.self.share?.preset;
+  // The note goes away under the button just pressed, or by itself; hand focus to the quality menu's button.
+  const keepFocus = () => document.querySelector<HTMLElement>('[data-testid="share-quality"]')?.focus();
+  const strainRef = useRef<HTMLDivElement>(null);
+  // Read while rendering, when the note is still on the page: removing it moves focus to <body> (and
+  // fires focusout) before any effect could look.
+  const focusInStrain = useRef(false);
+  if (!strain) focusInStrain.current = !!strainRef.current?.contains(document.activeElement);
+  useEffect(() => {
+    if (strain || !focusInStrain.current) return;
+    focusInStrain.current = false;
+    if (document.activeElement === document.body || document.activeElement === null) keepFocus();
+  }, [strain === null]);
   return <section class="share-audio" aria-label="Screen share audio">
+    {strain && preset && (
+      <div ref={strainRef} class="share-strain" data-testid="share-strain">
+        {/* Read out by the announcer: a region mounted with its text often isn't. */}
+        <p class="share-audio-warning">{strainNote(strain, preset)}</p>
+        <div class="share-strain-actions">
+          {strain.lower && (
+            <button class="btn btn-primary btn-sm" data-testid="share-strain-lower" disabled={busy} onClick={() => {
+              const lower = strain.lower!;
+              keepFocus();
+              setBusy(true); void call.setSharePreset(lower).catch(() => onError("Couldn't change the quality. Stop sharing and share again to pick another.")).finally(() => setBusy(false));
+            }}>Switch to {PRESETS[strain.lower].label}</button>
+          )}
+          <button class="btn btn-ghost btn-sm" aria-label="Dismiss the quality warning" data-testid="share-strain-dismiss" onClick={() => { keepFocus(); call.dismissStrain(); }}>Dismiss</button>
+        </div>
+      </div>
+    )}
     {view.noDisplayAudio && view.audioSource === "browser" && <p class="share-audio-warning" role="status" data-testid="no-sound">Your screen has no audio. {tip} You can also share a browser tab and tick "Also share tab audio".</p>}
     {replayer && <p class="share-audio-warning" role="status" data-testid="replayer-echo">The call plays through {replayer}, so your friends hear themselves in your shared sound. In "Call plays on", pick your headset or speakers.</p>}
     {callCaptured && <p class="share-audio-warning" role="status" data-testid="call-captured">Your browser can't leave the call out of your shared sound, so your friends hear themselves.{pickSpeaker ? ' In "Call plays on", pick headphones or speakers that aren\'t your system default, or share a browser tab instead.' : " Share a browser tab instead, or use Chrome or Edge on Windows or macOS."}</p>}
