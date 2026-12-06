@@ -3,6 +3,7 @@
 
 import {
   MAX_FILE_BYTES,
+  RESUME_GRACE_MS,
   cleanName,
   isMemberId,
   parseChatBody,
@@ -141,8 +142,12 @@ const LEAVE_CUE_DELAY_MS = 3000;
 const CHAT_CUE_GAP_MS = 1500;
 /** Pings on our share make at most one tone this often. */
 const PING_CUE_GAP_MS = 1000;
-/** A friend who left and isn't back within this long has taken their files with them. */
-const MEMBER_GONE_MS = 30_000;
+/**
+ * A friend who left and isn't back within this long has taken their files with them, and an away
+ * friend's seat goes. They can come back under their id until the server's resume grace ends, so
+ * this must never be shorter than that.
+ */
+const MEMBER_GONE_MS = RESUME_GRACE_MS;
 /** Retry a failed credentials fetch after this long; a reconnect also refetches. */
 const ICE_RETRY_MS = 60_000;
 const ICE_MIN_REFRESH_MS = 10_000;

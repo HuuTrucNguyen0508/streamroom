@@ -19,6 +19,8 @@ export const PING_INTERVAL_MS = 20_000;
  * without a close reaching either side. The server frees its seat; the client reconnects and resumes.
  */
 export const SILENT_DROP_MS = 50_000;
+/** How long a member who dropped (not pressed Leave) may come back with their resume token. */
+export const RESUME_GRACE_MS = 30_000;
 export const MAX_NAME_LENGTH = 32;
 /** Chat text limit in UTF-16 units, after cleaning. Longer messages are refused, not truncated. */
 export const MAX_CHAT_TEXT = 2000;

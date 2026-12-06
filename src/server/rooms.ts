@@ -6,6 +6,7 @@ import {
   CHAT_HISTORY,
   CHAT_HISTORY_BYTES,
   DEFAULT_SEATS,
+  RESUME_GRACE_MS,
   type ChatBody,
   type ChatEntry,
   randomId,
@@ -101,7 +102,7 @@ export class Rooms {
   constructor(opts: RoomsOptions = {}) {
     this.maxMembers = opts.maxMembers ?? DEFAULT_SEATS;
     this.capacityOf = opts.capacityOf ?? (() => undefined);
-    this.resumeGraceMs = opts.resumeGraceMs ?? 30_000;
+    this.resumeGraceMs = opts.resumeGraceMs ?? RESUME_GRACE_MS;
     this.now = opts.now ?? (() => Date.now());
     this.makeId = opts.makeId ?? randomId;
   }
