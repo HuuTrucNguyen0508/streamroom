@@ -1,6 +1,8 @@
 // Signaling protocol shared by the server and the browser.
 // Everything that crosses the wire is parsed here; the rest of the code trusts these types.
 
+import { isBoardUpdate } from "./board.ts";
+
 /** Seats per room: the host picks a number when creating it. Mesh calls get heavy past ~10. */
 export const DEFAULT_SEATS = 3;
 export const MIN_SEATS = 2;
@@ -148,13 +150,22 @@ export type ClientMessage =
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
   | { t: "chat"; body: ChatBody }
+  /** One Yjs update to the room's board, base64. */
+  | { t: "board"; update: string }
   | { t: "ping" };
 
 export type JoinError = "full" | "locked";
-export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | "slow_down";
+/** Refusals of a board update. The update is dropped; nobody else sees it. */
+export const BOARD_ERRORS = ["board_full", "board_invalid", "board_slow_down"] as const;
+export type BoardError = (typeof BOARD_ERRORS)[number];
+export type ErrorCode = JoinError | BoardError | "bad_request" | "not_joined" | "not_host" | "slow_down";
 
 export type ServerMessage =
-  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[] }
+  /**
+   * `board`: the room's whole board as one update. `boardEpoch` names this room's lifetime: a room
+   * that emptied and started again at the same invite has a new one, and a board of its own.
+   */
+  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
   /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
@@ -163,6 +174,8 @@ export type ServerMessage =
   | { t: "room"; hostId: MemberId | null; locked: boolean }
   | { t: "signal"; from: MemberId; data: SignalData }
   | { t: "chat"; entry: ChatEntry }
+  /** A friend's board update, relayed as they sent it. */
+  | { t: "board"; update: string }
   | { t: "pong" };
 
 export interface RoomPeek {
@@ -316,6 +329,8 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const body = parseChatBody(v.body);
       return body === null ? null : { t: "chat", body };
     }
+    case "board":
+      return isBoardUpdate(v.update) ? { t: "board", update: v.update } : null;
     case "ping":
       return { t: "ping" };
     default:
