@@ -677,6 +677,106 @@ describe("Board sync", () => {
     expect(r.errors).toEqual([]);
     expect(bo.board.content.notes).toBe("x".repeat(80));
   });
+
+  it("keeps a draft when a replayed notes edit sits on a remote splice boundary after compaction", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.editNotes("Plan:\nBuy milk.\n");
+    settle();
+
+    r.drop(bo);
+    bo.board.editNotes("Plan:\nBuy milk and eggs.\n");
+    ada.board.editNotes("Plan for Saturday:\nBuy milk. Call Sam.\n");
+    settle();
+
+    // Trigger compaction before Bo rejoins.
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c1", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+
+    r.rejoin(bo);
+    settle();
+    expect(ada.board.content.notes).toBe("Plan for Saturday:\nBuy milk. Call Sam.\n");
+    expect(bo.board.content.notes).toBe("Plan for Saturday:\nBuy milk. Call Sam.\n");
+    expect(bo.board.refusedNotes.map((d) => d.text)).toEqual(["Plan:\nBuy milk and eggs.\n"]);
+  });
+
+  it("collapses multiple conflicting keystrokes during one rebase into a single draft", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.editNotes("hello world");
+    settle();
+
+    r.drop(bo);
+    for (const next of ["he1lo world", "he12lo world", "he123lo world", "he1234lo world", "he12345lo world"]) {
+      bo.board.editNotes(next);
+    }
+    ada.board.editNotes("hi there");
+    settle();
+
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c2", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+
+    r.rejoin(bo);
+    settle();
+    expect(bo.board.content.notes).toBe("hi there");
+    expect(bo.board.refusedNotes.map((d) => d.text)).toEqual(["he12345lo world"]);
+  });
+
+  it("replays edits made before the first joined snapshot onto the initial board", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    ada.board.addItem("Already there");
+    settle();
+
+    // Bo edits locally before his first `joined` arrives.
+    const sent: BoardUpdate[] = [];
+    const boConn = "early-bo";
+    const bo = new Board({
+      send: (update) => {
+        sent.push(update);
+        const effects = r.rooms.board(boConn, update);
+        for (const e of effects) {
+          if (e.kind !== "send") continue;
+          if (e.to === boConn && e.msg.t === "board-reply") bo.reply(e.msg);
+          if (e.to === ada.conn && e.msg.t === "board") ada.board.receive(e.msg.update);
+        }
+      },
+      changed: () => undefined,
+      notice: () => undefined,
+      name: () => "Bo",
+    });
+    expect(bo.addItem("Before join")).toBeNull();
+    expect(bo.editNotes("Early note")).toBeNull();
+    expect(sent).toHaveLength(0);
+
+    const joined = r.rooms.join(boConn, ROOM, "Bo", state, null, false, bo.writerId);
+    const msg = joined.effects.find((e) => e.kind === "send" && e.to === boConn && e.msg.t === "joined");
+    if (msg?.kind !== "send" || msg.msg.t !== "joined") throw new Error("join failed");
+    expect(bo.joined(msg.msg.boardEpoch, { board: msg.msg.board, generation: msg.msg.boardGeneration, settled: msg.msg.boardSettled })).toBe(true);
+    settle();
+
+    expect(texts(bo)).toEqual(["Already there", "Before join"]);
+    expect(texts(ada.board)).toEqual(["Already there", "Before join"]);
+    expect(ada.board.content.notes).toBe("Early note");
+    expect(bo.content.notes).toBe("Early note");
+    bo.close();
+  });
 });
 
 describe("Board limits", () => {

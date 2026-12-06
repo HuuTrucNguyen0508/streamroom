@@ -144,11 +144,12 @@ export class Board {
     this.clearTimer();
     this.retrying = false;
     this.online = true;
+    const first = this.epoch === null;
     const reset = epoch !== this.epoch;
     if (reset) {
-      const lostEdits = this.epoch !== null && this.queue.length > 0;
+      const lostEdits = !first && this.queue.length > 0;
       this.epoch = epoch;
-      this.rebase(snapshot, true);
+      this.rebase(snapshot, !first, true);
       if (lostEdits) this.options.notice("The room restarted before your board changes were shared.");
     } else if (snapshot.generation !== this.generation || (this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.code !== "ok")) {
       this.rebase(snapshot);
@@ -216,7 +217,7 @@ export class Board {
     if (wasPending !== this.pending) this.options.changed(false);
   }
 
-  private rebase(snapshot: BoardSnapshot, reset = false): void {
+  private rebase(snapshot: BoardSnapshot, drop = false, baseline = drop): void {
     const bytes = fromBase64(snapshot.board);
     if (!bytes) return;
     const doc = new Y.Doc();
@@ -228,13 +229,13 @@ export class Board {
       return;
     }
     const before = this.snapshot;
-    const batch = reset ? null : this.batch;
+    const batch = drop ? null : this.batch;
     const receipt = snapshot.settled;
     const settled = receipt?.seq === batch?.message.seq && receipt?.generation === batch?.message.generation ? receipt : null;
     const uncertain = batch && !receipt && snapshot.generation > batch.message.generation
       && this.queue[0]?.action.kind === "notes";
     const handled = batch && (settled || uncertain) ? batch.count : 0;
-    const later = reset ? [] : this.queue.slice(handled);
+    const later = drop ? [] : this.queue.slice(handled);
     const refused = handled > 0 && settled?.code !== "ok" ? this.queue[handled - 1]?.action : undefined;
     this.clearTimer();
     this.doc.destroy();
@@ -247,18 +248,19 @@ export class Board {
     this.queuedBytes = 0;
     this.batch = null;
     this.retrying = false;
-    if (refused) this.keepDraft(refused);
+    let draft = refused?.kind === "notes" ? refused : undefined;
     let conflicts = 0;
     for (const { action } of later) {
       if (this.replay(action)) continue;
-      this.keepDraft(action);
+      if (action.kind === "notes") draft = action;
       conflicts++;
     }
+    if (draft) this.keepDraft(draft);
     this.trackPending();
     this.refresh();
     this.notesChanged(before.notes, this.snapshot.notes);
     const changed = before.notes !== this.snapshot.notes || JSON.stringify(before.items) !== JSON.stringify(this.snapshot.items);
-    this.options.changed(!reset && !refused && changed);
+    this.options.changed(!baseline && !refused && changed);
     if (refused && settled && settled.code !== "ok") {
       const edit = refused.kind === "notes" ? "your notes edit" : "your checklist edit";
       const later = conflicts ? " Some later edits conflicted with the shared board." : "";
@@ -580,14 +582,14 @@ export function textSplice(current: string, next: string): TextSplice {
   return { start, removed: current.length - start - end, inserted: next.slice(start, next.length - end) };
 }
 
-/** Move a splice past non-overlapping changes. Preserve overlapping edits as a draft. */
+/** Move a splice past non-overlapping changes. Preserve ambiguous or overlapping edits as a draft. */
 function rebaseSplice(base: string, current: string, splice: TextSplice): TextSplice | null {
   if (base === current) return splice;
   const remote = textSplice(base, current);
-  if (remote.start + remote.removed <= splice.start) {
+  if (remote.start + remote.removed < splice.start) {
     return { ...splice, start: splice.start + remote.inserted.length - remote.removed };
   }
-  if (splice.start + splice.removed <= remote.start) return splice;
+  if (splice.start + splice.removed < remote.start) return splice;
   return null;
 }
 
