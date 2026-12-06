@@ -124,9 +124,15 @@ export class PeerLink {
     return next !== null && next !== sdpFingerprint(current);
   }
 
-  /** Send our pending offer again: one sent while signaling was down never arrived. */
+  /**
+   * Signaling is back at both ends. Send our pending offer again: one sent while it was down never
+   * arrived. With none pending, a link that isn't connected may be missing candidates trickled
+   * meanwhile, so restart ICE rather than wait for it to fail.
+   */
   resendOffer(): void {
-    if (!this.closed && this.pc.signalingState === "have-local-offer") this.sendDescription();
+    if (this.closed) return;
+    if (this.pc.signalingState === "have-local-offer") this.sendDescription();
+    else if (this.pc.signalingState === "stable" && this.state !== "connected") this.restartIce();
   }
 
   /** A new reliable channel on the existing connection. No renegotiation once the first one exists. */

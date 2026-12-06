@@ -1261,7 +1261,12 @@ describe("links that outlive a signaling drop", () => {
     hold: Promise<void> | null = null;
     onicecandidate: ((e: { candidate: { toJSON(): object } | null }) => void) | null = null;
     ondatachannel: ((e: { channel: FakeChannel }) => void) | null = null;
+    onconnectionstatechange: (() => void) | null = null;
+    iceRestarts = 0;
     constructor() { FakePC.all.push(this); }
+    restartIce() { this.iceRestarts++; }
+    /** The browser reports a new connection state. */
+    become(state: RTCPeerConnectionState) { this.connectionState = state; this.onconnectionstatechange?.(); }
     addEventListener() {}
     createDataChannel(label: string) { const c = new FakeChannel(label); this.channels.push(c); return c; }
     close() { this.closed = true; }
@@ -1516,6 +1521,29 @@ describe("links that outlive a signaling drop", () => {
     expect(pcs()[2]!.closed).toBe(true);
     expect(pcs()).toHaveLength(4);
     expect(seat(call, dana.id)).toMatchObject({ away: false });
+  });
+
+  it("restarts ICE on a friend's return when their link is settled but not connected", () => {
+    start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    // Candidates Dana trickled while we were offline were lost: her link is stuck checking.
+    signal.events!.drop();
+    danaPc!.connectionState = "disconnected";
+    rejoin(member, [dana, eli]);
+    expect(danaPc!.closed).toBe(false);
+    expect(danaPc!.iceRestarts).toBe(1);
+    expect(eliPc!.iceRestarts).toBe(0);
+    // Her own blip, same again.
+    signal.events!.message({ t: "member-left", id: dana.id });
+    signal.events!.message({ t: "member-joined", member: dana });
+    expect(danaPc!.iceRestarts).toBe(2);
+    // A pending offer is resent instead: it restarts nothing.
+    danaPc!.signalingState = "have-local-offer";
+    danaPc!.localDescription = { type: "offer", sdp: "offer-sdp" };
+    signal.sent = [];
+    rejoin(member, [dana, eli]);
+    expect(danaPc!.iceRestarts).toBe(2);
+    expect(signals().map((s) => s.to)).toEqual([dana.id]);
   });
 
   it("keeps a link whose other end opens a second control channel", () => {
