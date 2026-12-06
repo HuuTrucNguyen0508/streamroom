@@ -14,10 +14,10 @@ async function friend(browser: Browser, name: string): Promise<Page> {
   return page;
 }
 
-async function join(page: Page, url: string, name: string): Promise<void> {
+async function join(page: Page, url: string, name: string, mic = true): Promise<void> {
   await page.goto(url);
   await page.getByLabel("Your name").fill(name);
-  const button = page.getByRole("button", { name: "Join room", exact: true });
+  const button = page.getByRole("button", { name: mic ? "Join room" : "Join without mic", exact: true });
   await expect(button).toBeEnabled();
   await button.click();
   await expect(page.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
@@ -35,7 +35,7 @@ const memberIds = (page: Page) => page.evaluate(() => (window as unknown as { __
 const blip = (page: Page) => page.evaluate(() => (window as unknown as { __streamroom: { sig: { ws: WebSocket | null } } }).__streamroom.sig.ws?.close());
 
 type Internals = {
-  remotes: Map<string, { info: { name: string }; link: { pc: RTCPeerConnection } | null }>;
+  remotes: Map<string, { info: { name: string }; link: { pc: RTCPeerConnection; polite: boolean } | null }>;
   sig: { ws: WebSocket | null; connect(): void };
   replaceLink(remote: unknown): void;
 };
@@ -84,13 +84,60 @@ async function grows(label: string, read: () => Promise<number>, timeout = 8_000
   await expect.poll(read, { message: label, timeout, intervals: [250] }).toBeGreaterThan(start);
 }
 
-async function room(browser: Browser, baseURL: string, names: string[]): Promise<Page[]> {
+async function room(browser: Browser, baseURL: string, names: string[], mic = true): Promise<Page[]> {
   const pages = await Promise.all(names.map((n) => friend(browser, n)));
   const host = pages[0]!.context().request;
   await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL }, data: { passphrase } });
   const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL } })).json()) as { id: string };
-  for (const [i, n] of names.entries()) await join(pages[i]!, `${baseURL}/r/${id}`, n);
+  for (const [i, n] of names.entries()) await join(pages[i]!, `${baseURL}/r/${id}`, n, mic);
   return pages;
+}
+
+/** Ada and Ben by role: the impolite side offers first and opens the channels. */
+async function sides(ada: Page, ben: Page) {
+  const adaPolite = await ada.evaluate(() => [...(window as unknown as Win).__streamroom.remotes.values()][0]!.link!.polite);
+  const [polite, impolite] = adaPolite ? [ada, ben] : [ben, ada];
+  return { polite, impolite, politeName: adaPolite ? "Ada" : "Ben", impoliteName: adaPolite ? "Ben" : "Ada" };
+}
+
+/**
+ * Build a new link to `name` but leave the old connection open and unheard, as when its close never
+ * reaches the friend: their end keeps the old connection, still looking alive, and only the new one's
+ * certificate tells them it's gone.
+ */
+const rebuildUnseen = (page: Page, name: string) => page.evaluate((name) => {
+  const call = (window as unknown as Win).__streamroom;
+  const remote = [...call.remotes.values()].find((r) => r.info.name === name)!;
+  const old = remote.link as unknown as { closed: boolean; close(): void };
+  old.close = () => { old.closed = true; };
+  call.replaceLink(remote);
+}, name);
+
+const signalingState = (page: Page, name: string) => page.evaluate((name) => {
+  const call = (window as unknown as Win).__streamroom;
+  return [...call.remotes.values()].find((r) => r.info.name === name)?.link?.pc.signalingState ?? "none";
+}, name);
+
+/** Both ends on new connections that carry the share, a ping on it, and a file. */
+async function recovered(polite: Page, impolite: Page, politeName: string, impoliteName: string): Promise<void> {
+  await expect.poll(async () => (await inbound(polite, impoliteName)).state, { timeout: 20_000 }).toBe("connected");
+  await expect.poll(async () => (await inbound(impolite, politeName)).state, { timeout: 20_000 }).toBe("connected");
+  expect(await samePc(polite, impoliteName)).toBe(false);
+  expect(await samePc(impolite, politeName)).toBe(false);
+  await grows(`${politeName} sees ${impoliteName}'s screen again`, async () => (await inbound(polite, impoliteName)).frames);
+  // The new link's draw channel carries a ping.
+  await expect(polite.locator(".stage-frame video")).toBeVisible();
+  const box = (await polite.locator(".stage-frame video").boundingBox())!;
+  await polite.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(impolite.getByTestId("ping-announcer")).toHaveText(`${politeName} pinged this screen`);
+  // And its control channel a download.
+  await impolite.getByTestId("chat-toggle").click();
+  await impolite.getByTestId("chat-file-input").setInputFiles({ name: "after.bin", mimeType: "application/octet-stream", buffer: randomBytes(50_000) });
+  await impolite.getByTestId("chat-send").click();
+  await polite.getByTestId("chat-toggle").click();
+  const card = polite.locator('[data-testid="file-card"][data-name="after.bin"]');
+  await card.getByRole("button", { name: "Download" }).click();
+  await expect(card.getByRole("button", { name: "Save" })).toBeVisible({ timeout: 20_000 });
 }
 
 test("a friend who blips keeps their id, their posted file and the viewer's chosen screen", async ({ browser, baseURL }) => {
@@ -296,5 +343,85 @@ test("a link rebuilt during a blip recovers, and the other friends' links stay a
     await grows("Cy still hears Ada", async () => (await inbound(cy!, "Ada")).packets);
   } finally {
     for (const p of [ada!, ben!, cy!]) await p.context().close();
+  }
+});
+
+test("a friend's new connection replaces a link whose close never arrived: the impolite side rebuilds", async ({ browser, baseURL }) => {
+  const [ada, ben] = await room(browser, baseURL!, ["Ada", "Ben"], false);
+  try {
+    const { polite, impolite, politeName, impoliteName } = await sides(ada!, ben!);
+    await share(impolite);
+    await expect.poll(async () => (await inbound(polite, impoliteName)).frames).toBeGreaterThan(0);
+    for (const p of [ada!, ben!]) await keepPcs(p);
+
+    // The new link offers at once; the polite side, with no mic, sees a new certificate and starts over.
+    await rebuildUnseen(impolite, politeName);
+    await recovered(polite, impolite, politeName, impoliteName);
+  } finally {
+    for (const p of [ada!, ben!]) await p.context().close();
+  }
+});
+
+test("a friend's new connection replaces a link whose close never arrived: the polite side rebuilds, and answers an offer sent again", async ({ browser, baseURL }) => {
+  const [ada, ben] = await room(browser, baseURL!, ["Ada", "Ben"], false);
+  try {
+    const { polite, impolite, politeName, impoliteName } = await sides(ada!, ben!);
+    for (const p of [ada!, ben!]) await keepPcs(p);
+
+    // The impolite side goes off the room; meanwhile the polite side, with no mic and so nothing to
+    // offer, builds a new link, and the impolite side starts a share whose offer can't go out.
+    await hold(impolite);
+    await expect(seatOf(polite, impoliteName)).toContainText("Reconnecting");
+    await rebuildUnseen(polite, impoliteName);
+    await share(impolite);
+    await expect.poll(() => signalingState(impolite, politeName)).toBe("have-local-offer");
+    expect(await samePc(impolite, politeName)).toBe(true);
+
+    // Back on the room, the offer goes again. The polite side's new link answers it with its own
+    // certificate, so the impolite side drops that answer and starts over too.
+    await release(impolite);
+    await expect(impolite.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
+    await recovered(polite, impolite, politeName, impoliteName);
+  } finally {
+    for (const p of [ada!, ben!]) await p.context().close();
+  }
+});
+
+test("a link that never connected is built again when the friend is back, even with no mic on either side", async ({ browser, baseURL }) => {
+  const ada = await friend(browser, "Ada"), ben = await friend(browser, "Ben");
+  try {
+    // Each side's first connection never hands out an ICE candidate, so it negotiates but never connects.
+    for (const p of [ada, ben]) await p.addInitScript(() => {
+      const Real = RTCPeerConnection;
+      let first = true;
+      window.RTCPeerConnection = class extends Real {
+        constructor(config?: RTCConfiguration) {
+          super(config);
+          if (first) Object.defineProperty(this, "onicecandidate", { set() {}, get: () => null });
+          first = false;
+        }
+      };
+    });
+    const host = ada.context().request;
+    await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
+    const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! } })).json()) as { id: string };
+    await join(ada, `${baseURL}/r/${id}`, "Ada", false);
+    await join(ben, `${baseURL}/r/${id}`, "Ben", false);
+    const { polite, impolite, politeName, impoliteName } = await sides(ada, ben);
+    await expect.poll(() => signalingState(impolite, politeName)).toBe("stable");
+    for (const p of [ada, ben]) await keepPcs(p);
+    await impolite.waitForTimeout(1_000);
+    expect((await inbound(impolite, politeName)).state).not.toBe("connected");
+
+    // The impolite side blips. The polite side lets go of the dead link and builds a new one that
+    // waits for an offer; the impolite side, back, mustn't keep its own dead one.
+    await blip(impolite);
+    await expect(impolite.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(async () => (await inbound(impolite, politeName)).state, { timeout: 20_000 }).toBe("connected");
+    await expect.poll(async () => (await inbound(polite, impoliteName)).state, { timeout: 20_000 }).toBe("connected");
+    expect(await samePc(impolite, politeName)).toBe(false);
+    expect(await samePc(polite, impoliteName)).toBe(false);
+  } finally {
+    for (const p of [ada, ben]) await p.context().close();
   }
 });
