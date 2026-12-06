@@ -26,7 +26,8 @@
   "dependencies": {
     "@noble/hashes": "2.4.0",
     "@sapphi-red/web-noise-suppressor": "0.4.1",
-    "preact": "^11.1.1"
+    "preact": "^11.1.1",
+    "yjs": "13.6.33"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261106.1",

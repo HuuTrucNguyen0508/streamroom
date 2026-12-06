@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { type RoomId, MAX_MESSAGE_BYTES, isDeliberateLeave, isRoomId, newRoomId, parseSeats, randomId } from "../shared/protocol.ts";
 import { Rooms, type ConnId, type Effect } from "./rooms.ts";
-import { SignalingSession, closeCode } from "./signaling.ts";
+import { SignalingSession, applyEffects } from "./signaling.ts";
 import { iceServers } from "./turn.ts";
 
 import { HostAttempts, RoomInvites, hostCookie, hostToken, isHost, parsePermanentRooms, parseRoomRequest, passphraseMatches, sameOrigin } from "../shared/host.ts";
@@ -210,18 +210,7 @@ async function route(req: Request, server: Server<SocketData>): Promise<Response
 // Signaling
 
 function apply(effects: Effect[]): void {
-  for (const effect of effects) {
-    const socket = sockets.get(effect.to);
-    if (!socket) continue;
-    if (effect.kind === "close") {
-      sockets.delete(effect.to);
-      // A half-open socket may refuse to close; the join that replaced it must still go out.
-      try { socket.close(closeCode(effect.reason), effect.reason); } catch { /* Already dead. */ }
-      apply(rooms.leave(effect.to));
-    } else if (socket.readyState === 1) {
-      socket.send(JSON.stringify(effect.msg));
-    }
-  }
+  applyEffects(effects, sockets, rooms);
 }
 
 const server = Bun.serve<SocketData>({
@@ -255,6 +244,7 @@ const server = Bun.serve<SocketData>({
   },
   websocket: {
     maxPayloadLength: MAX_MESSAGE_BYTES,
+    closeOnBackpressureLimit: true,
     // Keep the existing explicit 15-second ping/pong heartbeat.
     idleTimeout: 0,
     sendPings: false,
@@ -268,6 +258,8 @@ const server = Bun.serve<SocketData>({
     },
     pong(ws) { ws.data.alive = true; },
     message(ws, raw) {
+      // Ignore frames from a socket we already closed or replaced, as the worker does.
+      if (sockets.get(ws.data.conn) !== ws) return;
       invites.touch(ws.data.room);
       apply(ws.data.session.receive(typeof raw === "string" ? raw : new ArrayBuffer(0)));
     },

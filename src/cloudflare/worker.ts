@@ -1,6 +1,6 @@
 import { DEFAULT_SEATS, PING_INTERVAL_MS, SILENT_DROP_MS, cleanName, isDeliberateLeave, isRoomId, newRoomId, parseSeats, randomId, type RoomId } from "../shared/protocol.ts";
 import { Rooms, type Effect } from "../server/rooms.ts";
-import { SignalingSession, closeCode } from "../server/signaling.ts";
+import { SignalingSession, applyEffects } from "../server/signaling.ts";
 import { cloudflareIce, type TurnSecrets } from "./turn.ts";
 
 import { ROOM_IDLE_MS, HostAttempts, hostCookie, hostToken, isHost, parsePermanentRooms, parseRoomRequest, passphraseMatches, sameOrigin, type PermanentRoom } from "../shared/host.ts";
@@ -190,6 +190,9 @@ export class Room {
       this.apply(this.rooms.leave(conn, deliberate));
     };
     socket.addEventListener("message", (event) => {
+      // workerd still delivers frames that arrive after we close a socket (replaced, dropped, swept).
+      // Acting on them would seat a member whose socket is gone, and nothing would ever remove it.
+      if (this.sockets.get(conn) !== socket) return;
       this.lastHeard.set(conn, Date.now());
       this.apply(session.receive(event.data));
     });
@@ -222,20 +225,7 @@ export class Room {
   }
 
   private apply(effects: Effect[]): void {
-    for (const effect of effects) {
-      const socket = this.sockets.get(effect.to);
-      if (!socket) continue;
-      if (effect.kind === "close") {
-        this.sockets.delete(effect.to);
-        this.forget(effect.to);
-        // A half-open socket may refuse to close; the join that replaced it must still go out.
-        try { socket.close(closeCode(effect.reason), effect.reason); } catch { /* Already dead. */ }
-        // Replaced connections were already removed by Rooms.join().
-        this.apply(this.rooms.leave(effect.to));
-      } else if (socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify(effect.msg));
-      }
-    }
+    applyEffects(effects, this.sockets, this.rooms, (conn) => this.forget(conn));
   }
 }
 

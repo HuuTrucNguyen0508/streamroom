@@ -90,6 +90,9 @@ describe("leave and strain wording", () => {
     expect(now).toEqual({ names: ["Sam", "Ana", "Lee"], files: 3 });
     expect(leaveNote(now)).toBe("Sam, Ana and Lee are still downloading your files. Leaving now stops the downloads.");
     expect(leaveNote({ names: ["Sam"], files: 1 })).toBe("Sam is still downloading your file. Leaving now stops the download.");
+    expect(leaveNote({ names: [], files: 0 }, { unsent: true, drafts: 0 })).toBe("Some board changes haven't synced yet. Leaving now discards them.");
+    expect(leaveNote({ names: [], files: 0 }, { unsent: false, drafts: 1 })).toBe("You have an unshared notes draft on the board. Leaving now discards it.");
+    expect(leaveNote({ names: [], files: 0 }, { unsent: true, drafts: 2 })).toBe("Some board changes haven't synced yet, and you have unshared notes drafts. Leaving now discards them.");
   });
 
   it("says who gets a worse share and why, with a tip only when there's nothing lighter", () => {

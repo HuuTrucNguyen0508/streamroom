@@ -1,6 +1,8 @@
 // Signaling protocol shared by the server and the browser.
 // Everything that crosses the wire is parsed here; the rest of the code trusts these types.
 
+import { BOARD_MAX_UPDATE_BASE64, isBoardUpdate } from "./board.ts";
+
 /** Seats per room: the host picks a number when creating it. Mesh calls get heavy past ~10. */
 export const DEFAULT_SEATS = 3;
 export const MIN_SEATS = 2;
@@ -11,7 +13,8 @@ export function parseSeats(v: unknown): number | null {
   const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v;
   return typeof n === "number" && Number.isInteger(n) && n >= MIN_SEATS && n <= MAX_SEATS ? n : null;
 }
-export const MAX_MESSAGE_BYTES = 64 * 1024;
+export const MAX_NON_BOARD_MESSAGE_BYTES = 64 * 1024;
+export const MAX_MESSAGE_BYTES = BOARD_MAX_UPDATE_BASE64 + 128;
 /** Clients ping this often. */
 export const PING_INTERVAL_MS = 20_000;
 /**
@@ -32,7 +35,7 @@ export const MAX_FILE_BYTES = 1024 ** 3;
 export const MAX_FILE_NAME = 255;
 
 /** Room IDs are 16 random bytes (128 bits) encoded as unpadded base64url: 22 chars. */
-const ROOM_ID_RE = /^[A-Za-z0-9_-]{22}$/;
+const ID_128_RE = /^[A-Za-z0-9_-]{22}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const MEMBER_ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
 const FILE_ID_RE = /^[A-Za-z0-9_-]{16}$/;
@@ -43,7 +46,7 @@ export type MemberId = string & { readonly __brand: "MemberId" };
 export type FileId = string & { readonly __brand: "FileId" };
 
 export function isRoomId(value: unknown): value is RoomId {
-  return typeof value === "string" && ROOM_ID_RE.test(value);
+  return typeof value === "string" && ID_128_RE.test(value);
 }
 
 /** The room in a pasted invite: a bare room code, or any link with /r/<code> in it. */
@@ -143,18 +146,36 @@ export type ClientMessage =
    * `keep`: a live tab reconnecting after a drop asks to keep its member id, so friends' file cards
    * and screen pins still point at it. A reload never sends it: its files and links are gone.
    */
-  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true }
+  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string }
   | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
   | { t: "chat"; body: ChatBody }
+  | BoardUpdate
   | { t: "ping" };
 
 export type JoinError = "full" | "locked";
 export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | "slow_down";
 
+/** One base64 Yjs update with a sequence number local to the tab. */
+export type BoardUpdate = { t: "board"; seq: number; generation: number; update: string };
+export type BoardRejection = { code: "board_full" | "board_invalid"; message: string };
+/** The last batch settled for this writer, in the generation it was sent from. */
+export type BoardSettlement = Pick<BoardUpdate, "seq" | "generation"> & ({ code: "ok" } | BoardRejection);
+/** The current Yjs history and the receiving tab's last settled batch. */
+export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null };
+export type BoardReply =
+  | { t: "board-reply"; seq: number; code: "ok" }
+  | { t: "board-reply"; seq: number; code: "board_slow_down" }
+  | ({ t: "board-reply"; seq: number; code: "board_stale" } & BoardSnapshot)
+  | ({ t: "board-reply"; seq: number } & BoardRejection & BoardSnapshot);
+
 export type ServerMessage =
-  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[] }
+  /**
+   * `board`: the room's whole board as one update. `boardEpoch` names this room's lifetime: a room
+   * that emptied and started again at the same invite has a new one, and a board of its own.
+   */
+  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
   /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
@@ -163,6 +184,10 @@ export type ServerMessage =
   | { t: "room"; hostId: MemberId | null; locked: boolean }
   | { t: "signal"; from: MemberId; data: SignalData }
   | { t: "chat"; entry: ChatEntry }
+  /** A friend's board update, relayed as they sent it. */
+  | { t: "board"; update: string }
+  | ({ t: "board-snapshot" } & BoardSnapshot)
+  | BoardReply
   | { t: "pong" };
 
 export interface RoomPeek {
@@ -292,14 +317,16 @@ export function parseClientMessage(raw: string): ClientMessage | null {
   } catch {
     return null;
   }
-  if (!isObject(v)) return null;
+  if (!isObject(v) || (v.t !== "board" && raw.length > MAX_NON_BOARD_MESSAGE_BYTES)) return null;
   switch (v.t) {
     case "join": {
       const name = cleanName(v.name);
       const state = parseState(v.state);
       if (!isRoomId(v.room) || name === null || state === null) return null;
+      const { boardWriter } = v;
+      if (boardWriter !== undefined && (typeof boardWriter !== "string" || !ID_128_RE.test(boardWriter))) return null;
       const resume = typeof v.resume === "string" && TOKEN_RE.test(v.resume) ? v.resume : null;
-      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true as const } : {}) };
+      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}) };
     }
     case "signal": {
       const data = parseSignal(v.data);
@@ -316,6 +343,12 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const body = parseChatBody(v.body);
       return body === null ? null : { t: "chat", body };
     }
+    case "board":
+      return typeof v.seq === "number" && Number.isSafeInteger(v.seq) && v.seq > 0
+          && typeof v.generation === "number" && Number.isSafeInteger(v.generation) && v.generation >= 0
+          && isBoardUpdate(v.update)
+        ? { t: "board", seq: v.seq, generation: v.generation, update: v.update }
+        : null;
     case "ping":
       return { t: "ping" };
     default:

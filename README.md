@@ -111,6 +111,16 @@ Limits:
 - The sender must stay in the room with the tab open until everyone has the file. If the sender leaves or reloads the page, their earlier files can no longer be downloaded; share them again. While a friend is still downloading one of your files, **Leave** asks first, and your browser may also ask before you close or reload the tab. A brief connection drop is fine: once the sender is back, their files download again, and a download that was running picks up where it stopped.
 - Received files stay in the tab's memory until saved and dismissed, or until the tab leaves the room.
 
+## Board
+
+Open **Board** in the call controls for a checklist and notes the whole room shares. Everyone in the call can add items, edit them in place, tick them off (the item says who ticked it), move them up or down (the arrow buttons, or **Alt+↑** and **Alt+↓** while editing an item), and remove them. Below the checklist is a plain-text notes box several people can type in at once; their edits merge, and your cursor stays where it was. Changes show up for everyone as they're made. If your connection drops, keep editing: your changes are sent when you're back, and friends' changes while you were away arrive then too. While the board is closed, a dot on **Board** says someone changed it. The board shares the side of the screen with the chat, so opening one closes the other.
+
+**Copy as Markdown** and **Download .md** export the board: a title with the date, the checklist as `- [x] item (ticked by Ada)` and `- [ ] item`, then the notes under a `## Notes` heading.
+
+If the server refuses a notes edit or can't confirm it after reconnecting, look under **Unshared notes draft**. You can copy each draft or dismiss it when you're done.
+
+Like chat, the board lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts. Limits: 100 items, 200 characters an item, and 20,000 characters of notes.
+
 ## Point and draw
 
 Press the pen in a shared screen's caption to point and draw on it. Everyone watching that screen sees your pointer with your name, and your strokes in your color. Hold the mouse button, or touch and drag, to draw. A stroke stays for a few seconds after you let go, then fades. The eraser clears your own strokes, and **Esc** or the pen puts the pen down. Clicks pass through to the page again once the pen is down.

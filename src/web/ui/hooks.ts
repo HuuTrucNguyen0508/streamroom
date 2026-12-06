@@ -1,3 +1,4 @@
+import type { RefObject } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Call, CallView } from "../rtc/call.ts";
 
@@ -31,4 +32,36 @@ export function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   const letters = parts.length > 1 ? [parts[0]!, parts[parts.length - 1]!].map((p) => Array.from(p)[0]) : Array.from(parts[0] ?? "?").slice(0, 2);
   return letters.join("").toUpperCase();
+}
+
+/**
+ * A side panel (chat or board) covers the screen on a phone. It follows the visual viewport there, so
+ * the on-screen keyboard doesn't hide its bottom. Returns whether it's in phone layout.
+ */
+export function useSidePanelFit(panelRef: RefObject<HTMLElement | null>): boolean {
+  const [mobile, setMobile] = useState(() => matchMedia("(max-width: 900px)").matches);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const update = () => {
+      const panel = panelRef.current;
+      if (!panel) return;
+      const narrow = matchMedia("(max-width: 900px)").matches;
+      setMobile(narrow);
+      if (narrow && viewport) {
+        if (Math.abs(viewport.scale - 1) > 0.01) return;
+        panel.style.height = `${viewport.height}px`;
+        panel.style.top = `${viewport.offsetTop}px`;
+      } else { panel.style.height = ""; panel.style.top = ""; }
+    };
+    update();
+    viewport?.addEventListener("resize", update);
+    viewport?.addEventListener("scroll", update);
+    window.addEventListener("resize", update);
+    return () => {
+      viewport?.removeEventListener("resize", update);
+      viewport?.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+  return mobile;
 }

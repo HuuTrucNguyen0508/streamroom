@@ -1,0 +1,611 @@
+// The room's shared board on this tab: one Yjs document holding the checklist and the notes.
+// Local edits go out in order, batched while typing. The queue retains updates until the server
+// acknowledges them, including edits made while the socket is down.
+
+import * as Y from "yjs";
+import {
+  BOARD_REFILL_MS,
+  MAX_BOARD_ITEMS,
+  MAX_BOARD_POSITION,
+  MAX_BOARD_UPDATE_BYTES,
+  MAX_ITEM_TEXT,
+  MAX_NOTES,
+  fromBase64,
+  orderKey,
+  toBase64,
+} from "../../shared/board.ts";
+import { MAX_NAME_LENGTH, randomId, type BoardReply, type BoardSnapshot, type BoardUpdate } from "../../shared/protocol.ts";
+
+export interface BoardItem {
+  id: string;
+  text: string;
+  done: boolean;
+  /** Who ticked it, by name, so an export reads well. */
+  doneBy: string | null;
+  /** Who added it. */
+  by: string;
+}
+
+export interface BoardContent {
+  /** In list order. */
+  items: BoardItem[];
+  notes: string;
+}
+
+/** Why a local edit was refused. */
+export type BoardRefusal = "empty" | "too_many_items" | "item_too_long" | "notes_too_long" | "order_too_long" | "sync_pending";
+
+export const REFUSALS: Record<BoardRefusal, string> = {
+  empty: "Write something before adding it.",
+  too_many_items: `The checklist holds ${MAX_BOARD_ITEMS} items. Remove one to add another.`,
+  item_too_long: `An item can be ${MAX_ITEM_TEXT} characters long.`,
+  notes_too_long: `Notes can be ${MAX_NOTES.toLocaleString("en")} characters long.`,
+  order_too_long: "The checklist has reached its ordering limit here.",
+  sync_pending: "Too many changes are waiting to sync. Try again once they're shared.",
+};
+
+/** One change to the notes text, as Yjs describes it. */
+export type NotesDelta = { insert?: string | object; retain?: number; delete?: number }[];
+
+/** A friend's change to the notes: the text before and after, and what happened in between. */
+export interface NotesChange {
+  before: string;
+  after: string;
+  delta: NotesDelta;
+}
+
+/** Typing is gathered this long before it goes out. */
+export const BOARD_FLUSH_MS = 100;
+export const BOARD_ACK_MS = 10_000;
+export const BOARD_SAVING_MS = 2_000;
+export const MAX_BOARD_PENDING_BYTES = 1024 * 1024;
+
+type Action =
+  | { kind: "add"; item: BoardItem }
+  | { kind: "text"; id: string; text: string }
+  | { kind: "tick"; id: string; done: boolean; doneBy: string | null }
+  | { kind: "remove"; id: string }
+  | { kind: "move"; id: string; before: string | undefined; after: string | undefined }
+  | { kind: "notes"; base: string; splice: TextSplice };
+
+interface TextSplice {
+  start: number;
+  removed: number;
+  inserted: string;
+}
+
+interface QueuedUpdate {
+  action: Action;
+  bytes: Uint8Array;
+}
+
+interface NotesDraft {
+  id: number;
+  text: string;
+}
+
+function batchKind(action: Action): "add" | "notes" | "grow-notes" | "checklist" {
+  if (action.kind === "notes") return action.splice.inserted.length > action.splice.removed ? "grow-notes" : "notes";
+  return action.kind === "add" ? "add" : "checklist";
+}
+
+export interface BoardOptions {
+  /** Sends one update to the room. */
+  send(update: BoardUpdate): void;
+  /** The board changed; `remote` when the change came from someone else. */
+  changed(remote: boolean): void;
+  notice(message: string): void;
+  /** Our name, stamped on items we add or tick. */
+  name(): string;
+}
+
+export class Board {
+  readonly writerId = randomId(16);
+  private doc = new Y.Doc();
+  /** Run edits here first so queue admission cannot leave unshareable structs in the live doc. */
+  private staging = new Y.Doc();
+  private epoch: string | null = null;
+  private generation = 0;
+  private online = false;
+  private queue: QueuedUpdate[] = [];
+  private queuedBytes = 0;
+  private batch: { count: number; message: BoardUpdate } | null = null;
+  private seq = 0;
+  private retrying = false;
+  private saving = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private savingTimer: ReturnType<typeof setTimeout> | null = null;
+  private snapshot: BoardContent = { items: [], notes: "" };
+  private readonly notesListeners = new Set<(change: NotesChange) => void>();
+  private drafts: NotesDraft[] = [];
+  private draftId = 0;
+
+  constructor(private readonly options: BoardOptions) {}
+
+  get content(): BoardContent {
+    return this.snapshot;
+  }
+
+  get pending(): boolean {
+    return this.queue.length > 0 && (!this.online || this.retrying || this.saving);
+  }
+
+  get unsent(): boolean {
+    return this.queue.length > 0;
+  }
+
+  get refusedNotes(): readonly NotesDraft[] {
+    return this.drafts;
+  }
+
+  dismissRefusedNotes(id: number): void {
+    this.drafts = this.drafts.filter((draft) => draft.id !== id);
+    this.options.changed(false);
+  }
+
+  /** A new epoch is a new room. A new generation is the same board with fresh Yjs history. */
+  joined(epoch: string, snapshot: BoardSnapshot): boolean {
+    this.clearTimer();
+    this.retrying = false;
+    this.online = true;
+    const first = this.epoch === null;
+    const reset = epoch !== this.epoch;
+    if (reset) {
+      const lostEdits = !first && this.queue.length > 0;
+      this.epoch = epoch;
+      this.rebase(snapshot, !first, true);
+      if (lostEdits) this.options.notice("The room restarted before your board changes were shared.");
+    } else if (snapshot.generation !== this.generation || (this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.code !== "ok")) {
+      this.rebase(snapshot);
+    } else {
+      this.receive(snapshot.board);
+    }
+    this.flush();
+    return reset;
+  }
+
+  offline(): void {
+    this.online = false;
+    this.clearTimer();
+    if (this.pending) this.options.changed(false);
+  }
+
+  receive(update: string): void {
+    const bytes = fromBase64(update);
+    if (!bytes) return;
+    try {
+      Y.applyUpdate(this.staging, bytes);
+      const notes = this.doc.getText("notes");
+      const before = this.snapshot.notes;
+      const observe = (event: Y.YTextEvent) => this.notesChanged(before, event.target.toString(), event.delta);
+      const doc = this.doc;
+      const changed = () => {
+        this.refresh();
+        this.options.changed(true);
+      };
+      notes.observe(observe);
+      doc.on("update", changed);
+      try {
+        Y.applyUpdate(doc, bytes);
+      } finally {
+        notes.unobserve(observe);
+        doc.off("update", changed);
+      }
+    } catch (err) {
+      console.warn("board: unreadable update", err);
+    }
+  }
+
+  receiveSnapshot(snapshot: BoardSnapshot): void {
+    if (snapshot.generation <= this.generation) return;
+    this.rebase(snapshot);
+    this.schedule(0);
+  }
+
+  reply(reply: BoardReply): void {
+    if (this.batch?.message.seq !== reply.seq) return;
+    const wasPending = this.pending;
+    const wasUnsent = this.unsent;
+    this.clearTimer();
+    this.retrying = reply.code === "board_slow_down";
+    if (reply.code === "board_slow_down") {
+      this.schedule(BOARD_REFILL_MS + 10);
+    } else if (reply.code === "ok") {
+      for (const { bytes } of this.queue.splice(0, this.batch.count)) this.queuedBytes -= bytes.byteLength;
+      this.batch = null;
+      this.trackPending();
+      this.schedule(0);
+    } else {
+      this.rebase(reply);
+      this.schedule(0);
+    }
+    if (wasPending !== this.pending || wasUnsent !== this.unsent) this.options.changed(false);
+  }
+
+  private rebase(snapshot: BoardSnapshot, drop = false, baseline = drop): void {
+    const bytes = fromBase64(snapshot.board);
+    if (!bytes) return;
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, bytes);
+    } catch (err) {
+      doc.destroy();
+      console.warn("board: unreadable snapshot", err);
+      return;
+    }
+    const before = this.snapshot;
+    const batch = drop ? null : this.batch;
+    const receipt = snapshot.settled;
+    const settled = receipt?.seq === batch?.message.seq && receipt?.generation === batch?.message.generation ? receipt : null;
+    const uncertain = batch && !receipt && snapshot.generation > batch.message.generation
+      && this.queue[0]?.action.kind === "notes";
+    const handled = batch && (settled || uncertain) ? batch.count : 0;
+    const later = drop ? [] : this.queue.slice(handled);
+    const refused = handled > 0 && settled?.code !== "ok" ? this.queue[handled - 1]?.action : undefined;
+    this.clearTimer();
+    this.doc.destroy();
+    this.staging.destroy();
+    this.doc = doc;
+    this.staging = new Y.Doc();
+    Y.applyUpdate(this.staging, bytes);
+    this.generation = snapshot.generation;
+    this.queue = [];
+    this.queuedBytes = 0;
+    this.batch = null;
+    this.retrying = false;
+    let draft = refused?.kind === "notes" ? refused : undefined;
+    let conflicts = 0;
+    for (const { action } of later) {
+      if (this.replay(action)) continue;
+      if (action.kind === "notes") draft = action;
+      conflicts++;
+    }
+    if (draft) this.keepDraft(draft);
+    this.trackPending();
+    this.refresh();
+    this.notesChanged(before.notes, this.snapshot.notes);
+    const changed = before.notes !== this.snapshot.notes || JSON.stringify(before.items) !== JSON.stringify(this.snapshot.items);
+    this.options.changed(!baseline && !refused && changed);
+    if (refused && settled && settled.code !== "ok") {
+      const edit = refused.kind === "notes" ? "your notes edit" : "your checklist edit";
+      const later = conflicts ? " Some later edits conflicted with the shared board." : "";
+      this.options.notice(`Couldn't share ${edit}. ${settled.message}${later}`);
+    } else if (uncertain) {
+      this.options.notice("Couldn't confirm your notes edit. Review it in your unshared drafts.");
+    } else if (conflicts) {
+      this.options.notice("Some board changes conflicted with the shared board.");
+    }
+  }
+
+  private keepDraft(action: Action): void {
+    if (action.kind === "notes") {
+      const { start, removed, inserted } = action.splice;
+      const text = action.base.slice(0, start) + inserted + action.base.slice(start + removed);
+      this.drafts = [...this.drafts, { id: ++this.draftId, text }];
+    }
+  }
+
+  close(): void {
+    this.offline();
+    if (this.savingTimer) clearTimeout(this.savingTimer);
+    this.notesListeners.clear();
+    this.doc.destroy();
+    this.staging.destroy();
+  }
+
+  /** Called before re-rendering so the notes textarea can keep its caret. */
+  onRemoteNotes(fn: (change: NotesChange) => void): () => void {
+    this.notesListeners.add(fn);
+    return () => this.notesListeners.delete(fn);
+  }
+
+  private notesChanged(before: string, after: string, delta?: NotesDelta): void {
+    if (before === after) return;
+    if (!delta) {
+      const { start, removed, inserted } = textSplice(before, after);
+      delta = [{ retain: start }, { delete: removed }, { insert: inserted }];
+    }
+    const change = { before, after, delta };
+    for (const fn of this.notesListeners) fn(change);
+  }
+
+  private trackPending(): void {
+    if (this.queue.length === 0) {
+      if (this.savingTimer) clearTimeout(this.savingTimer);
+      this.savingTimer = null;
+      this.saving = false;
+    } else if (!this.saving && !this.savingTimer) {
+      this.savingTimer = setTimeout(() => {
+        this.savingTimer = null;
+        this.saving = true;
+        this.options.changed(false);
+      }, BOARD_SAVING_MS);
+    }
+  }
+
+  private schedule(delay: number): void {
+    if (!this.online || this.queue.length === 0) return;
+    this.timer ??= setTimeout(() => {
+      this.timer = null;
+      this.flush();
+    }, delay);
+  }
+
+  private flush(): void {
+    const first = this.queue[0];
+    if (!this.online || !first) return;
+    if (!this.batch) {
+      const parts: Uint8Array[] = [];
+      const kind = batchKind(first.action);
+      let size = 0;
+      for (const { bytes, action } of this.queue) {
+        if (batchKind(action) !== kind || size + bytes.byteLength > MAX_BOARD_UPDATE_BYTES) break;
+        size += bytes.byteLength;
+        parts.push(bytes);
+      }
+      let count = parts.length;
+      let bytes = count > 1 ? Y.mergeUpdates(parts) : first.bytes;
+      if (bytes.byteLength > MAX_BOARD_UPDATE_BYTES) {
+        bytes = first.bytes;
+        count = 1;
+      }
+      this.batch = { count, message: { t: "board", seq: ++this.seq, generation: this.generation, update: toBase64(bytes) } };
+    }
+    this.schedule(BOARD_ACK_MS);
+    this.options.send(this.batch.message);
+  }
+
+  private clearTimer(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reading
+
+  /** Items in list order, paired with the maps that hold them. Anything malformed is skipped. */
+  private ordered(doc = this.doc): { item: BoardItem; key: string; map: Y.Map<unknown> }[] {
+    const out: { item: BoardItem; key: string; map: Y.Map<unknown> }[] = [];
+    for (const map of doc.getArray("items")) {
+      if (!(map instanceof Y.Map)) continue;
+      const item = readItem(map);
+      if (item) out.push({ item, key: orderKey(map.get("pos"), item.id), map });
+    }
+    return out.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  }
+
+  private refresh(): void {
+    this.snapshot = { items: this.ordered().map((o) => o.item), notes: this.doc.getText("notes").toString() };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Editing. Each returns why it was refused, or null.
+
+  addItem(raw: string): BoardRefusal | null {
+    const text = oneLine(raw).trim();
+    if (text.length === 0) return "empty";
+    if (text.length > MAX_ITEM_TEXT) return "item_too_long";
+    const item = { id: randomId(9), text, done: false, doneBy: null, by: this.who() };
+    return this.edit({ kind: "add", item });
+  }
+
+  setItemText(id: string, raw: string): BoardRefusal | null {
+    const text = oneLine(raw);
+    if (text.length > MAX_ITEM_TEXT) return "item_too_long";
+    return this.edit({ kind: "text", id, text });
+  }
+
+  setDone(id: string, done: boolean): BoardRefusal | null {
+    return this.edit({ kind: "tick", id, done, doneBy: done ? this.who() : null });
+  }
+
+  remove(id: string): BoardRefusal | null {
+    return this.edit({ kind: "remove", id });
+  }
+
+  move(id: string, by: -1 | 1): BoardRefusal | null {
+    const list = this.snapshot.items;
+    const from = list.findIndex((item) => item.id === id);
+    const to = from + by;
+    if (from < 0 || to < 0 || to >= list.length) return null;
+    const before = list[to < from ? to - 1 : to]?.id;
+    const after = list[to < from ? to : to + 1]?.id;
+    return this.edit({ kind: "move", id, before, after });
+  }
+
+  /** Takes the textarea's whole new value and applies just what changed. */
+  editNotes(next: string): BoardRefusal | null {
+    const base = this.snapshot.notes;
+    if (next === base) return null;
+    if (next.length > MAX_NOTES && next.length > base.length) return "notes_too_long";
+    return this.edit({ kind: "notes", base, splice: textSplice(base, next) });
+  }
+
+  private edit(action: Action): BoardRefusal | null {
+    const refusal = this.record(action);
+    if (refusal) return refusal;
+    this.refresh();
+    this.trackPending();
+    this.schedule(BOARD_FLUSH_MS);
+    this.options.changed(false);
+    return null;
+  }
+
+  private replay(action: Action): boolean {
+    if (action.kind !== "notes") return this.record(action) === null;
+    const base = this.staging.getText("notes").toString();
+    const splice = rebaseSplice(action.base, base, action.splice);
+    return splice !== null && this.record({ kind: "notes", base, splice }) === null;
+  }
+
+  private record(action: Action): BoardRefusal | null {
+    const staged = this.staging;
+    let bytes: Uint8Array | undefined;
+    const capture = (update: Uint8Array) => { bytes = update; };
+    staged.on("update", capture);
+    const refusal = staged.transact(() => this.applyAction(action));
+    staged.off("update", capture);
+    if (!bytes) return refusal;
+    if (bytes.byteLength > MAX_BOARD_UPDATE_BYTES || this.queuedBytes + bytes.byteLength > MAX_BOARD_PENDING_BYTES) {
+      staged.destroy();
+      this.staging = new Y.Doc();
+      Y.applyUpdate(this.staging, Y.encodeStateAsUpdate(this.doc));
+      return "sync_pending";
+    }
+    this.queue.push({ action, bytes });
+    this.queuedBytes += bytes.byteLength;
+    Y.applyUpdate(this.doc, bytes);
+    return null;
+  }
+
+  private applyAction(action: Action): BoardRefusal | null {
+    if (action.kind === "notes") {
+      const notes = this.staging.getText("notes");
+      const { start, removed, inserted } = action.splice;
+      const length = notes.length - removed + inserted.length;
+      if (length > MAX_NOTES && length > notes.length) return "notes_too_long";
+      if (removed) notes.delete(start, removed);
+      if (inserted) notes.insert(start, inserted);
+      return null;
+    }
+
+    const items = this.staging.getArray<Y.Map<unknown>>("items");
+    const list = this.ordered(this.staging);
+    if (action.kind === "add") {
+      if (list.some(({ item }) => item.id === action.item.id)) return null;
+      if (list.length >= MAX_BOARD_ITEMS) return "too_many_items";
+      const pos = between(list.at(-1)?.key, undefined);
+      if (pos.length > MAX_BOARD_POSITION) return "order_too_long";
+      const map = new Y.Map<unknown>();
+      for (const [key, value] of Object.entries({ ...action.item, pos })) map.set(key, value);
+      items.push([map]);
+      return null;
+    }
+
+    const row = list.find(({ item }) => item.id === action.id);
+    if (!row) return null;
+    switch (action.kind) {
+      case "text":
+        if (row.item.text !== action.text) row.map.set("text", action.text);
+        break;
+      case "tick":
+        if (row.item.done !== action.done || row.item.doneBy !== action.doneBy) {
+          row.map.set("done", action.done);
+          row.map.set("doneBy", action.doneBy);
+        }
+        break;
+      case "remove":
+        items.delete(items.toArray().indexOf(row.map), 1);
+        break;
+      case "move": {
+        const neighbours = list.filter((other) => other !== row);
+        const before = neighbours.findIndex(({ item }) => item.id === action.before);
+        const after = neighbours.findIndex(({ item }) => item.id === action.after);
+        if (before === -1 && after === -1) return null;
+        const gap = before === -1 ? after : before + 1;
+        const pos = between(neighbours[gap - 1]?.key, neighbours[gap]?.key);
+        if (pos.length > MAX_BOARD_POSITION) return "order_too_long";
+        row.map.set("pos", pos);
+        break;
+      }
+    }
+    return null;
+  }
+
+  private who(): string {
+    return this.options.name().slice(0, MAX_NAME_LENGTH);
+  }
+}
+
+/** Where a caret at `index` belongs after `delta`. Text inserted right at the caret goes after it. */
+export function mapIndex(index: number, delta: NotesDelta): number {
+  let at = 0;
+  let mapped = index;
+  for (const op of delta) {
+    if (at >= index) break;
+    if (op.retain !== undefined) at += op.retain;
+    else if (op.delete !== undefined) {
+      mapped -= Math.min(op.delete, index - at);
+      at += op.delete;
+    } else if (op.insert !== undefined) mapped += typeof op.insert === "string" ? op.insert.length : 1;
+  }
+  return mapped;
+}
+
+/** The board as Markdown: a title, the checklist, then the notes. */
+export function boardMarkdown(title: string, content: BoardContent): string {
+  const lines = [`# ${markdownText(title)}`, ""];
+  for (const item of content.items) {
+    lines.push(`- [${item.done ? "x" : " "}] ${markdownText(item.text)}${item.done && item.doneBy ? ` (ticked by ${markdownText(item.doneBy)})` : ""}`);
+  }
+  if (content.items.length > 0) lines.push("");
+  lines.push("## Notes", "");
+  const header = lines.join("\n");
+  if (!content.notes) return header;
+  return `${header}\n${content.notes}${content.notes.endsWith("\n") ? "" : "\n"}`;
+}
+
+function markdownText(text: string): string {
+  const plain = oneLine(text);
+  // A code span prevents GFM extended autolinks in plain-text fields. Pad it so
+  // a backtick at a field boundary stays part of the text.
+  if (/https?:\/\/|www\.|[^\s@]+@[^\s@]+\./i.test(plain)) {
+    const fence = "`".repeat(1 + Math.max(0, ...[...plain.matchAll(/`+/g)].map(([run]) => run.length)));
+    return `${fence} ${plain} ${fence}`;
+  }
+  return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
+}
+
+function readItem(map: Y.Map<unknown>): BoardItem | null {
+  const { id, text, done, doneBy, by } = map.toJSON() as Record<string, unknown>;
+  if (typeof id !== "string" || typeof text !== "string") return null;
+  const name = (v: unknown) => (typeof v === "string" && v !== "" ? v.slice(0, MAX_NAME_LENGTH) : null);
+  return { id, text: oneLine(text).slice(0, MAX_ITEM_TEXT), done: done === true, doneBy: done === true ? name(doneBy) : null, by: name(by) ?? "" };
+}
+
+const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+function between(lower: string | undefined, upper: string | undefined): string {
+  let prefix = "";
+  for (let i = 0; ; i++) {
+    const lo = i < (lower?.length ?? 0) ? DIGITS.indexOf(lower!.charAt(i)) : 0;
+    const hi = upper === undefined ? DIGITS.length : DIGITS.indexOf(upper.charAt(i));
+    if (hi - lo > 1) return prefix + DIGITS.charAt(Math.floor((lo + hi) / 2));
+    prefix += DIGITS.charAt(lo);
+    if (lo < hi) upper = undefined;
+  }
+}
+
+export function textSplice(current: string, next: string): TextSplice {
+  let start = 0;
+  while (start < current.length && start < next.length && current[start] === next[start]) start++;
+  let end = 0;
+  while (end < current.length - start && end < next.length - start && current[current.length - 1 - end] === next[next.length - 1 - end]) end++;
+  // Keep the ranges on code point boundaries.
+  if (start > 0 && isHighSurrogate(current.charCodeAt(start - 1))) start--;
+  if (end > 0 && isLowSurrogate(current.charCodeAt(current.length - end))) end--;
+  return { start, removed: current.length - start - end, inserted: next.slice(start, next.length - end) };
+}
+
+/** Move a splice past non-overlapping changes. Preserve ambiguous or overlapping edits as a draft. */
+export function rebaseSplice(base: string, current: string, splice: TextSplice): TextSplice | null {
+  if (base === current) return splice;
+  const remote = textSplice(base, current);
+  if (remote.start + remote.removed < splice.start) {
+    return { ...splice, start: splice.start + remote.inserted.length - remote.removed };
+  }
+  if (splice.start + splice.removed < remote.start) return splice;
+  return null;
+}
+
+function oneLine(text: string): string {
+  return text.replace(/[\r\n\t]+/g, " ");
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}

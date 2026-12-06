@@ -1,16 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import type { Draw } from "../rtc/draw.ts";
 import { glassCommand, type Glass, type GlassState } from "../rtc/glass.ts";
 import { canPickSpeaker, listMics, listSpeakers, replayerName } from "../rtc/media.ts";
 import { PRESETS } from "../rtc/presets.ts";
+import { BoardPanel } from "./BoardPanel.tsx";
 import { ChatPanel, type Staged } from "./ChatPanel.tsx";
 import { DrawLayer, paintMarks } from "./DrawLayer.tsx";
 import { initials, useLevel } from "./hooks.ts";
 import { downloading, latestNotice, leaveNote, strainNote } from "./notes.ts";
 import {
   CameraIcon,
+  BoardIcon,
   ChatIcon,
   ChevronIcon,
   EraserIcon,
@@ -89,9 +91,15 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const chatToggle = useRef<HTMLButtonElement>(null);
   // Focus goes back to the toggle on the next frame, unless the chat opened again by then (a paste).
   const closeChat = () => { setChatOpen(false); requestAnimationFrame(() => { if (!chatOpenNow.current) chatToggle.current?.focus(); }); };
-  const [chatOpen, setChatOpen] = useState(false);
+  // Chat and the board share one side panel: opening one puts the other away.
+  const [side, setSide] = useState<"chat" | "board" | null>(null);
+  const chatOpen = side === "chat";
+  const boardOpen = side === "board";
+  const setChatOpen = (open: boolean) => setSide((now) => (open ? "chat" : now === "chat" ? null : now));
   const chatOpenNow = useRef(chatOpen);
   chatOpenNow.current = chatOpen;
+  const boardToggle = useRef<HTMLButtonElement>(null);
+  const closeBoard = () => { setSide((now) => (now === "board" ? null : now)); requestAnimationFrame(() => boardToggle.current?.focus()); };
   // Coming back to this tab is the moment someone has just started Streamroom Glass.
   useEffect(() => {
     const retry = () => {
@@ -248,9 +256,10 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   // The quality menu belongs to a running share; it closes when the share ends.
   const sharing = view.self.share !== null;
   useEffect(() => { if (!sharing) setMenu((m) => (m === "share-quality" ? null : m)); }, [sharing]);
-  // Friends still downloading your files: Leave asks first, and so does closing or reloading the tab.
+  // Friends still downloading your files, or unshared board work: Leave asks first, and so does closing or reloading the tab.
   const sendingTo = downloading(view);
-  const guardLeave = sendingTo.names.length > 0;
+  const boardUnsaved = { unsent: view.board.unsent, drafts: view.board.refusedNotes.length };
+  const guardLeave = sendingTo.names.length > 0 || boardUnsaved.unsent || boardUnsaved.drafts > 0;
   useEffect(() => {
     if (!guardLeave) { setMenu((m) => (m === "leave" ? null : m)); return; }
     // returnValue for browsers that predate preventDefault() here.
@@ -277,11 +286,18 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
   useEffect(() => call.setChatOpen(chatOpen), [call, chatOpen]);
   useEffect(() => {
+    call.setBoardOpen(boardOpen);
+    if (!boardOpen) return;
+    const seen = () => { if (!document.hidden) call.setBoardOpen(true); };
+    document.addEventListener("visibilitychange", seen);
+    return () => document.removeEventListener("visibilitychange", seen);
+  }, [call, boardOpen]);
+  useLayoutEffect(() => {
     const media = matchMedia("(max-width: 900px)");
     const update = () => {
       for (const child of callRef.current?.children ?? []) {
         // The announcer stays live: a nudge while chat covers the call still needs reading out.
-        if (child instanceof HTMLElement && !child.classList.contains("chat") && !child.classList.contains("announcer")) child.inert = chatOpen && media.matches;
+        if (child instanceof HTMLElement && !child.classList.contains("chat") && !child.classList.contains("announcer")) child.inert = side !== null && media.matches;
       }
     };
     update();
@@ -289,7 +305,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     const observer = new MutationObserver(update);
     if (callRef.current) observer.observe(callRef.current, { childList: true });
     return () => { media.removeEventListener("change", update); observer.disconnect(); };
-  }, [chatOpen]);
+  }, [side]);
 
   const menuOpen = useRef(false);
   menuOpen.current = menu !== null;
@@ -356,7 +372,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   return (
     <div
       ref={callRef}
-      class={`call${stage ? " has-stage" : ""}${showStats ? " has-stats" : ""}${chatOpen ? " has-chat" : ""}`}
+      class={`call${stage ? " has-stage" : ""}${showStats ? " has-stats" : ""}${side !== null ? " has-chat" : ""}`}
       data-screen="call"
       data-phase={view.phase}
       onDragOver={(e) => {
@@ -427,7 +443,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           {view.phase === "reconnecting" ? "Connection lost. Reconnecting to the room." : "Connecting to the room."}
         </div>
       )}
-      {shownNotice && (
+      {shownNotice && (!boardOpen || shownNotice.text !== view.board.notice) && (
         <div class="banner banner-error" data-testid="banner">
           {shownNotice.text}
           <button class="btn btn-ghost btn-sm" onClick={() => { setError(null); call.clearNotice(); }}>
@@ -596,6 +612,18 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               </span>
             )}
           </button>
+          <button
+            ref={boardToggle}
+            class="btn btn-dock chat-toggle"
+            aria-pressed={boardOpen}
+            aria-label={view.board.unseen && !boardOpen ? "Board, changed since you last looked" : "Board"}
+            data-testid="board-toggle"
+            onClick={() => (boardOpen ? closeBoard() : setSide("board"))}
+          >
+            <BoardIcon />
+            <span class="label">Board</span>
+            {view.board.unseen && !boardOpen && <span class="board-dot" aria-hidden="true" data-testid="board-dot" />}
+          </button>
           <div class="menu-anchor leave-anchor">
             <button
               ref={leaveRef}
@@ -611,7 +639,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
             </button>
             {menu === "leave" && guardLeave && (
               <div class="menu leave-confirm" role="dialog" aria-labelledby="leave-confirm-text" data-testid="leave-confirm">
-                <p id="leave-confirm-text" class="leave-confirm-text">{leaveNote(sendingTo)}</p>
+                <p id="leave-confirm-text" class="leave-confirm-text">{leaveNote(sendingTo, boardUnsaved)}</p>
                 <div class="leave-confirm-actions">
                   <button ref={stayRef} class="btn btn-ghost" data-testid="leave-stay" onClick={() => setMenu(null)}>Stay</button>
                   <button class="btn btn-leave" data-testid="leave-anyway" onClick={() => call.leave()}>Leave anyway</button>
@@ -622,6 +650,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         </div>
       </footer>
 
+      {boardOpen && <BoardPanel call={call} view={view} roomName={room.name} onClose={closeBoard} menuOpen={menu !== null} />}
       {chatOpen && <ChatPanel call={call} view={view} onClose={closeChat} focusInput={focusChatInput.current} menuOpen={menu !== null} draft={draft} setDraft={setDraft} staged={staged} stage={stageFiles} unstage={(key) => setStaged((now) => now.filter((s) => s.key !== key))} sending={sending} send={sendChat} />}
       {dropping && (
         <div class="drop-veil" aria-hidden="true">
