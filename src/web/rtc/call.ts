@@ -563,7 +563,7 @@ export class Call {
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
         // Older servers have no board: it stays empty, and edits stay on this tab.
-        if (typeof msg.board === "string" && typeof msg.boardEpoch === "string") this.board.joined(msg.board, msg.boardEpoch);
+        if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && this.board.joined(msg.board, msg.boardEpoch)) this.boardUnseen = false;
         this.phase = "in-call";
         if (rejoining && arrived > 0 && !seen) this.chatCue();
         this.emit();

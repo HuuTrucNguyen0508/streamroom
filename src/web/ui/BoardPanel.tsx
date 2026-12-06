@@ -22,6 +22,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
 }) {
   const panelRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const downloadRef = useRef<HTMLButtonElement>(null);
   const addRef = useRef<HTMLInputElement>(null);
   const notesRef = useRef<HTMLTextAreaElement>(null);
   const mobile = useSidePanelFit(panelRef);
@@ -39,13 +40,21 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   }, []);
 
   // Effects run after paint, so a listener closed over props would miss a menu that just closed.
-  const latest = useRef({ onClose, menuOpen });
-  latest.current = { onClose, menuOpen };
+  const latest = useRef({ onClose, menuOpen, mobile });
+  latest.current = { onClose, menuOpen, mobile };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.isComposing || e.keyCode === 229 || e.defaultPrevented || latest.current.menuOpen) return;
-      e.preventDefault();
-      latest.current.onClose();
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || latest.current.menuOpen) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        latest.current.onClose();
+      } else if (e.key === "Tab" && latest.current.mobile) {
+        const active = document.activeElement;
+        const edge = e.shiftKey ? closeRef.current : downloadRef.current;
+        if (active !== edge && panelRef.current?.contains(active)) return;
+        e.preventDefault();
+        (e.shiftKey ? downloadRef.current : closeRef.current)?.focus();
+      }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
@@ -223,7 +232,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
 
       <footer class="board-export">
         <button class="btn btn-ghost btn-sm" data-testid="board-copy" onClick={() => void copy()}>Copy as Markdown</button>
-        <button class="btn btn-ghost btn-sm" data-testid="board-download" onClick={download}>
+        <button ref={downloadRef} class="btn btn-ghost btn-sm" data-testid="board-download" onClick={download}>
           <DownloadIcon width={16} height={16} /> Download .md
         </button>
         {said && <p class="board-said" aria-hidden="true">{said.text}</p>}

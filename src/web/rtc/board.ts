@@ -54,6 +54,7 @@ export interface NotesChange {
 
 /** Whatever the server sends arrives with this origin; everything else is ours. */
 const REMOTE = Symbol("remote");
+const BASELINE = Symbol("baseline");
 /** Typing is gathered this long before it goes out. */
 export const BOARD_FLUSH_MS = 100;
 /** Pasted notes are inserted this many characters at a time, so every update fits the wire. */
@@ -100,24 +101,26 @@ export class Board {
    * In the room, with its whole board. A new epoch (or the first join) means a room we haven't
    * seen: its board replaces ours. The same epoch means we're back after a drop: merge both ways.
    */
-  joined(board: string, epoch: string): void {
+  joined(board: string, epoch: string): boolean {
     const state = fromBase64(board);
-    if (epoch !== this.epoch) {
+    const reset = epoch !== this.epoch;
+    if (reset) {
       this.epoch = epoch;
       this.replaceDoc();
     }
     this.online = true;
     this.outbox = [];
-    if (state === null) return;
+    if (state === null) return reset;
     try {
-      Y.applyUpdate(this.doc, state, REMOTE);
+      Y.applyUpdate(this.doc, state, reset ? BASELINE : REMOTE);
     } catch (err) {
       console.warn("board: unreadable state from the server", err);
-      return;
+      return reset;
     }
     const known = Y.encodeStateVectorFromUpdate(state);
     this.outbox = this.log.map((u) => Y.diffUpdate(u, known)).filter(hasContent);
     this.flush();
+    return reset;
   }
 
   /** The socket dropped. Edits stay here and go out after the next `joined`. */
@@ -165,7 +168,7 @@ export class Board {
     doc.on("update", (update: Uint8Array, origin: unknown) => {
       if (doc !== this.doc) return;
       const remote = origin === REMOTE;
-      if (!remote) this.record(update);
+      if (!remote && origin !== BASELINE) this.record(update);
       this.refresh();
       this.options.changed(remote);
     });
@@ -349,14 +352,18 @@ export function mapIndex(index: number, delta: NotesDelta): number {
 
 /** The board as Markdown: a title, the checklist, then the notes. */
 export function boardMarkdown(title: string, content: BoardContent): string {
-  const lines = [`# ${oneLine(title)}`, ""];
+  const lines = [`# ${markdownText(title)}`, ""];
   for (const item of content.items) {
-    lines.push(`- [${item.done ? "x" : " "}] ${item.text}${item.done && item.doneBy ? ` (ticked by ${item.doneBy})` : ""}`);
+    lines.push(`- [${item.done ? "x" : " "}] ${markdownText(item.text)}${item.done && item.doneBy ? ` (ticked by ${markdownText(item.doneBy)})` : ""}`);
   }
   if (content.items.length > 0) lines.push("");
   lines.push("## Notes", "");
   if (content.notes.trim() !== "") lines.push(content.notes.replace(/\s+$/, ""), "");
   return lines.join("\n");
+}
+
+function markdownText(text: string): string {
+  return oneLine(text).replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
 }
 
 function readItem(map: Y.Map<unknown>): BoardItem | null {

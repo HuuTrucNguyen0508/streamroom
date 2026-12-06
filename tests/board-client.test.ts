@@ -306,4 +306,18 @@ describe("boardMarkdown", () => {
   it("keeps the notes heading when the board is empty", () => {
     expect(boardMarkdown("Board", { items: [], notes: "" })).toBe("# Board\n\n## Notes\n");
   });
+
+  it("exports checklist fields as plain text and keeps Markdown in notes", () => {
+    expect(boardMarkdown("Board for #games", {
+      items: [{ id: "1", text: "*Bring* [cards](url)\n<script>", done: true, doneBy: "_Ada_", by: "Bo" }],
+      notes: "**Meet at eight**",
+    })).toBe(String.raw`# Board for \#games
+
+- [x] \*Bring\* \[cards\]\(url\) \<script\> (ticked by \_Ada\_)
+
+## Notes
+
+**Meet at eight**
+`);
+  });
 });

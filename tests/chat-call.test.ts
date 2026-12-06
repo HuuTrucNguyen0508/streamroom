@@ -1766,6 +1766,20 @@ describe("board", () => {
     expect(call.view.board.unseen).toBe(false);
   });
 
+  it("uses the first snapshot and each new epoch as the unseen baseline", () => {
+    const call = new Call("AAAAAAAAAAAAAAAAAAAAAA" as RoomId, { relayOnly: false });
+    const joined = (board: string, boardEpoch: string) => {
+      signal.events!.message({ t: "joined", you: member, resume: "token", chat: [], board, boardEpoch, room: { hostId: member, locked: false, members: [] } });
+    };
+    joined(friendUpdate("Already here"), "first");
+    const first = call.view.board;
+    signal.events!.message({ t: "board", update: friendUpdate("New edit") });
+    expect(call.view.board.unseen).toBe(true);
+    joined(friendUpdate("Another room"), "next");
+    expect(first).toMatchObject({ notes: "Already here", unseen: false });
+    expect(call.view.board).toMatchObject({ notes: "Another room", unseen: false });
+  });
+
   it("sends local edits after a short batch, and holds them while offline until the rejoin", () => {
     vi.useFakeTimers();
     const call = setup();

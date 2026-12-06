@@ -186,6 +186,25 @@ test("friends share a live checklist and notes, and an emptied room starts a new
   await expect(back.getByText("Add things to do together.")).toBeVisible();
 });
 
+test("the mobile Board traps keyboard focus and returns it on close", async ({ browser, baseURL }) => {
+  const page = await friend(browser, "Ada");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await join(page, `${baseURL}/r/${await newRoom(baseURL!)}`, "Ada");
+  const toggle = page.getByTestId("board-toggle");
+  await toggle.click();
+  const dialog = page.getByRole("dialog", { name: "Board" });
+  const close = dialog.getByRole("button", { name: "Close board" });
+  const download = dialog.getByTestId("board-download");
+  await download.focus();
+  await page.keyboard.press("Tab");
+  await expect(close).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(download).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+});
+
 test("board screenshots", async ({ browser, baseURL }) => {
   const dir = process.env.BOARD_SHOTS;
   test.skip(!dir, "Set BOARD_SHOTS to a folder to take screenshots of the board.");
