@@ -2,7 +2,7 @@
 // id, so the file they posted still downloads, and a viewer who chose their screen keeps it on stage
 // with no "started sharing" note.
 
-import { expect, request, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
+import { chromium, expect, request, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 
@@ -425,5 +425,88 @@ test("a link that never connected is built again when the friend is back, even w
     expect(await samePc(polite, impoliteName)).toBe(false);
   } finally {
     for (const p of [ada, ben]) await p.context().close();
+  }
+});
+
+/** Record every tone this page's call decides to play. */
+const recordCues = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as { __streamroom: { cue(c: string): void }; __cues: string[] };
+  const call = w.__streamroom;
+  const play = call.cue.bind(call);
+  w.__cues = [];
+  call.cue = (c) => { w.__cues.push(c); play(c); };
+});
+const cuesOn = (page: Page) => page.evaluate(() => (window as unknown as { __cues: string[] }).__cues);
+const seatNames = (page: Page) => page.evaluate(() => (window as unknown as { __streamroom: { view: { members: { name: string }[] } } }).__streamroom.view.members.map((m) => m.name).sort());
+
+/** A friend's page died and they came back as someone new: one seat, no tones, and the recorder works. */
+async function cameBackAsNew(browser: Browser, ada: Page, newBen: Page, url: string, quietMs: number): Promise<void> {
+  await join(newBen, url, "Ben");
+  const newId = await selfId(newBen);
+  await expect.poll(() => memberIds(ada), { timeout: 15_000 }).toEqual([`Ben:${newId}`]);
+  await expect.poll(async () => (await inbound(ada, "Ben")).state).toBe("connected");
+  await ada.waitForTimeout(quietMs);
+  expect(await seatNames(ada)).toEqual(["Ben"]);
+  expect(await cuesOn(ada)).toEqual([]);
+  // Someone really new still gets a tone.
+  const cy = await friend(browser, "Cy");
+  try {
+    await join(cy, url, "Cy");
+    await expect.poll(() => cuesOn(ada)).toEqual(["join"]);
+  } finally {
+    await cy.context().close();
+  }
+}
+
+test("a friend whose page died and who reloads with its token has one seat, and no tones", async ({ browser, baseURL }) => {
+  const [ada, ben] = await room(browser, baseURL!, ["Ada", "Ben"]);
+  const newBen = await friend(browser, "Ben (reloaded)");
+  try {
+    const url = ada!.url();
+    const roomId = new URL(url).pathname.split("/").at(-1)!;
+    const token = await ben!.evaluate((id) => sessionStorage.getItem(`streamroom:resume:${id}`), roomId);
+    expect(token).not.toBeNull();
+    await recordCues(ada!);
+    // Ben's page goes off the room, and its connection to Ada stays open: nothing tells Ada it died.
+    await ben!.evaluate(() => {
+      const call = (window as unknown as Win).__streamroom;
+      for (const r of call.remotes.values()) {
+        const link = r.link as unknown as { closed: boolean; close(): void };
+        link.close = () => { link.closed = true; };
+      }
+    });
+    await hold(ben!);
+    await expect(seatOf(ada!, "Ben")).toContainText("Reconnecting");
+    expect((await inbound(ada!, "Ben")).state).toBe("connected");
+    // The reloaded page carries Ben's token, without asking to keep his id: the server says the old one is gone.
+    await newBen.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [`streamroom:resume:${roomId}`, token!] as const);
+    await cameBackAsNew(browser, ada!, newBen, url, 4_000);
+  } finally {
+    for (const p of [ada!, ben!, newBen]) await p.context().close();
+  }
+});
+
+test("a friend whose browser froze and who comes back from a fresh one has one seat, and no tones", async ({ browser, baseURL }, testInfo) => {
+  // Ben's browser is its own process, so it can stop answering without closing anything.
+  const server = await chromium.launchServer(testInfo.project.use.launchOptions);
+  const group = -server.process().pid!;
+  const ada = await friend(browser, "Ada"), newBen = await friend(browser, "Ben (new browser)");
+  try {
+    const ben = await (await (await chromium.connect(server.wsEndpoint())).newContext()).newPage();
+    const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+    await join(ada, url, "Ada");
+    await join(ben, url, "Ben");
+    await expect.poll(async () => (await inbound(ada, "Ben")).state).toBe("connected");
+    await recordCues(ada);
+    // His socket drops, then the whole browser goes silent: the link to Ada still looks connected.
+    await hold(ben);
+    await expect(seatOf(ada, "Ben")).toContainText("Reconnecting");
+    process.kill(group, "SIGSTOP");
+    expect((await inbound(ada, "Ben")).state).toBe("connected");
+    // A fresh browser has no token. Stay past the 30 s grace: no late leave tone either.
+    await cameBackAsNew(browser, ada, newBen, url, 32_000);
+  } finally {
+    process.kill(group, "SIGKILL");
+    for (const p of [ada, newBen]) await p.context().close();
   }
 });
