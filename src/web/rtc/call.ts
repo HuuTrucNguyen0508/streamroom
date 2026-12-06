@@ -465,7 +465,7 @@ export class Call {
     this.drops = 0;
     if (!(await this.loadIceServers())) console.warn("could not load ICE servers; using what this tab had");
     // A live tab asks to keep its member id; a fresh page (no selfId yet) never does.
-    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, ...(this.selfId !== null ? { keep: true as const } : {}) });
+    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, ...(this.selfId !== null ? { keep: true as const } : {}) });
   }
 
   /**

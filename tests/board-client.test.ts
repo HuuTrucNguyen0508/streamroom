@@ -1,8 +1,8 @@
 import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
-import type { BoardReply, BoardUpdate, MemberState, RoomId, ServerMessage } from "../src/shared/protocol.ts";
+import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
@@ -44,7 +44,7 @@ function room(now = Date.now) {
 
   const join = (p: Person) => {
     p.conn = `c${++conns}`;
-    const r = rooms.join(p.conn, ROOM, p.name, state, p.resume, p.resume !== null);
+    const r = rooms.join(p.conn, ROOM, p.name, state, p.resume, p.resume !== null, p.board.writerId);
     const joined = r.effects.find((e) => e.kind === "send" && e.to === p.conn && e.msg.t === "joined");
     if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
     p.resume = joined.msg.resume;
@@ -55,9 +55,9 @@ function room(now = Date.now) {
   return {
     rooms,
     errors,
-    arrive(name: string): Person {
+    arrive(name: string, resume: string | null = null): Person {
       const p: Person = {
-        name, conn: "", resume: null, sent: [], notices: [], heldReplies: null, heldUpdates: null, remoteChanges: 0,
+        name, conn: "", resume, sent: [], notices: [], heldReplies: null, heldUpdates: null, remoteChanges: 0,
         board: new Board({
           send: (update) => {
             p.sent.push(update);
@@ -378,6 +378,69 @@ describe("Board sync", () => {
     expect(ada.board.pending).toBe(false);
   });
 
+  it("saves the original tab's edit when a duplicate spends its copied resume token", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldUpdates = [];
+    ada.board.addItem("Original tab");
+    settle();
+    expect(ada.heldUpdates[0]?.seq).toBe(1);
+    ada.board.offline();
+
+    const duplicate = r.arrive("Duplicate", ada.resume);
+    duplicate.board.addItem("Duplicate tab");
+    settle();
+    expect(duplicate.sent[0]?.seq).toBe(1);
+    expect(texts(bo.board)).toEqual(["Duplicate tab"]);
+
+    ada.heldUpdates = null;
+    r.rejoin(ada);
+    settle();
+    expect(texts(bo.board).sort()).toEqual(["Duplicate tab", "Original tab"]);
+    expect(ada.board.pending).toBe(false);
+  });
+
+  it.each([false, true])("does not duplicate accepted notes after resume expiry and compaction (receipt evicted: %s)", (evict) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldReplies = [];
+    ada.board.editNotes("Ada's line\n");
+    settle();
+    expect(bo.board.content.notes).toBe("Ada's line\n");
+    r.drop(ada);
+    vi.advanceTimersByTime(RESUME_GRACE_MS + 1);
+
+    if (evict) {
+      for (let i = 0; i < MAX_BOARD_WRITERS; i++) {
+        const conn = `other-${i}`;
+        r.rooms.join(conn, ROOM, "Another tab", state, null);
+        r.rooms.board(conn, { t: "board", generation: 0, seq: 1, update: "AAA=" });
+        r.rooms.leave(conn, true);
+      }
+    }
+
+    const seed = new Y.Doc();
+    const row = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "compact", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) row.set(key, value);
+    seed.getArray("items").push([row]);
+    const seeder = r.arrive("Seed");
+    r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+
+    ada.heldReplies = null;
+    r.rejoin(ada);
+    settle();
+    expect(texts(ada.board)).toEqual(["Compact"]);
+    expect(ada.board.content.notes).toBe("Ada's line\n");
+    expect(bo.board.content.notes).toBe("Ada's line\n");
+    expect(ada.board.refusedNotes).toBe(evict ? "Ada's line\n" : null);
+    expect(ada.board.pending).toBe(false);
+  });
+
   it("replaces a full note atomically after editing it offline", () => {
     const r = room();
     const ada = r.arrive("Ada");
@@ -447,6 +510,9 @@ describe("Board sync", () => {
     const host = r.arrive("Host");
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
+
+    bo.board.setDone("0", true);
+    settle();
 
     // Ada's batch was applied but she missed the reply. Bo's went out before compaction
     // and reaches the server after it. Only Bo's changes should be replayed.

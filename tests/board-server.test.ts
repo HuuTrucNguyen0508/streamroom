@@ -56,6 +56,13 @@ function row(id: string, fields: Record<string, unknown> = {}) {
 }
 
 describe("board messages", () => {
+  it("accepts a writer ID on join and rejects malformed IDs", () => {
+    const join = { t: "join", room: ROOM, name: "Ada", resume: null, state };
+    const boardWriter = "BBBBBBBBBBBBBBBBBBBBBB";
+    expect(parseClientMessage(JSON.stringify({ ...join, boardWriter }))).toEqual({ ...join, boardWriter });
+    expect(parseClientMessage(JSON.stringify({ ...join, boardWriter: "short" }))).toBeNull();
+  });
+
   it("accepts a base64 update up to the size limit", () => {
     const update = toBase64(new Uint8Array(MAX_BOARD_UPDATE_BYTES).fill(7));
     expect(parseClientMessage(JSON.stringify({ t: "board", seq: 7, generation: 0, update }))).toEqual({ t: "board", seq: 7, generation: 0, update });
@@ -135,7 +142,11 @@ describe("Rooms board", () => {
     sendBoard(rooms, "a", update, 1);
     const stale = sent(sendBoard(rooms, "a", update, 1), "a");
     expect(stale).toMatchObject([{
-      t: "board-reply", code: "board_stale", seq: 1, generation: 1, settled: { code: "ok", seq: 1 },
+      t: "board-reply", code: "board_stale", seq: 1, generation: 1, settled: { code: "ok", seq: 1, generation: 0 },
+    }]);
+    join(rooms, "b");
+    expect(sent(sendBoard(rooms, "b", update, 1), "b")).toMatchObject([{
+      t: "board-reply", code: "board_stale", seq: 1, generation: 1, settled: null,
     }]);
   });
 
@@ -173,7 +184,7 @@ describe("Rooms board", () => {
     const ada = client();
     ada.doc.getArray("items").push([row("two", { pos: "V".repeat(200) }), row("one", { pos: "A" })]);
     expect(sent(sendBoard(rooms, "a", ada.updates[0]!), "a")).toMatchObject([
-      { t: "board-snapshot", generation: 1, settled: { seq: 1, code: "ok" } },
+      { t: "board-snapshot", generation: 1, settled: { seq: 1, generation: 0, code: "ok" } },
     ]);
     const next = join(rooms, "b");
     expect(next.boardEpoch).toBe(first.boardEpoch);

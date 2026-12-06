@@ -35,7 +35,7 @@ export const MAX_FILE_BYTES = 1024 ** 3;
 export const MAX_FILE_NAME = 255;
 
 /** Room IDs are 16 random bytes (128 bits) encoded as unpadded base64url: 22 chars. */
-const ROOM_ID_RE = /^[A-Za-z0-9_-]{22}$/;
+const ID_128_RE = /^[A-Za-z0-9_-]{22}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const MEMBER_ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
 const FILE_ID_RE = /^[A-Za-z0-9_-]{16}$/;
@@ -46,7 +46,7 @@ export type MemberId = string & { readonly __brand: "MemberId" };
 export type FileId = string & { readonly __brand: "FileId" };
 
 export function isRoomId(value: unknown): value is RoomId {
-  return typeof value === "string" && ROOM_ID_RE.test(value);
+  return typeof value === "string" && ID_128_RE.test(value);
 }
 
 /** The room in a pasted invite: a bare room code, or any link with /r/<code> in it. */
@@ -146,7 +146,7 @@ export type ClientMessage =
    * `keep`: a live tab reconnecting after a drop asks to keep its member id, so friends' file cards
    * and screen pins still point at it. A reload never sends it: its files and links are gone.
    */
-  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true }
+  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string }
   | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
@@ -160,8 +160,8 @@ export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | 
 /** One base64 Yjs update with a sequence number local to the tab. */
 export type BoardUpdate = { t: "board"; seq: number; generation: number; update: string };
 export type BoardRejection = { code: "board_full" | "board_invalid"; message: string };
-/** The highest sequence this tab has accepted or permanently refused. */
-export type BoardSettlement = { seq: number } & ({ code: "ok" } | BoardRejection);
+/** The last batch settled for this writer, in the generation it was sent from. */
+export type BoardSettlement = Pick<BoardUpdate, "seq" | "generation"> & ({ code: "ok" } | BoardRejection);
 /** The current Yjs history and the receiving tab's last settled batch. */
 export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null };
 export type BoardReply =
@@ -323,8 +323,10 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const name = cleanName(v.name);
       const state = parseState(v.state);
       if (!isRoomId(v.room) || name === null || state === null) return null;
+      const { boardWriter } = v;
+      if (boardWriter !== undefined && (typeof boardWriter !== "string" || !ID_128_RE.test(boardWriter))) return null;
       const resume = typeof v.resume === "string" && TOKEN_RE.test(v.resume) ? v.resume : null;
-      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true as const } : {}) };
+      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}) };
     }
     case "signal": {
       const data = parseSignal(v.data);

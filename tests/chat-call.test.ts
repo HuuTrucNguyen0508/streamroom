@@ -1812,7 +1812,7 @@ describe("board", () => {
     const sent = signal.sent.find((m) => m.t === "board");
     if (!sent) throw new Error("expected a board update");
     const pending = call.sendChat("still sending");
-    const refused = { seq: sent.seq, code: "board_invalid", message: "The board couldn't apply that change." } as const;
+    const refused = { seq: sent.seq, generation: sent.generation, code: "board_invalid", message: "The board couldn't apply that change." } as const;
     signal.events!.message({ t: "board-reply", ...refused, board: friendUpdate("Authoritative notes"), generation: 0, settled: refused });
     expect(call.view.notice).toContain("Couldn't share your checklist edit.");
     expect(call.view.board).toMatchObject({ items: [], notes: "Authoritative notes", unseen: false });

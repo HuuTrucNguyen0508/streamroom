@@ -90,6 +90,7 @@ export interface BoardOptions {
 }
 
 export class Board {
+  readonly writerId = randomId(16);
   private doc = new Y.Doc();
   /** Run edits here first so queue admission cannot leave unshareable structs in the live doc. */
   private staging = new Y.Doc();
@@ -217,10 +218,14 @@ export class Board {
       return;
     }
     const before = this.snapshot;
-    const settled = this.batch && snapshot.settled?.seq === this.batch.message.seq ? snapshot.settled : null;
-    const settledCount = settled ? this.batch?.count ?? 0 : 0;
-    const later = reset ? [] : this.queue.slice(settledCount);
-    const refused = !reset && settled && settled.code !== "ok" ? this.queue.slice(0, settledCount) : [];
+    const batch = reset ? null : this.batch;
+    const receipt = snapshot.settled;
+    const settled = receipt?.seq === batch?.message.seq && receipt?.generation === batch?.message.generation ? receipt : null;
+    const uncertain = batch && !receipt && snapshot.generation > batch.message.generation
+      && this.queue[0]?.action.kind === "notes";
+    const handled = batch && (settled || uncertain) ? batch.count : 0;
+    const later = reset ? [] : this.queue.slice(handled);
+    const refused = handled > 0 && settled?.code !== "ok" ? this.queue[handled - 1]?.action : undefined;
     this.clearTimer();
     this.doc.destroy();
     this.staging.destroy();
@@ -232,7 +237,7 @@ export class Board {
     this.queuedBytes = 0;
     this.batch = null;
     this.retrying = false;
-    for (const { action } of refused) this.keepDraft(action);
+    if (refused) this.keepDraft(refused);
     let conflicts = 0;
     for (const { action } of later) {
       if (this.replay(action)) continue;
@@ -243,11 +248,13 @@ export class Board {
     this.refresh();
     this.notesChanged(before.notes, this.snapshot.notes);
     const changed = before.notes !== this.snapshot.notes || JSON.stringify(before.items) !== JSON.stringify(this.snapshot.items);
-    this.options.changed(!reset && refused.length === 0 && changed);
-    if (refused.length && settled && settled.code !== "ok") {
-      const edit = refused[0]?.action.kind === "notes" ? "your notes edit" : "your checklist edit";
+    this.options.changed(!reset && !refused && changed);
+    if (refused && settled && settled.code !== "ok") {
+      const edit = refused.kind === "notes" ? "your notes edit" : "your checklist edit";
       const later = conflicts ? " Some later edits conflicted with the shared board." : "";
       this.options.notice(`Couldn't share ${edit}. ${settled.message}${later}`);
+    } else if (uncertain) {
+      this.options.notice("Couldn't confirm your notes edit. Review it in your unshared drafts.");
     } else if (conflicts) {
       this.options.notice("Some board changes conflicted with the shared board.");
     }

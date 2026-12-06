@@ -13,6 +13,7 @@ import {
   MAX_BOARD_ITEMS,
   MAX_BOARD_POSITION,
   MAX_BOARD_STATE_BYTES,
+  MAX_BOARD_WRITERS,
   MAX_ITEM_TEXT,
   MAX_NOTES,
   boardUpdateCost,
@@ -66,7 +67,7 @@ interface Member {
    */
   previousResume: string | null;
   buckets: Buckets;
-  boardReceipt: BoardSettlement | null;
+  boardWriter: string;
 }
 
 /** Tokens left, and when they were last topped up. */
@@ -115,7 +116,7 @@ interface Room {
   /** Tells this room apart from a later one at the same invite after it empties. */
   instance: string;
   /** The shared checklist and notes. Like chat, it lives only as long as the room has members. */
-  board: { encoded: Uint8Array; generation: number };
+  board: { encoded: Uint8Array; generation: number; receipts: Map<string, BoardSettlement> };
 }
 
 interface Departed {
@@ -128,7 +129,6 @@ interface Departed {
   /** They held host when they dropped; coming back under their id gives it back. */
   wasHost: boolean;
   buckets: Buckets;
-  boardReceipt: BoardSettlement | null;
   roomId: RoomId;
   expiresAt: number;
 }
@@ -193,7 +193,7 @@ export class Rooms {
    * member id back, so friends' file cards and screen pins still point at it. Signals carry the
    * target's per-join session, so ones still on their way to the old presence are dropped.
    */
-  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false): JoinOutcome {
+  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`): JoinOutcome {
     this.pruneDeparted();
     const effects: Effect[] = [];
     if (this.byConn.has(conn)) effects.push(...this.leave(conn));
@@ -202,7 +202,6 @@ export class Rooms {
     let inheritHost = false;
     let mayPassLock = false;
     let buckets: Buckets | undefined;
-    let boardReceipt: BoardSettlement | null = null;
     let keptId: MemberId | undefined;
     let replacedResume: string | null = null;
     let spendOnJoin: string | null = null;
@@ -213,7 +212,6 @@ export class Rooms {
       if (stale) {
         // Half-open socket from the same client: drop the old presence first.
         buckets = stale.buckets;
-        if (keep) boardReceipt = stale.boardReceipt;
         inheritHost = room.hostId === stale.id;
         mayPassLock = true;
         if (keep) keptId = stale.id;
@@ -236,7 +234,6 @@ export class Rooms {
         mayPassLock = sameRoom;
         buckets = gone.buckets;
         if (sameRoom) {
-          if (keep) boardReceipt = gone.boardReceipt;
           departedId = gone.id;
           // Like a half-open socket's replacement: a host whose drop handed host on takes it back.
           if (keep) { keptId = gone.id; inheritHost = gone.wasHost; }
@@ -252,7 +249,7 @@ export class Rooms {
       if (room.members.length >= this.seats(roomId)) return { ok: false, error: "full", effects };
       if (room.locked && !mayPassLock) return { ok: false, error: "locked", effects };
     } else {
-      room = { id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9), board: { encoded: Uint8Array.of(0, 0), generation: 0 } };
+      room = { id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9), board: { encoded: Uint8Array.of(0, 0), generation: 0, receipts: new Map() } };
       this.rooms.set(roomId, room);
     }
     if (spendOnJoin !== null) this.spend(spendOnJoin);
@@ -263,7 +260,7 @@ export class Rooms {
       for (const other of room.members) effects.push({ kind: "send", to: other.conn, msg: { t: "member-left", id: departedId, gone: true } });
     }
     const member: Member = {
-      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: buckets ?? fullBuckets(this.now()), boardReceipt,
+      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: buckets ?? fullBuckets(this.now()), boardWriter,
     };
     for (const other of room.members) {
       effects.push({ kind: "send", to: other.conn, msg: { t: "member-joined", member: publicInfo(member) } });
@@ -280,7 +277,7 @@ export class Rooms {
     effects.push({ kind: "send", to: conn, msg: {
       t: "joined", you: member.id, resume: member.resume, room: snapshot(room), chat: room.chat.map((c) => c.entry),
       board: toBase64(room.board.encoded), boardEpoch: room.instance,
-      boardGeneration: room.board.generation, boardSettled: member.boardReceipt,
+      boardGeneration: room.board.generation, boardSettled: room.board.receipts.get(boardWriter) ?? null,
     } });
     return { ok: true, memberId: member.id, effects };
   }
@@ -297,7 +294,7 @@ export class Rooms {
     const tokens = member.previousResume ? [member.resume, member.previousResume] : [member.resume];
     // When hosts drop one after another, host goes back to the first of them, whoever returns first.
     const claimed = [...this.departed.values()].some((d) => d.wasHost && d.roomId === room.id && d.instance === room.instance && d.expiresAt > this.now());
-    const record: Departed = { tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate && !claimed, buckets: member.buckets, boardReceipt: member.boardReceipt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
+    const record: Departed = { tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate && !claimed, buckets: member.buckets, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
     for (const token of tokens) this.departed.set(token, record);
 
     if (room.members.length === 0) {
@@ -374,30 +371,43 @@ export class Rooms {
     const entry = this.byConn.get(conn);
     if (!entry) return [notJoined(conn)];
     const { room, member } = entry;
+    const { board } = room;
+    const { receipts } = board;
+    const writer = member.boardWriter;
     const reply = (msg: BoardReply): Effect[] => [{ kind: "send", to: conn, msg }];
     const snapshot = (): BoardSnapshot => ({
-      board: toBase64(room.board.encoded), generation: room.board.generation, settled: member.boardReceipt,
+      board: toBase64(board.encoded), generation: board.generation, settled: receipts.get(writer) ?? null,
     });
-    const receipt = member.boardReceipt;
-    const sameGeneration = generation === room.board.generation;
-    if (sameGeneration && seq === receipt?.seq && receipt.code === "ok") {
+    const remember = (settlement: BoardSettlement): void => {
+      receipts.delete(writer);
+      receipts.set(writer, settlement);
+      if (receipts.size > MAX_BOARD_WRITERS) {
+        const oldest = receipts.keys().next();
+        if (!oldest.done) receipts.delete(oldest.value);
+      }
+    };
+    const receipt = receipts.get(writer);
+    if (receipt) remember(receipt);
+    const match = receipt?.seq === seq && receipt.generation === generation ? receipt : null;
+    const sameGeneration = generation === board.generation;
+    if (sameGeneration && match?.code === "ok") {
       return reply({ t: "board-reply", seq, code: "ok" });
     }
     const replay = !sameGeneration || seq <= (receipt?.seq ?? 0);
-    const cost = replay ? Math.ceil(room.board.encoded.byteLength / BOARD_TOKEN_BYTES) : boardUpdateCost(update);
+    const cost = replay ? Math.ceil(board.encoded.byteLength / BOARD_TOKEN_BYTES) : boardUpdateCost(update);
     if (!take(member.buckets.board, LIMITS.board, this.now(), cost)) {
       return reply({ t: "board-reply", seq, code: "board_slow_down" });
     }
-    if (receipt?.seq === seq && receipt.code !== "ok") {
-      return reply({ t: "board-reply", ...receipt, ...snapshot() });
+    if (match && match.code !== "ok") {
+      return reply({ t: "board-reply", seq, code: match.code, message: match.message, ...snapshot() });
     }
     if (replay) return reply({ t: "board-reply", seq, code: "board_stale", ...snapshot() });
 
     const refuse = (problem: BoardRejection): Effect[] => {
-      member.boardReceipt = { seq, ...problem };
+      remember({ seq, generation, ...problem });
       return reply({ t: "board-reply", seq, ...problem, ...snapshot() });
     };
-    const next = applied(room.board.encoded, update);
+    const next = applied(board.encoded, update);
     if (next === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
     try {
       const problem = boardProblem(next);
@@ -408,12 +418,13 @@ export class Rooms {
         || items.toArray().some((item) => String(item.get("pos")).length >= BOARD_COMPACT_POSITION);
       if (compact) encoded = compactBoard(next);
       if (encoded.byteLength > MAX_BOARD_STATE_BYTES) return refuse({ code: "board_full", message: "The board has reached its storage limit." });
-      room.board = { encoded, generation: room.board.generation + Number(compact) };
-      member.boardReceipt = { seq, code: "ok" };
+      board.encoded = encoded;
+      remember({ seq, generation, code: "ok" });
       if (compact) {
-        const { board, generation: current } = snapshot();
+        const generation = ++board.generation;
+        const update = toBase64(encoded);
         return room.members.map((m): Effect => ({
-          kind: "send", to: m.conn, msg: { t: "board-snapshot", board, generation: current, settled: m.boardReceipt },
+          kind: "send", to: m.conn, msg: { t: "board-snapshot", board: update, generation, settled: receipts.get(m.boardWriter) ?? null },
         }));
       }
       return [
