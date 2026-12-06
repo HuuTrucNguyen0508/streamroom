@@ -7,6 +7,7 @@ import {
   BOARD_BURST,
   BOARD_REFILL_MS,
   MAX_BOARD_ITEMS,
+  MAX_BOARD_POSITION,
   MAX_BOARD_UPDATE_BYTES,
   MAX_ITEM_TEXT,
   MAX_NOTES,
@@ -33,13 +34,14 @@ export interface BoardContent {
 }
 
 /** Why a local edit was refused. */
-export type BoardRefusal = "empty" | "too_many_items" | "item_too_long" | "notes_too_long";
+export type BoardRefusal = "empty" | "too_many_items" | "item_too_long" | "notes_too_long" | "order_too_long";
 
 export const REFUSALS: Record<BoardRefusal, string> = {
   empty: "Write something before adding it.",
   too_many_items: `The checklist holds ${MAX_BOARD_ITEMS} items. Remove one to add another.`,
   item_too_long: `An item can be ${MAX_ITEM_TEXT} characters long.`,
   notes_too_long: `Notes can be ${MAX_NOTES.toLocaleString("en")} characters long.`,
+  order_too_long: "The checklist has reached its ordering limit here.",
 };
 
 /** One change to the notes text, as Yjs describes it. */
@@ -225,14 +227,14 @@ export class Board {
   }
 
   /** Items in list order, paired with the maps that hold them. Anything malformed is skipped. */
-  private ordered(): { item: BoardItem; pos: number; map: Y.Map<unknown> }[] {
-    const out: { item: BoardItem; pos: number; map: Y.Map<unknown> }[] = [];
+  private ordered(): { item: BoardItem; key: string; map: Y.Map<unknown> }[] {
+    const out: { item: BoardItem; key: string; map: Y.Map<unknown> }[] = [];
     for (const map of this.itemsArray()) {
       if (!(map instanceof Y.Map)) continue;
       const item = readItem(map);
-      if (item) out.push({ item, pos: finite(map.get("pos")), map });
+      if (item) out.push({ item, key: orderKey(map.get("pos"), item.id), map });
     }
-    return out.sort((a, b) => a.pos - b.pos || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
+    return out.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
   }
 
   private refresh(): void {
@@ -252,8 +254,10 @@ export class Board {
     if (text.length > MAX_ITEM_TEXT) return "item_too_long";
     const list = this.ordered();
     if (list.length >= MAX_BOARD_ITEMS) return "too_many_items";
+    const pos = between(list.at(-1)?.key, undefined);
+    if (pos.length > MAX_BOARD_POSITION) return "order_too_long";
     const map = new Y.Map<unknown>();
-    const fields: Record<string, unknown> = { id: randomId(9), text, done: false, doneBy: null, by: this.who(), pos: (list.at(-1)?.pos ?? 0) + 1 };
+    const fields: Record<string, unknown> = { id: randomId(9), text, done: false, doneBy: null, by: this.who(), pos };
     for (const [key, value] of Object.entries(fields)) map.set(key, value);
     this.itemsArray().push([map]);
     return null;
@@ -284,25 +288,19 @@ export class Board {
     }
   }
 
-  /**
-   * Moves an item one place up (-1) or down (1). Items keep their place in a number between their
-   * neighbours', so two people moving things at once never duplicate or lose one.
-   */
-  move(id: string, by: -1 | 1): void {
-    let list = this.ordered();
+  /** Moves one item by assigning it a key between its new neighbours. */
+  move(id: string, by: -1 | 1): BoardRefusal | null {
+    const list = this.ordered();
     const from = list.findIndex((o) => o.item.id === id);
     const to = from + by;
-    if (from === -1 || to < 0 || to >= list.length) return;
-    this.doc.transact(() => {
-      let pos = between(list, from, to);
-      if (pos === null) {
-        // Out of room between two neighbours: space everything out again.
-        list.forEach((o, i) => o.map.set("pos", i + 1));
-        list = this.ordered();
-        pos = between(list, from, to)!;
-      }
-      list[from]!.map.set("pos", pos);
-    });
+    const moved = list[from];
+    if (!moved || to < 0 || to >= list.length) return null;
+    const lo = to < from ? list[to - 1]?.key : list[to]?.key;
+    const hi = to < from ? list[to]?.key : list[to + 1]?.key;
+    const pos = between(lo, hi);
+    if (pos.length > MAX_BOARD_POSITION) return "order_too_long";
+    moved.map.set("pos", pos);
+    return null;
   }
 
   /** Takes the textarea's whole new value and applies just what changed. */
@@ -373,12 +371,35 @@ function readItem(map: Y.Map<unknown>): BoardItem | null {
   return { id, text: oneLine(text).slice(0, MAX_ITEM_TEXT), done: done === true, doneBy: done === true ? name(doneBy) : null, by: name(by) ?? "" };
 }
 
-/** The position halfway between where an item moving from `from` to `to` lands, or null when there's no room left. */
-function between(list: { pos: number }[], from: number, to: number): number | null {
-  const lo = to < from ? list[to - 1]?.pos : list[to]!.pos;
-  const hi = to < from ? list[to]!.pos : list[to + 1]?.pos;
-  const pos = lo === undefined ? hi! - 1 : hi === undefined ? lo + 1 : (lo + hi) / 2;
-  return pos === lo || pos === hi ? null : pos;
+const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/** Include the row ID in the key so even concurrent moves into the same gap leave room. */
+function orderKey(pos: unknown, id: string): string {
+  let suffix = "";
+  for (let i = 0; i < id.length; i++) suffix += id.charCodeAt(i).toString(16).padStart(4, "0");
+  suffix = suffix.replace(/[0-9a-f]/g, (digit) => "abcdefghijklmnop".charAt(parseInt(digit, 16)));
+  return `${typeof pos === "string" ? pos : legacyPosition(pos)}0${suffix}1`;
+}
+
+/** Map old numeric positions to strings that sort in the same order, including negative positions. */
+function legacyPosition(pos: unknown): string {
+  const bits = new DataView(new ArrayBuffer(8));
+  bits.setFloat64(0, typeof pos === "number" && Number.isFinite(pos) ? pos || 0 : 0);
+  const value = bits.getBigUint64(0);
+  const sign = 1n << 63n;
+  const sortable = value & sign ? BigInt.asUintN(64, ~value) : value ^ sign;
+  return `V${sortable.toString(16).padStart(16, "0")}`;
+}
+
+function between(lower: string | undefined, upper: string | undefined): string {
+  let prefix = "";
+  for (let i = 0; ; i++) {
+    const lo = i < (lower?.length ?? 0) ? DIGITS.indexOf(lower!.charAt(i)) : 0;
+    const hi = upper === undefined ? DIGITS.length : DIGITS.indexOf(upper.charAt(i));
+    if (hi - lo > 1) return prefix + DIGITS.charAt(Math.floor((lo + hi) / 2));
+    prefix += DIGITS.charAt(lo);
+    if (lo < hi) upper = undefined;
+  }
 }
 
 /** Groups updates into as few as fit under the wire limit each. */
@@ -410,10 +431,6 @@ function hasContent(update: Uint8Array): boolean {
 
 function oneLine(text: string): string {
   return text.replace(/[\r\n\t]+/g, " ");
-}
-
-function finite(v: unknown): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : 0;
 }
 
 function isHighSurrogate(code: number): boolean {

@@ -12,6 +12,9 @@ export const MAX_BOARD_STATE_BYTES = 256 * 1024;
 export const MAX_BOARD_ITEMS = 100;
 export const MAX_ITEM_TEXT = 200;
 export const MAX_NOTES = 20_000;
+/** Leave room for the rest of the item and its Yjs update header. */
+export const MAX_BOARD_POSITION = MAX_BOARD_UPDATE_BYTES - 1024;
+export const BOARD_POSITION_RE = /^[0-9A-Za-z]+$/;
 /** Board updates per member: a burst of this many, refilled at one per BOARD_REFILL_MS. */
 export const BOARD_BURST = 30;
 export const BOARD_REFILL_MS = 100;

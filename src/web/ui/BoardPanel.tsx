@@ -77,7 +77,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   });
 
   const move = (item: BoardItem, by: -1 | 1, from: "button" | "text") => {
-    call.board.move(item.id, by);
+    if (refused(call.board.move(item.id, by))) return;
     const row = `[data-item="${CSS.escape(item.id)}"]`;
     if (from === "text") refocus(`${row} .board-item-text`, () => null);
     else refocus(`${row} [data-move="${by}"]`, () => panelRef.current?.querySelector<HTMLElement>(`${row} [data-move="${-by}"]`));

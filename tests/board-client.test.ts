@@ -1,6 +1,7 @@
+import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_ITEM_TEXT, MAX_NOTES, fromBase64 } from "../src/shared/board.ts";
+import { MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import type { MemberState, RoomId, ServerMessage } from "../src/shared/protocol.ts";
 import { BOARD_FLUSH_MS, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
 
@@ -132,6 +133,30 @@ describe("Board sync", () => {
     settle();
     expect(texts(ada.board)).toEqual(texts(bo.board));
     expect(texts(ada.board).sort()).toEqual(["four", "one", "three", "two"]);
+  });
+
+  it("moves between tied positions without undoing a concurrent move on another row", () => {
+    const r = room();
+    const host = r.arrive("Host");
+    const seed = new Y.Doc();
+    seed.getArray("items").push([1, 2, 2, 3, 4].map((pos, i) => {
+      const map = new Y.Map();
+      const id = `item-${i}`;
+      for (const [field, value] of Object.entries({ id, text: id, done: false, doneBy: null, by: "Host", pos })) map.set(field, value);
+      return map;
+    }));
+    r.rooms.board(host.conn, toBase64(Y.encodeStateAsUpdate(seed)));
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    r.drop(bo);
+    ada.board.move("item-0", 1);
+    bo.board.move("item-4", -1);
+    settle();
+    r.rejoin(bo);
+    settle();
+    const expected = ["item-1", "item-0", "item-2", "item-4", "item-3"];
+    expect(texts(ada.board)).toEqual(expected);
+    expect(texts(bo.board)).toEqual(expected);
   });
 
   it("merges two people typing in the notes at the same time", () => {
