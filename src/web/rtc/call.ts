@@ -111,6 +111,10 @@ interface Remote {
   link: PeerLink | null;
   /** Left signaling without pressing Leave. Their link stays up until they're back or the grace runs out. */
   away: boolean;
+  /** When we added them, from `stamps`. A namesake who arrived after a seat was lost may be its owner back (dropGhost). */
+  arrived: number;
+  /** When they went away or their link stopped connecting, whichever came first; null while they're here and it works. */
+  lostAt: number | null;
   streams: Map<string, MediaStream>;
   volume: number;
   shareVolume: number;
@@ -179,6 +183,8 @@ export class Call {
   private iceExpiresAt = 0;
   /** In the room on signaling: from `joined` until the socket drops. Signals sent while offline would be lost. */
   private online = false;
+  /** Orders friends' arrivals and losses (Remote.arrived, Remote.lostAt). */
+  private stamps = 0;
   private resume: string | null;
   private voice: Voice | null = null;
   /** The voice as sent (`voice.stream`). */
@@ -495,13 +501,15 @@ export class Call {
             if (remote.link?.alive) this.markAway(remote);
             else this.dropRemote(remote.info.id);
           }
+          // Friends we hold are back before anyone new is weighed as one of them returning.
           for (const m of members) {
             const remote = this.remotes.get(m.id);
             if (remote) this.returned(remote, m);
-            else {
-              this.addRemote(m);
-              this.dropGhost(m.name);
-            }
+          }
+          for (const m of members) {
+            if (this.remotes.has(m.id)) continue;
+            this.addRemote(m);
+            this.dropGhost(m.name);
           }
         } else {
           // A new id: friends know us as someone new, so every connection starts over.
@@ -650,7 +658,7 @@ export class Call {
     clearTimeout(this.goneTimers.get(info.id));
     this.goneTimers.delete(info.id);
     const saved = savedVolumes(info.name);
-    const remote: Remote = { info, link: null, away: false, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
+    const remote: Remote = { info, link: null, away: false, arrived: ++this.stamps, lostAt: null, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
     this.remotes.set(info.id, remote);
     this.connect(remote);
   }
@@ -658,6 +666,7 @@ export class Call {
   /** A new link to a friend we hold, with our media attached. */
   private connect(remote: Remote): void {
     const id = remote.info.id;
+    if (!remote.away) remote.lostAt = null;
     const link: PeerLink = new PeerLink(
       id,
       this.selfId! > id,
@@ -667,7 +676,11 @@ export class Call {
         track: (track, streams) => this.onRemoteTrack(remote, track, streams),
         channel: (dc) => (dc.label === DRAW_LABEL ? this.draw.channel(id, dc) : this.transfers.channel(id, dc)),
         change: () => {
-          if (remote.away) this.dropGhost(remote.info.name);
+          if (remote.link === link) {
+            if (link.state === "connected" && !remote.away) remote.lostAt = null;
+            else if (link.state === "disconnected" || link.state === "failed") remote.lostAt ??= ++this.stamps;
+            if (remote.lostAt !== null) this.dropGhost(remote.info.name);
+          }
           this.emit();
         },
         lost: () => this.linkLost(remote),
@@ -736,37 +749,44 @@ export class Call {
 
   /** The other end closed or replaced its connection. Only an open link reports it, and every replaced link is closed. */
   private linkLost(remote: Remote): void {
-    if (remote.away) {
-      // Gone for real; their downloads keep the rest of the grace (the gone timer). No tone if
-      // they're already back under a new id.
-      if (!this.dropGhost(remote.info.name)) {
+    // Silently, if they're already back under a new id.
+    this.dropGhost(remote.info.name);
+    if (this.remotes.get(remote.info.id) === remote) {
+      if (remote.away) {
+        // Gone for real; their downloads keep the rest of the grace (the gone timer).
         this.dropRemote(remote.info.id);
         this.leaveCue(remote.info.name);
-      }
-    } else if (this.online) this.replaceLink(remote);
-    // Offline: our `joined` builds the new link.
-    else this.closeLink(remote);
+      } else if (this.online) this.replaceLink(remote);
+      // Offline: our `joined` builds the new link.
+      else this.closeLink(remote);
+    }
     this.emit();
   }
 
   private markAway(remote: Remote): void {
     remote.away = true;
+    remote.lostAt ??= ++this.stamps;
     if (!this.goneTimers.has(remote.info.id)) this.startGoneTimer(remote.info.id);
   }
 
   /**
-   * A friend whose page died and who came back as someone new (a fresh browser has no token, so the
-   * server can't say the old id is gone) leaves an away seat with their name behind. Once its link
-   * stops working, it's them: drop it silently. Names aren't unique, so this only ever drops away
-   * seats, and only beside a present one with the same name. True when there is such an away seat,
-   * dropped or not yet: that's their return, so neither a join nor a leave tone.
+   * A friend whose page died or froze and who came back as someone new (a fresh browser has no
+   * token, so the server can't say the old id is gone) leaves a seat with their name behind: away,
+   * or still in the room on a socket the server hasn't given up on yet. A namesake who arrived after
+   * that seat was lost is them; names aren't unique, so one who was here before never counts. The
+   * old seat goes silently once its link stops working: an away seat's once it isn't connected, one
+   * still in the room once its link has failed. True when there is such a seat, dropped or not yet:
+   * that's their return, so neither a join nor a leave tone.
    */
   private dropGhost(name: string): boolean {
     const seats = [...this.remotes.values()].filter((r) => r.info.name === name);
-    const away = seats.filter((r) => r.away);
-    if (away.length === 0 || away.length === seats.length) return false;
-    for (const r of away) if (!(r.link?.alive && r.link.state === "connected")) this.dropRemote(r.info.id);
-    return true;
+    const newest = Math.max(0, ...seats.filter((r) => r.lostAt === null).map((r) => r.arrived));
+    const ghosts = seats.filter((r) => r.lostAt !== null && r.lostAt < newest);
+    for (const r of ghosts) {
+      const working = r.away ? r.link?.alive && r.link.state === "connected" : r.link?.alive;
+      if (!working) this.dropRemote(r.info.id);
+    }
+    return ghosts.length > 0;
   }
 
   /** A friend we still hold is in the room again, by their `member-joined` or our own `joined`. */
@@ -775,6 +795,7 @@ export class Call {
     this.goneTimers.delete(info.id);
     remote.info = info;
     remote.away = false;
+    remote.lostAt = null;
     if (info.state.share) remote.shareStreams.add(info.state.share.streamId);
     this.applyVolumes(remote);
     // A link that isn't carrying data may be one the friend already gave up on: start over.

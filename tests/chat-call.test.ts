@@ -1597,6 +1597,64 @@ describe("links that outlive a signaling drop", () => {
       expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
     });
 
+    it("keeps a friend's link through their blip when a namesake was already here, with no tones", async () => {
+      const call = start(dana, dana2);
+      const [real] = pcs();
+      // Dana's network changes: her signaling drops and her link stutters.
+      signal.events!.message({ t: "member-left", id: dana.id });
+      real!.become("disconnected");
+      expect(real!.closed).toBe(false);
+      signal.events!.message({ t: "member-joined", member: { ...dana, session: "dana-s2" } });
+      expect(real!.closed).toBe(false);
+      expect(pcs()).toHaveLength(2);
+      expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana.id, false], [dana2.id, false]]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("takes back a known away friend in our own joined before weighing a namesake listed first", () => {
+      const call = start(dana);
+      const [real] = pcs();
+      signal.events!.message({ t: "member-left", id: dana.id });
+      real!.connectionState = "disconnected";
+      rejoin(member, [dana2, { ...dana, session: "dana-s2" }]);
+      expect(real!.closed).toBe(false);
+      expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana.id, false], [dana2.id, false]]);
+    });
+
+    it("drops a seat whose socket the server still holds once its link fails, if they came back after it broke", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      // Her laptop slept: no member-left yet, the server waits for the socket to time out.
+      old!.become("disconnected");
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      // Not failed yet: it may still come back.
+      expect(old!.closed).toBe(false);
+      old!.become("failed");
+      expect(old!.closed).toBe(true);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+      // The server gives up on the old socket much later.
+      await vi.advanceTimersByTimeAsync(50_000);
+      signal.events!.message({ t: "member-left", id: dana.id });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("keeps a seat whose link fails when its namesake was here before it broke", () => {
+      const call = start(dana, dana2);
+      const [real] = pcs();
+      real!.become("failed");
+      expect(real!.closed).toBe(false);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana.id, dana2.id]);
+      // Or a namesake arrives while its link works.
+      const dana3 = { ...dana, id: "zdana00003" as MemberId, session: "dana3-s1" };
+      real!.become("connected");
+      signal.events!.message({ t: "member-joined", member: dana3 });
+      real!.become("failed");
+      expect(real!.closed).toBe(false);
+      expect(cues).toEqual(["join"]);
+    });
+
     it("leaves an away friend alone when someone with another name arrives, or nobody does", async () => {
       const call = start(dana);
       const [old] = pcs();
