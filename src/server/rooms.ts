@@ -86,15 +86,25 @@ interface Buckets {
   board: Bucket;
 }
 
+/** Per-socket buckets. `join` stays on the socket so legitimate reconnects on new sockets stay open. */
+interface ConnBuckets {
+  join: Bucket;
+  member?: Buckets;
+}
+
 interface Limit {
   burst: number;
   refillMs: number;
 }
 
+export const JOIN_BURST = 3;
+export const JOIN_REFILL_MS = 2_000;
+
 const LIMITS: Record<keyof Buckets, Limit> = {
   chat: { burst: 10, refillMs: 1000 },
   board: { burst: BOARD_BURST, refillMs: BOARD_REFILL_MS },
 };
+const JOIN_LIMIT: Limit = { burst: JOIN_BURST, refillMs: JOIN_REFILL_MS };
 const ROOM_BOARD_LIMIT: Limit = { burst: BOARD_ROOM_BURST, refillMs: BOARD_ROOM_REFILL_MS };
 const ROOM_COMPACT_LIMIT: Limit = { burst: BOARD_COMPACT_BURST, refillMs: BOARD_COMPACT_REFILL_MS };
 
@@ -165,12 +175,12 @@ export interface RoomsOptions {
   makeId?: (bytes: number) => string;
 }
 
-export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError; effects: Effect[] };
+export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError | "slow_down"; effects: Effect[] };
 
 export class Rooms {
   private readonly rooms = new Map<RoomId, Room>();
   private readonly byConn = new Map<ConnId, { room: Room; member: Member }>();
-  private readonly connBuckets = new Map<ConnId, Buckets>();
+  private readonly connBuckets = new Map<ConnId, ConnBuckets>();
   private readonly departed = new Map<string, Departed>();
   private readonly maxMembers: number;
   private readonly capacityOf: (roomId: RoomId) => number | undefined;
@@ -218,8 +228,14 @@ export class Rooms {
   join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`): JoinOutcome {
     this.pruneDeparted();
     const now = this.now();
+    let connState = this.connBuckets.get(conn);
+    if (!connState) {
+      connState = { join: { tokens: JOIN_LIMIT.burst, refilledAt: now } };
+      this.connBuckets.set(conn, connState);
+    }
+    if (!take(connState.join, JOIN_LIMIT, now)) return { ok: false, error: "slow_down", effects: [] };
     const effects: Effect[] = [];
-    const connBuckets = this.connBuckets.get(conn);
+    const connBuckets = connState.member;
     if (this.byConn.has(conn)) effects.push(...this.leaveMember(conn));
 
     let room = this.rooms.get(roomId);
@@ -299,7 +315,7 @@ export class Rooms {
         : connBuckets;
     }
     const memberBuckets = buckets ?? fullBuckets(now);
-    this.connBuckets.set(conn, memberBuckets);
+    connState.member = memberBuckets;
     const member: Member = {
       id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter,
     };

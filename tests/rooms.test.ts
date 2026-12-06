@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Rooms, type Effect } from "../src/server/rooms.ts";
+import { JOIN_BURST, JOIN_REFILL_MS, Rooms, type Effect } from "../src/server/rooms.ts";
 import { CHAT_HISTORY, CHAT_HISTORY_BYTES, MAX_CHAT_TEXT, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
@@ -174,6 +174,37 @@ describe("Rooms", () => {
     joinOk(rooms, "a", OTHER);
     expect(rooms.peek(ROOM).members).toBe(0);
     expect(rooms.peek(OTHER).members).toBe(1);
+  });
+
+  it("rate-limits repeated joins on the same socket without affecting new-socket reconnects", () => {
+    const { rooms, now } = setup();
+    joinOk(rooms, "b");
+    let last = joinOk(rooms, "a");
+    for (let i = 1; i < JOIN_BURST; i++) last = joinOk(rooms, "a", ROOM, null);
+    // Over the burst: refused without leaving the room or notifying peers.
+    const refused = rooms.join("a", ROOM, "A", state, null);
+    expect(refused).toEqual({ ok: false, error: "slow_down", effects: [] });
+    expect(rooms.memberOf("a")).toBe(last.memberId);
+    expect(rooms.peek(ROOM).members).toBe(2);
+
+    // Refills one join token after JOIN_REFILL_MS.
+    now.t += JOIN_REFILL_MS - 1;
+    expect(rooms.join("a", ROOM, "A", state, null)).toEqual({ ok: false, error: "slow_down", effects: [] });
+    now.t += 1;
+    const afterRefill = rooms.join("a", ROOM, "A", state, null);
+    expect(afterRefill.ok).toBe(true);
+    expect(rooms.join("a", ROOM, "A", state, null)).toEqual({ ok: false, error: "slow_down", effects: [] });
+
+    // Legitimate reconnects use a fresh socket each time and stay unaffected even at the same timestamp.
+    let token = afterRefill.ok ? tokenOf(afterRefill.effects, "a") : "";
+    rooms.leave("a");
+    for (let i = 0; i < JOIN_BURST + 5; i++) {
+      const conn = `reconn-${i}`;
+      const re = rooms.join(conn, ROOM, "A", state, token, true);
+      expect(re.ok).toBe(true);
+      token = tokenOf(re.effects, conn);
+      rooms.leave(conn);
+    }
   });
 });
 

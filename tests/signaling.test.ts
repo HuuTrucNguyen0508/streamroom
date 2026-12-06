@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Rooms } from "../src/server/rooms.ts";
+import { JOIN_BURST, Rooms } from "../src/server/rooms.ts";
 import { SignalingSession, applyEffects, type EffectSocket } from "../src/server/signaling.ts";
 import { isRoomId, MAX_MESSAGE_BYTES, newRoomId } from "../src/shared/protocol.ts";
 
@@ -64,6 +64,19 @@ describe("shared Durable Object / Bun message handling", () => {
     const outsider = rooms.memberOf("outsider");
     expect(a.receive(JSON.stringify({ t: "signal", to: peer, data: { candidate: null } }))).toMatchObject([{ kind: "send", to: "b", msg: { t: "signal" } }]);
     expect(a.receive(JSON.stringify({ t: "signal", to: outsider, data: { candidate: null } }))).toEqual([]);
+  });
+
+  it("refuses same-socket rejoin floods with slow_down without fanning out to peers", () => {
+    const { rooms, a, b } = setup();
+    b.receive(join());
+    for (let i = 0; i < JOIN_BURST; i++) {
+      expect(a.receive(join())).toContainEqual(expect.objectContaining({ kind: "send", to: "a", msg: expect.objectContaining({ t: "joined" }) }));
+    }
+    const idBefore = rooms.memberOf("a");
+    expect(a.receive(join())).toEqual([
+      { kind: "send", to: "a", msg: { t: "error", code: "slow_down", message: "You're rejoining too fast." } },
+    ]);
+    expect(rooms.memberOf("a")).toBe(idBefore);
   });
 });
 
