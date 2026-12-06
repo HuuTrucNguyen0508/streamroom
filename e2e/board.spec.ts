@@ -1,0 +1,217 @@
+// End-to-end: two friends share the board. Checklist edits, ticks, moves and removals reach the other
+// side; both type in the notes at once and end up with the same text; an edit made while one of them
+// is cut off from the room arrives when they're back; the export matches; and a room that emptied
+// starts with an empty board.
+
+import { expect, request, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+
+const passphrase = process.env.E2E_HOST_PASSPHRASE ?? "streamroom-test-only";
+
+type Win = { __streamroom: { sig: { ws: WebSocket | null; connect(): void } }; __retry: boolean };
+
+async function friend(browser: Browser, name: string): Promise<Page> {
+  const context = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
+  const page = await context.newPage();
+  page.on("pageerror", (err) => console.log(`[${name}] pageerror: ${err.message}`));
+  return page;
+}
+
+async function join(page: Page, url: string, name: string): Promise<void> {
+  await page.goto(url);
+  await page.getByLabel("Your name").fill(name);
+  const button = page.getByRole("button", { name: "Join without mic", exact: true });
+  await expect(button).toBeEnabled();
+  await button.click();
+  await expect(page.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
+}
+
+let host: Promise<APIRequestContext> | null = null;
+/** A new room. The host signs in once per run: sign-ins are rate limited. */
+async function newRoom(baseURL: string): Promise<string> {
+  host ??= (async () => {
+    const context = await request.newContext();
+    await context.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL }, data: { passphrase } });
+    return context;
+  })();
+  const res = await (await host).post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL } });
+  return ((await res.json()) as { id: string }).id;
+}
+
+/** Drop signaling and keep it down until `release`. */
+const hold = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as Win;
+  w.__retry = false;
+  w.__streamroom.sig.connect = () => { w.__retry = true; };
+  w.__streamroom.sig.ws?.close();
+});
+const release = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as Win;
+  delete (w.__streamroom.sig as Partial<Win["__streamroom"]["sig"]>).connect;
+  if (w.__retry) w.__streamroom.sig.connect();
+});
+
+const items = (page: Page) => page.getByTestId("board-item-text");
+/** The row whose text is `text` right now. Rows move, so find it again after a reorder. */
+async function item(page: Page, text: string) {
+  await expect(items(page).first()).toBeVisible();
+  const index = await items(page).evaluateAll((els, text) => els.findIndex((el) => (el as HTMLInputElement).value === text), text);
+  if (index === -1) throw new Error(`no item "${text}"`);
+  return page.getByTestId("board-item").nth(index);
+}
+const values = (page: Page) => items(page).evaluateAll((els) => els.map((el) => (el as HTMLInputElement).value));
+const notes = (page: Page) => page.getByTestId("board-notes");
+
+async function add(page: Page, text: string): Promise<void> {
+  await page.getByTestId("board-add").fill(text);
+  await page.getByTestId("board-add").press("Enter");
+  await expect(page.getByTestId("board-add")).toHaveValue("");
+}
+
+/** Types into the notes with the caret at `at` ("start" or "end"), a key at a time, like a person. */
+async function typeNotes(page: Page, at: "start" | "end", text: string): Promise<void> {
+  await notes(page).evaluate((el: HTMLTextAreaElement, at) => {
+    el.focus();
+    const i = at === "start" ? 0 : el.value.length;
+    el.setSelectionRange(i, i);
+  }, at);
+  await page.keyboard.type(text, { delay: 25 });
+}
+
+function today(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+test("friends share a live checklist and notes, and an emptied room starts a new board", async ({ browser, baseURL }) => {
+  const id = await newRoom(baseURL!);
+  const url = `${baseURL}/r/${id}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) {
+    await page.getByTestId("board-toggle").click();
+    await expect(page.getByTestId("board-panel")).toBeVisible();
+  }
+  // Opening the board on a desktop puts you in the add field.
+  await expect(ada.getByTestId("board-add")).toBeFocused();
+
+  await add(ada, "Book the table");
+  await add(ada, "Bring snacks");
+  await add(ada, "Pick a game");
+  await expect.poll(() => values(ben)).toEqual(["Book the table", "Bring snacks", "Pick a game"]);
+
+  // Ben ticks one: Ada sees it ticked, and by whom.
+  await (await item(ben, "Book the table")).getByRole("checkbox").check();
+  await expect((await item(ada, "Book the table")).getByRole("checkbox")).toBeChecked();
+  await expect((await item(ada, "Book the table")).getByTestId("board-ticked-by")).toHaveText("Ticked by Ben");
+  await expect(ada.getByTestId("board-tally")).toHaveText("1 of 3 done");
+
+  // Ada edits an item in place.
+  await (await item(ada, "Bring snacks")).getByTestId("board-item-text").fill("Bring crisps");
+  await expect.poll(() => values(ben)).toEqual(["Book the table", "Bring crisps", "Pick a game"]);
+
+  // Ben moves one up with its button, keeping focus on that button; Ada moves one with the keyboard.
+  const up = (await item(ben, "Pick a game")).getByRole("button", { name: "Move “Pick a game” up" });
+  await up.click();
+  await expect.poll(() => values(ada)).toEqual(["Book the table", "Pick a game", "Bring crisps"]);
+  await expect((await item(ben, "Pick a game")).getByRole("button", { name: "Move “Pick a game” up" })).toBeFocused();
+  await (await item(ada, "Book the table")).getByTestId("board-item-text").press("Alt+ArrowDown");
+  await expect.poll(() => values(ben)).toEqual(["Pick a game", "Book the table", "Bring crisps"]);
+  await expect((await item(ada, "Book the table")).getByTestId("board-item-text")).toBeFocused();
+
+  // Ada removes one.
+  await (await item(ada, "Bring crisps")).getByRole("button", { name: "Remove “Bring crisps”" }).click();
+  await expect.poll(() => values(ben)).toEqual(["Pick a game", "Book the table"]);
+
+  // Both type in the notes at the same moment, at opposite ends.
+  await notes(ada).fill("Meet at eight.");
+  await expect(notes(ben)).toHaveValue("Meet at eight.");
+  await Promise.all([typeNotes(ada, "start", "Ada here. "), typeNotes(ben, "end", " Ben too.")]);
+  await expect(notes(ada)).toHaveValue("Ada here. Meet at eight. Ben too.");
+  await expect(notes(ben)).toHaveValue("Ada here. Meet at eight. Ben too.");
+
+  // A friend's change while the board is closed lights the toggle; opening it puts the light out.
+  await ben.getByTestId("board-panel").getByRole("button", { name: "Close board" }).click();
+  await expect(ben.getByTestId("board-toggle")).toBeFocused();
+  await add(ada, "Bring cards");
+  await expect(ben.getByTestId("board-dot")).toBeVisible();
+  await expect(ben.getByTestId("board-toggle")).toHaveAccessibleName("Board, changed since you last looked");
+  await ben.getByTestId("board-toggle").click();
+  await expect(ben.getByTestId("board-dot")).toHaveCount(0);
+
+  // Ben is cut off from the room and edits anyway. Ada sees it once Ben is back.
+  await hold(ben);
+  await expect(ben.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+  await add(ben, "Added while offline");
+  await typeNotes(ben, "end", " Offline note.");
+  await ada.waitForTimeout(1500);
+  await expect.poll(() => values(ada)).toEqual(["Pick a game", "Book the table", "Bring cards"]);
+  await release(ben);
+  await expect(ben.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
+  await expect.poll(() => values(ada)).toEqual(["Pick a game", "Book the table", "Bring cards", "Added while offline"]);
+  await expect(notes(ada)).toHaveValue("Ada here. Meet at eight. Ben too. Offline note.");
+
+  // The export: copied and downloaded, the same Markdown.
+  const expected = [
+    `# Streamroom board, ${today()}`,
+    "",
+    "- [ ] Pick a game",
+    "- [x] Book the table (ticked by Ben)",
+    "- [ ] Bring cards",
+    "- [ ] Added while offline",
+    "",
+    "## Notes",
+    "",
+    "Ada here. Meet at eight. Ben too. Offline note.",
+    "",
+  ].join("\n");
+  await ada.getByTestId("board-copy").click();
+  await expect(ada.locator(".board-said")).toHaveText("Copied the board as Markdown.");
+  expect(await ada.evaluate(() => navigator.clipboard.readText())).toBe(expected);
+  const [download] = await Promise.all([ada.waitForEvent("download"), ada.getByTestId("board-download").click()]);
+  expect(download.suggestedFilename()).toBe(`streamroom-board-${today()}.md`);
+  expect(await readFile((await download.path())!, "utf8")).toBe(expected);
+
+  // Everyone leaves. Whoever comes back to the invite finds a new, empty board.
+  await ada.getByTestId("leave").click();
+  await ben.getByTestId("leave").click();
+  await expect(ben.locator('[data-screen="call"]')).toHaveCount(0);
+  const back = await friend(browser, "Ada again");
+  await join(back, url, "Ada");
+  await back.getByTestId("board-toggle").click();
+  await expect(back.getByTestId("board-item")).toHaveCount(0);
+  await expect(notes(back)).toHaveValue("");
+  await expect(back.getByText("Add things to do together.")).toBeVisible();
+});
+
+test("board screenshots", async ({ browser, baseURL }) => {
+  const dir = process.env.BOARD_SHOTS;
+  test.skip(!dir, "Set BOARD_SHOTS to a folder to take screenshots of the board.");
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  await ada.getByTestId("board-toggle").click();
+  for (const t of ["Book the table for Friday", "Bring snacks", "Pick the first game", "Set up the projector cable"]) await add(ada, t);
+  await (await item(ada, "Book the table for Friday")).getByRole("checkbox").check();
+  await ben.getByTestId("board-toggle").click();
+  await (await item(ben, "Bring snacks")).getByRole("checkbox").check();
+  await notes(ada).fill("Meet at eight at Ben's.\nScores so far: Ada 3, Ben 2.\nhttps://example.com/rules");
+  await expect(notes(ben)).toHaveValue(/Scores so far/);
+  await ada.setViewportSize({ width: 1280, height: 760 });
+  await (await item(ada, "Pick the first game")).hover();
+  await ada.screenshot({ path: `${dir}/board-desktop.png` });
+  await ben.getByTestId("board-panel").getByRole("button", { name: "Close board" }).click();
+  await add(ada, "Charge the controllers");
+  await ben.setViewportSize({ width: 1280, height: 760 });
+  await expect(ben.getByTestId("board-dot")).toBeVisible();
+  await ben.screenshot({ path: `${dir}/board-dot-desktop.png` });
+  await ada.setViewportSize({ width: 390, height: 844 });
+  await ada.screenshot({ path: `${dir}/board-phone.png` });
+  await ada.getByTestId("board-add").fill("x".repeat(10));
+  await notes(ada).focus();
+  await ada.screenshot({ path: `${dir}/board-phone-notes.png` });
+});
