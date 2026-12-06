@@ -397,6 +397,47 @@ describe("keeping a member id across a drop", () => {
     expect(back.ok && back.memberId).not.toBe(a.memberId);
   });
 
+  it("announces no old id gone into a new room at the same invite", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    rooms.leave("a");
+    rooms.leave("b"); // the room empties
+    joinOk(rooms, "c"); // and starts again: nobody here knew a's id
+    const back = rooms.join("a2", ROOM, "A", state, a.joined.resume, false);
+    expect(sent(back.effects, "c").filter((m) => m.t === "member-left")).toEqual([]);
+  });
+
+  it("gives host back to a host who drops and returns under their id", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    expect(sent(rooms.leave("a"), "b")).toContainEqual({ t: "room", hostId: b.memberId, locked: false });
+    const back = rooms.join("a2", ROOM, "A", state, a.joined.resume, true);
+    expect(back).toMatchObject({ ok: true, memberId: a.memberId });
+    expect(sent(back.effects, "b")).toContainEqual({ t: "room", hostId: a.memberId, locked: false });
+    expect(sent(back.effects, "a2")).toContainEqual(expect.objectContaining({ t: "joined", room: expect.objectContaining({ hostId: a.memberId }) }));
+    expect(rooms.info(ROOM)!.hostId).toBe(a.memberId);
+  });
+
+  it("leaves host where it went for a host back under a new id, or a friend who wasn't host", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    const c = joinOk(rooms, "c");
+    // A reload (no keep) is a new arrival.
+    rooms.leave("a");
+    const reload = rooms.join("a2", ROOM, "A", state, a.joined.resume, false);
+    expect(reload.ok && reload.memberId).not.toBe(a.memberId);
+    expect(rooms.info(ROOM)!.hostId).toBe(b.memberId);
+    // A friend who wasn't host comes back to the same host.
+    rooms.leave("c");
+    const back = rooms.join("c2", ROOM, "C", state, c.joined.resume, true);
+    expect(back).toMatchObject({ ok: true, memberId: c.memberId });
+    expect(sent(back.effects, "b").filter((m) => m.t === "room")).toEqual([]);
+    expect(rooms.info(ROOM)!.hostId).toBe(b.memberId);
+  });
+
   it("lets a retry with the previous token take its own place again, through a lock", () => {
     const { rooms } = setup();
     const a = joinOk(rooms, "a");

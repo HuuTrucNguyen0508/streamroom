@@ -70,6 +70,8 @@ interface Departed {
   id: MemberId;
   /** Only into the same room: one that emptied and started again at this invite is new. */
   instance: string;
+  /** They held host when they dropped; coming back under their id gives it back. */
+  wasHost: boolean;
   chatTokens: number;
   chatRefilledAt: number;
   roomId: RoomId;
@@ -176,8 +178,11 @@ export class Rooms {
         const sameRoom = room !== undefined && room.instance === gone.instance;
         mayPassLock = sameRoom;
         bucket = gone;
-        departedId = gone.id;
-        if (keep && sameRoom) keptId = gone.id;
+        if (sameRoom) {
+          departedId = gone.id;
+          // Like a half-open socket's replacement: a host whose drop handed host on takes it back.
+          if (keep) { keptId = gone.id; inheritHost = gone.wasHost; }
+        }
         // If the `joined` for this rejoin is lost, the client retries with the same token.
         replacedResume = resume;
         // Spent only once the join gets in: a full room mustn't cost the friend their place.
@@ -230,7 +235,7 @@ export class Rooms {
     const wasHost = room.hostId === member.id;
     // A client whose `joined` was lost still holds the previous token, so it resumes this departure too.
     const tokens = member.previousResume ? [member.resume, member.previousResume] : [member.resume];
-    const record: Departed = { tokens, id: member.id, instance: room.instance, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
+    const record: Departed = { tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
     for (const token of tokens) this.departed.set(token, record);
 
     if (room.members.length === 0) {
