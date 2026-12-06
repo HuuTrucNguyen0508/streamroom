@@ -41,6 +41,12 @@ export function mungeOpus(sdp: string, params: Readonly<Record<string, string>> 
   return out.join(eol);
 }
 
+/** The DTLS certificate fingerprint an SDP names (its first `a=fingerprint` line), or null. Each new RTCPeerConnection has its own. */
+export function sdpFingerprint(sdp: string): string | null {
+  const m = /^a=fingerprint:(.+)$/m.exec(sdp);
+  return m ? m[1]!.trim().toLowerCase() : null;
+}
+
 function mergeParams(existing: string, params: Readonly<Record<string, string>>): string {
   const entries: [string, string][] = [];
   for (const part of existing.split(";")) {

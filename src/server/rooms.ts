@@ -6,6 +6,7 @@ import {
   CHAT_HISTORY,
   CHAT_HISTORY_BYTES,
   DEFAULT_SEATS,
+  RESUME_GRACE_MS,
   type ChatBody,
   type ChatEntry,
   randomId,
@@ -69,6 +70,8 @@ interface Departed {
   id: MemberId;
   /** Only into the same room: one that emptied and started again at this invite is new. */
   instance: string;
+  /** They held host when they dropped; coming back under their id gives it back. */
+  wasHost: boolean;
   chatTokens: number;
   chatRefilledAt: number;
   roomId: RoomId;
@@ -101,7 +104,7 @@ export class Rooms {
   constructor(opts: RoomsOptions = {}) {
     this.maxMembers = opts.maxMembers ?? DEFAULT_SEATS;
     this.capacityOf = opts.capacityOf ?? (() => undefined);
-    this.resumeGraceMs = opts.resumeGraceMs ?? 30_000;
+    this.resumeGraceMs = opts.resumeGraceMs ?? RESUME_GRACE_MS;
     this.now = opts.now ?? (() => Date.now());
     this.makeId = opts.makeId ?? randomId;
   }
@@ -147,6 +150,7 @@ export class Rooms {
     let keptId: MemberId | undefined;
     let replacedResume: string | null = null;
     let spendOnJoin: string | null = null;
+    let departedId: MemberId | undefined;
 
     if (resume !== null && room) {
       const stale = room.members.find((m) => m.resume === resume || m.previousResume === resume);
@@ -158,7 +162,8 @@ export class Rooms {
         if (keep) keptId = stale.id;
         replacedResume = resume;
         effects.push({ kind: "close", to: stale.conn, reason: "replaced" });
-        effects.push(...this.leave(stale.conn));
+        // Without keep the old id never comes back: friends drop its seat now, not after their grace.
+        effects.push(...this.leave(stale.conn, !keep));
         // The token is spent: leaving filed it as departed, but it mustn't let anyone in again.
         this.spend(resume);
         // Leaving may have emptied and deleted the room, but this client is coming straight back.
@@ -173,7 +178,11 @@ export class Rooms {
         const sameRoom = room !== undefined && room.instance === gone.instance;
         mayPassLock = sameRoom;
         bucket = gone;
-        if (keep && sameRoom) keptId = gone.id;
+        if (sameRoom) {
+          departedId = gone.id;
+          // Like a half-open socket's replacement: a host whose drop handed host on takes it back.
+          if (keep) { keptId = gone.id; inheritHost = gone.wasHost; }
+        }
         // If the `joined` for this rejoin is lost, the client retries with the same token.
         replacedResume = resume;
         // Spent only once the join gets in: a full room mustn't cost the friend their place.
@@ -191,6 +200,10 @@ export class Rooms {
     if (spendOnJoin !== null) this.spend(spendOnJoin);
 
     const id = keptId !== undefined && !room.members.some((m) => m.id === keptId) ? keptId : (this.makeId(9) as MemberId);
+    if (departedId !== undefined && departedId !== id && !room.members.some((m) => m.id === departedId)) {
+      // Friends were told it only dropped; it rejoined under a new id, so the old one is gone for good.
+      for (const other of room.members) effects.push({ kind: "send", to: other.conn, msg: { t: "member-left", id: departedId, gone: true } });
+    }
     const member: Member = {
       id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, chatTokens: bucket?.chatTokens ?? CHAT_BURST, chatRefilledAt: bucket?.chatRefilledAt ?? this.now(),
     };
@@ -222,7 +235,9 @@ export class Rooms {
     const wasHost = room.hostId === member.id;
     // A client whose `joined` was lost still holds the previous token, so it resumes this departure too.
     const tokens = member.previousResume ? [member.resume, member.previousResume] : [member.resume];
-    const record: Departed = { tokens, id: member.id, instance: room.instance, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
+    // When hosts drop one after another, host goes back to the first of them, whoever returns first.
+    const claimed = [...this.departed.values()].some((d) => d.wasHost && d.roomId === room.id && d.instance === room.instance && d.expiresAt > this.now());
+    const record: Departed = { tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate && !claimed, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
     for (const token of tokens) this.departed.set(token, record);
 
     if (room.members.length === 0) {

@@ -638,7 +638,10 @@ describe("a drop that keeps the member id", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(gone).not.toHaveBeenCalled();
     signal.events!.message({t:"member-left",id:dana.id});
-    await vi.advanceTimersByTimeAsync(30_500);
+    // Past the server's 30 s resume grace, with a margin for a rejoin that only just made it.
+    await vi.advanceTimersByTimeAsync(34_500);
+    expect(gone).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(gone).toHaveBeenCalledWith(dana.id);
     gone.mockClear();
     // We drop too, and find Dana back in our own `joined`: no member-joined, but she's here.
@@ -1236,4 +1239,509 @@ it("taps when a friend pings our shared screen: not for our own pings, not witho
   vi.advanceTimersByTime(1100);
   ping(4);
   expect(cues).toEqual(["ping", "ping"]);
+});
+
+describe("links that outlive a signaling drop", () => {
+  class FakeChannel extends EventTarget {
+    readyState: RTCDataChannelState = "open";
+    binaryType = "";
+    bufferedAmount = 0;
+    constructor(readonly label: string) { super(); }
+    send() {}
+    close() { this.readyState = "closed"; }
+    /** The other end went away. */
+    lose() { this.readyState = "closed"; this.dispatchEvent(new Event("close")); }
+  }
+  class FakePC {
+    static all: FakePC[] = [];
+    connectionState: RTCPeerConnectionState = "connected";
+    signalingState: RTCSignalingState = "stable";
+    localDescription: { type: string; sdp: string } | null = null;
+    remoteDescription: { type: string; sdp: string } | null = null;
+    readonly channels: FakeChannel[] = [];
+    closed = false;
+    /** Holds setRemoteDescription until resolved, like a slow browser. */
+    hold: Promise<void> | null = null;
+    onicecandidate: ((e: { candidate: { toJSON(): object } | null }) => void) | null = null;
+    ondatachannel: ((e: { channel: FakeChannel }) => void) | null = null;
+    onconnectionstatechange: (() => void) | null = null;
+    iceRestarts = 0;
+    constructor() { FakePC.all.push(this); }
+    restartIce() { this.iceRestarts++; }
+    /** The browser reports a new connection state. */
+    become(state: RTCPeerConnectionState) { this.connectionState = state; this.onconnectionstatechange?.(); }
+    addEventListener() {}
+    createDataChannel(label: string) { const c = new FakeChannel(label); this.channels.push(c); return c; }
+    close() { this.closed = true; }
+    getTransceivers() { return []; }
+    addTransceiver(track: unknown) { return { sender: { track, getParameters: () => ({ encodings: [] }) }, currentDirection: null, stop() {} }; }
+    getConfiguration() { return {}; }
+    setConfiguration() {}
+    async setRemoteDescription(d: { type: string; sdp: string }) { await this.hold; this.remoteDescription = d; this.signalingState = d.type === "offer" ? "have-remote-offer" : "stable"; }
+    async setLocalDescription() {
+      const answering = this.signalingState === "have-remote-offer";
+      this.localDescription = { type: answering ? "answer" : "offer", sdp: "a=fingerprint:sha-256 OURS" };
+      this.signalingState = answering ? "stable" : "have-local-offer";
+    }
+    ctl() { return this.channels.find((c) => c.label === "ctl")!; }
+    candidate() { this.onicecandidate?.({ candidate: { toJSON: () => ({ candidate: "c" }) } }); }
+  }
+  // Ids above ours: we're the impolite side, so our links open "ctl" themselves.
+  const quiet = { muted: false, hasMic: false, share: null };
+  const dana = { id: "zdana00001" as MemberId, name: "Dana", state: quiet, session: "dana-s1" };
+  const eli = { id: "zeli000001" as MemberId, name: "Eli", state: quiet, session: "eli-s1" };
+  const me = { id: member, name: "Sender", state: quiet };
+  const signals = () => signal.sent.filter((m) => m.t === "signal") as Extract<ClientMessage, { t: "signal" }>[];
+  const pcs = () => FakePC.all;
+  const seat = (call: Call, id: MemberId) => call.view.members.find((m) => m.id === id);
+  const rejoin = (you: MemberId, members: typeof dana[]) => {
+    signal.events!.drop();
+    signal.events!.message({ t: "joined", you, resume: "token2", chat: [], room: { hostId: member, locked: false, members: [{ ...me, id: you }, ...members] } });
+  };
+  const start = (...friends: typeof dana[]) => {
+    vi.useFakeTimers();
+    FakePC.all = [];
+    vi.stubGlobal("RTCPeerConnection", FakePC);
+    const call = setup();
+    for (const f of friends) signal.events!.message({ t: "member-joined", member: f });
+    cues.length = 0;
+    signal.sent = [];
+    return call;
+  };
+
+  it("keeps a friend's link through their blip, with no tones, and drops them once the grace runs out", async () => {
+    const call = start(dana);
+    const [pc] = pcs();
+    signal.events!.message({ t: "member-left", id: dana.id });
+    expect(pc!.closed).toBe(false);
+    expect(seat(call, dana.id)).toMatchObject({ away: true });
+    await vi.advanceTimersByTimeAsync(34_000);
+    expect(pc!.closed).toBe(false);
+    expect(cues).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(pc!.closed).toBe(true);
+    expect(seat(call, dana.id)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(cues).toEqual(["leave"]);
+  });
+
+  it("drops a friend who pressed Leave at once", () => {
+    const call = start(dana);
+    signal.events!.message({ t: "member-left", id: dana.id, gone: true });
+    expect(pcs()[0]!.closed).toBe(true);
+    expect(seat(call, dana.id)).toBeUndefined();
+  });
+
+  it("drops a friend whose link was already down when they left, as before", () => {
+    const call = start(dana);
+    pcs()[0]!.connectionState = "failed";
+    signal.events!.message({ t: "member-left", id: dana.id });
+    expect(pcs()[0]!.closed).toBe(true);
+    expect(seat(call, dana.id)).toBeUndefined();
+  });
+
+  it("takes a friend back on the same link, silently, and signals their new session", async () => {
+    const call = start(dana);
+    const [pc] = pcs();
+    signal.events!.message({ t: "member-left", id: dana.id });
+    pc!.candidate(); // While Dana is away: it would never arrive.
+    expect(signals()).toHaveLength(0);
+    const back = { ...dana, session: "dana-s2", state: { ...quiet, muted: true } };
+    signal.events!.message({ t: "member-joined", member: back });
+    expect(pcs()).toHaveLength(1);
+    expect(pc!.closed).toBe(false);
+    expect(seat(call, dana.id)).toMatchObject({ away: false, state: { muted: true } });
+    pc!.candidate();
+    expect(signals().at(-1)).toMatchObject({ to: dana.id, session: "dana-s2" });
+    // Her grace is over: no drop later.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(pc!.closed).toBe(false);
+    expect(cues).toEqual([]);
+  });
+
+  it("keeps our links through our own blip, adds who arrived, and holds who's away", async () => {
+    const call = start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    const fay = { id: "zfay000001" as MemberId, name: "Fay", state: quiet, session: "fay-s1" };
+    signal.events!.drop();
+    danaPc!.candidate(); // Offline: lost.
+    expect(signals()).toHaveLength(0);
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], room: { hostId: member, locked: false, members: [me, { ...dana, session: "dana-s2" }, fay] } });
+    expect(danaPc!.closed).toBe(false);
+    expect(eliPc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(3);
+    expect(call.view.members.map((m) => [m.name, m.away])).toEqual([["Dana", false], ["Eli", true], ["Fay", false]]);
+    danaPc!.candidate();
+    expect(signals().at(-1)).toMatchObject({ to: dana.id, session: "dana-s2" });
+    // Friends hear about anything that changed while the join was on its way.
+    expect(signal.sent.some((m) => m.t === "state")).toBe(true);
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(eliPc!.closed).toBe(true);
+    expect(seat(call, eli.id)).toBeUndefined();
+  });
+
+  it("starts every link over when we come back under a new id", () => {
+    start(dana);
+    rejoin("sender0009" as MemberId, [dana]);
+    expect(pcs()[0]!.closed).toBe(true);
+    expect(pcs()).toHaveLength(2);
+  });
+
+  it("sends an offer again when it was made while signaling was down", () => {
+    start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    for (const pc of [danaPc!, eliPc!]) {
+      pc.signalingState = "have-local-offer";
+      pc.localDescription = { type: "offer", sdp: "offer-sdp" };
+    }
+    // We blip: both offers go again on our return.
+    rejoin(member, [dana, eli]);
+    expect(signals().map((s) => [s.to, s.data.description?.sdp])).toEqual([[dana.id, "offer-sdp"], [eli.id, "offer-sdp"]]);
+    // Dana blips: hers goes again when she's back.
+    signal.sent = [];
+    signal.events!.message({ t: "member-left", id: dana.id });
+    signal.events!.message({ t: "member-joined", member: dana });
+    expect(signals().map((s) => s.to)).toEqual([dana.id]);
+    // A settled link sends nothing.
+    signal.sent = [];
+    danaPc!.signalingState = "stable";
+    rejoin(member, [dana, eli]);
+    expect(signals().map((s) => s.to)).toEqual([eli.id]);
+  });
+
+  it("rebuilds only the pair whose other end closed, once, and silences the old link", async () => {
+    const call = start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    // An offer the old link is still answering when it's replaced.
+    let release = () => {};
+    danaPc!.hold = new Promise((r) => (release = r));
+    signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "offer", sdp: "v=0\r\n" } } });
+    await vi.advanceTimersByTimeAsync(0);
+    danaPc!.ctl().lose();
+    expect(danaPc!.closed).toBe(true);
+    expect(eliPc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(3);
+    expect(seat(call, dana.id)).toMatchObject({ away: false });
+    // The old link's late events change nothing.
+    danaPc!.ctl().dispatchEvent(new Event("close"));
+    expect(pcs()).toHaveLength(3);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(danaPc!.localDescription?.type).toBe("answer");
+    expect(signals()).toHaveLength(0);
+    pcs()[2]!.candidate();
+    expect(signals()).toHaveLength(1);
+  });
+
+  it("drops an away friend whose other end closed, with the usual delayed tone", async () => {
+    const call = start(dana);
+    signal.events!.message({ t: "member-left", id: dana.id });
+    pcs()[0]!.ctl().lose();
+    expect(pcs()[0]!.closed).toBe(true);
+    expect(pcs()).toHaveLength(1);
+    expect(seat(call, dana.id)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(cues).toEqual(["leave"]);
+  });
+
+  it("closes a link that died while we were offline, and builds a new one when we're back", () => {
+    start(dana);
+    signal.events!.drop();
+    pcs()[0]!.ctl().lose();
+    expect(pcs()[0]!.closed).toBe(true);
+    expect(pcs()).toHaveLength(1);
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], room: { hostId: member, locked: false, members: [me, dana] } });
+    expect(pcs()).toHaveLength(2);
+  });
+
+  it("starts over with an offer from the friend's new connection, and hands it to the new link", async () => {
+    start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    danaPc!.remoteDescription = { type: "answer", sdp: "v=0\r\na=fingerprint:sha-256 AA:BB\r\n" };
+    // A renegotiation from the same connection goes to the same link.
+    signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "offer", sdp: "v=0\r\na=fingerprint:sha-256 AA:BB\r\n" } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pcs()).toHaveLength(2);
+    const fresh = "v=0\r\na=fingerprint:sha-256 CC:DD\r\n";
+    signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "offer", sdp: fresh } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(danaPc!.closed).toBe(true);
+    expect(eliPc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(3);
+    expect(pcs()[2]!.remoteDescription?.sdp).toBe(fresh);
+    expect(signals().at(-1)).toMatchObject({ to: dana.id, data: { description: { type: "answer" } } });
+  });
+
+  it("starts over when the friend answers from a new connection, and keeps that answer off the new link", async () => {
+    start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    const answer = (sdp: string) => {
+      danaPc!.signalingState = "have-local-offer";
+      signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "answer", sdp } } });
+    };
+    danaPc!.remoteDescription = { type: "answer", sdp: "v=0\r\na=fingerprint:sha-256 AA:BB\r\n" };
+    // An answer from the same connection settles the same link.
+    answer("v=0\r\na=fingerprint:sha-256 AA:BB\r\n");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(danaPc!.signalingState).toBe("stable");
+    expect(pcs()).toHaveLength(2);
+    // Our offer, sent again after a blip, reached a connection Dana built since: the answer is to our old link.
+    answer("v=0\r\na=fingerprint:sha-256 CC:DD\r\n");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(danaPc!.closed).toBe(true);
+    expect(eliPc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(3);
+    const fresh = pcs()[2]!;
+    expect(fresh.remoteDescription).toBeNull();
+    // Her next offer comes from that connection, and the new link takes it.
+    signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "offer", sdp: "v=0\r\na=fingerprint:sha-256 CC:DD\r\n" } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pcs()).toHaveLength(3);
+    expect(fresh.remoteDescription?.type).toBe("offer");
+    expect(signals().at(-1)).toMatchObject({ to: dana.id, data: { description: { type: "answer" } } });
+  });
+
+  it("starts over with a friend whose link stopped carrying data, instead of resending into it", () => {
+    const call = start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    for (const pc of [danaPc!, eliPc!]) {
+      pc.signalingState = "have-local-offer";
+      pc.localDescription = { type: "offer", sdp: "offer-sdp" };
+    }
+    // Our blip: the link to Dana failed meanwhile, and she may have built a new one.
+    signal.events!.drop();
+    danaPc!.connectionState = "failed";
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], room: { hostId: member, locked: false, members: [me, dana, eli] } });
+    expect(danaPc!.closed).toBe(true);
+    expect(eliPc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(3);
+    expect(signals().map((s) => [s.to, s.data.description?.sdp])).toEqual([[eli.id, "offer-sdp"]]);
+    // Dana's blip: her link was carrying data when she left, and stopped before she was back.
+    signal.events!.message({ t: "member-left", id: dana.id });
+    expect(seat(call, dana.id)).toMatchObject({ away: true });
+    pcs()[2]!.connectionState = "failed";
+    signal.events!.message({ t: "member-joined", member: dana });
+    expect(pcs()[2]!.closed).toBe(true);
+    expect(pcs()).toHaveLength(4);
+    expect(seat(call, dana.id)).toMatchObject({ away: false });
+  });
+
+  it("restarts ICE on a friend's return when their link is settled but not connected", () => {
+    start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    // Candidates Dana trickled while we were offline were lost: her link is stuck checking.
+    signal.events!.drop();
+    danaPc!.connectionState = "disconnected";
+    rejoin(member, [dana, eli]);
+    expect(danaPc!.closed).toBe(false);
+    expect(danaPc!.iceRestarts).toBe(1);
+    expect(eliPc!.iceRestarts).toBe(0);
+    // Her own blip, same again.
+    signal.events!.message({ t: "member-left", id: dana.id });
+    signal.events!.message({ t: "member-joined", member: dana });
+    expect(danaPc!.iceRestarts).toBe(2);
+    // A pending offer is resent instead: it restarts nothing.
+    danaPc!.signalingState = "have-local-offer";
+    danaPc!.localDescription = { type: "offer", sdp: "offer-sdp" };
+    signal.sent = [];
+    rejoin(member, [dana, eli]);
+    expect(danaPc!.iceRestarts).toBe(2);
+    expect(signals().map((s) => s.to)).toEqual([dana.id]);
+  });
+
+  describe("a friend whose page died and who came back as someone new", () => {
+    const dana2 = { ...dana, id: "zdana00002" as MemberId, session: "dana2-s1" };
+
+    it("drops the old seat at once when its link is down, with no tones", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      signal.events!.message({ t: "member-left", id: dana.id });
+      old!.connectionState = "disconnected";
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      expect(old!.closed).toBe(true);
+      expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana2.id, false]]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("drops the old seat once its link stops working, with no tones", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      signal.events!.message({ t: "member-left", id: dana.id });
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      // Still connected: it may be a different Dana mid-blip.
+      expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana.id, true], [dana2.id, false]]);
+      old!.become("disconnected");
+      expect(old!.closed).toBe(true);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("drops the old seat without a tone when its other end closes after the new arrival", async () => {
+      const call = start(dana);
+      signal.events!.message({ t: "member-left", id: dana.id });
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      pcs()[0]!.ctl().lose();
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("drops the old seat when we come back from our own blip to find them there", () => {
+      const call = start(dana);
+      signal.events!.drop();
+      pcs()[0]!.connectionState = "disconnected";
+      rejoin(member, [dana2]);
+      expect(pcs()[0]!.closed).toBe(true);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+    });
+
+    it("keeps a friend's link through their blip when a namesake was already here, with no tones", async () => {
+      const call = start(dana, dana2);
+      const [real] = pcs();
+      // Dana's network changes: her signaling drops and her link stutters.
+      signal.events!.message({ t: "member-left", id: dana.id });
+      real!.become("disconnected");
+      expect(real!.closed).toBe(false);
+      signal.events!.message({ t: "member-joined", member: { ...dana, session: "dana-s2" } });
+      expect(real!.closed).toBe(false);
+      expect(pcs()).toHaveLength(2);
+      expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana.id, false], [dana2.id, false]]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("takes back a known away friend in our own joined before weighing a namesake listed first", () => {
+      const call = start(dana);
+      const [real] = pcs();
+      signal.events!.message({ t: "member-left", id: dana.id });
+      real!.connectionState = "disconnected";
+      rejoin(member, [dana2, { ...dana, session: "dana-s2" }]);
+      expect(real!.closed).toBe(false);
+      expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana.id, false], [dana2.id, false]]);
+    });
+
+    it("keeps a seat the server still holds after its link fails, and lets it heal on the same link", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      const sdp = "v=0\r\na=fingerprint:sha-256 AA:BB\r\n";
+      old!.remoteDescription = { type: "answer", sdp };
+      // Her laptop froze: no member-left, the server waits for the socket to time out. A Dana joins meanwhile.
+      old!.become("disconnected");
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      old!.become("failed");
+      // It may be another Dana whose laptop comes back: still in the room, so still here.
+      expect(old!.closed).toBe(false);
+      expect(call.view.members.map((m) => [m.id, m.connection])).toEqual([[dana.id, "failed"], [dana2.id, "connected"]]);
+      // It does, on the same socket: its ICE restart reaches the same link, which answers it.
+      signal.sent = [];
+      signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "offer", sdp } } });
+      await vi.advanceTimersByTimeAsync(0);
+      old!.become("connected");
+      expect(pcs()).toHaveLength(2);
+      expect(signals().map((s) => [s.to, s.data.description?.type])).toEqual([[dana.id, "answer"]]);
+      expect(call.view.members.map((m) => [m.id, m.connection])).toEqual([[dana.id, "connected"], [dana2.id, "connected"]]);
+      expect(cues).toEqual([]);
+    });
+
+    it("drops a seat the server still holds when its member-left comes, silently if they came back after it broke", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      old!.become("disconnected");
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      old!.become("failed");
+      // The server gives up on the old socket much later.
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(old!.closed).toBe(false);
+      signal.events!.message({ t: "member-left", id: dana.id });
+      expect(old!.closed).toBe(true);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+      // With no namesake after it, a seat leaves with the usual tone.
+      pcs()[1]!.become("failed");
+      signal.events!.message({ t: "member-left", id: dana2.id });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(cues).toEqual(["leave"]);
+    });
+
+    it("keeps a seat whose link fails when its namesake was here before it broke", () => {
+      const call = start(dana, dana2);
+      const [real] = pcs();
+      real!.become("failed");
+      expect(real!.closed).toBe(false);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana.id, dana2.id]);
+      // Or a namesake arrives while its link works.
+      const dana3 = { ...dana, id: "zdana00003" as MemberId, session: "dana3-s1" };
+      real!.become("connected");
+      signal.events!.message({ t: "member-joined", member: dana3 });
+      real!.become("failed");
+      expect(real!.closed).toBe(false);
+      expect(cues).toEqual(["join"]);
+    });
+
+    it("leaves an away friend alone when someone with another name arrives, or nobody does", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      signal.events!.message({ t: "member-left", id: dana.id });
+      old!.become("disconnected");
+      signal.events!.message({ t: "member-joined", member: eli });
+      expect(old!.closed).toBe(false);
+      expect(call.view.members.map((m) => [m.name, m.away])).toEqual([["Dana", true], ["Eli", false]]);
+      expect(cues).toEqual(["join"]);
+    });
+  });
+
+  it("keeps a link whose other end opens a second control channel", () => {
+    start(dana);
+    const [pc] = pcs();
+    const extra = new FakeChannel("ctl");
+    pc!.ondatachannel!({ channel: extra });
+    // Turned away as a duplicate; its close says nothing about the link.
+    expect(extra.readyState).toBe("closed");
+    extra.lose();
+    expect(pc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(1);
+    // The first one still speaks for the link.
+    pc!.ctl().lose();
+    expect(pc!.closed).toBe(true);
+    expect(pcs()).toHaveLength(2);
+  });
+
+  it.each(["full", "locked"] as const)("lets go of the whole call when the room turns it away on return (%s)", async (code) => {
+    vi.useFakeTimers();
+    FakePC.all = [];
+    vi.stubGlobal("RTCPeerConnection", FakePC);
+    const call = joinWithMic();
+    const video = { kind: "video", stop: vi.fn(), addEventListener() {}, getSettings: () => ({}) };
+    const sharing = call.startShare("text");
+    await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+    capture.resolve!({ id: "screen", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video] } as unknown as MediaStream);
+    await sharing;
+    capture.resolve = null;
+    signal.events!.message({ t: "joined", you: member, resume: "token", chat: [], room: { hostId: member, locked: false, members: [me] } });
+    signal.events!.message({ t: "member-joined", member: dana });
+    const voice = (call as unknown as { voice: { disposed: boolean } }).voice;
+    // Sent in the call, unconfirmed when the socket drops.
+    const sent = call.sendChat("are you there?");
+    expect(signal.sent.at(-1)).toMatchObject({ t: "chat" });
+    const settled = vi.fn();
+    void sent.then(settled);
+    signal.events!.drop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+    signal.events!.message({ t: "error", code, message: code });
+    expect(await sent).toBe(false);
+    expect(call.view.phase).toBe(code);
+    expect(pcs()[0]!.closed).toBe(true);
+    expect(call.view.members).toEqual([]);
+    expect(voice.disposed).toBe(true);
+    expect(video.stop).toHaveBeenCalled();
+    expect(call.view.localScreen).toBeNull();
+    // Nothing goes out any more, not even what a timer would have sent.
+    signal.sent = [];
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(signal.sent).toEqual([]);
+  });
 });

@@ -219,7 +219,7 @@ test("files: a 5 MiB file goes peer to peer and its SHA-256 matches", async ({ b
   for (const f of [ada, ben]) await f.context.close();
 });
 
-test("files: a receiver whose connection to the room drops mid-transfer resumes and still verifies", async ({ browser, baseURL }, testInfo) => {
+test("files: a receiver whose link breaks while its connection to the room drops resumes and still verifies", async ({ browser, baseURL }, testInfo) => {
   const ada = await open(browser, "Ada");
   const ben = await open(browser, "Ben");
   const room = await createRoom(ada, baseURL!);
@@ -236,6 +236,11 @@ test("files: a receiver whose connection to the room drops mid-transfer resumes 
 
   const idBefore = await ben.page.evaluate(() => (window as unknown as { __streamroom: { view: { selfId: string } } }).__streamroom.view.selfId);
   await ben.page.evaluate(() => (window as unknown as { __streamroom: { sig: { ws: WebSocket } } }).__streamroom.sig.ws.close());
+  // A blip alone keeps the link and the download running (blip.spec); this one also breaks the link.
+  await ben.page.evaluate(() => {
+    const call = (window as unknown as { __streamroom: { remotes: Map<string, unknown>; replaceLink(r: unknown): void } }).__streamroom;
+    call.replaceLink([...call.remotes.values()][0]);
+  });
   await expect(card(ben, "film.bin")).toHaveAttribute("data-state", "done", { timeout: 60_000 });
   const idAfter = await ben.page.evaluate(() => (window as unknown as { __streamroom: { view: { selfId: string } } }).__streamroom.view.selfId);
   // The tab reconnected live, so it kept its member id.
