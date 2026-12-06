@@ -1622,22 +1622,48 @@ describe("links that outlive a signaling drop", () => {
       expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana.id, false], [dana2.id, false]]);
     });
 
-    it("drops a seat whose socket the server still holds once its link fails, if they came back after it broke", async () => {
+    it("keeps a seat the server still holds after its link fails, and lets it heal on the same link", async () => {
       const call = start(dana);
       const [old] = pcs();
-      // Her laptop slept: no member-left yet, the server waits for the socket to time out.
+      const sdp = "v=0\r\na=fingerprint:sha-256 AA:BB\r\n";
+      old!.remoteDescription = { type: "answer", sdp };
+      // Her laptop froze: no member-left, the server waits for the socket to time out. A Dana joins meanwhile.
       old!.become("disconnected");
       signal.events!.message({ t: "member-joined", member: dana2 });
-      // Not failed yet: it may still come back.
-      expect(old!.closed).toBe(false);
       old!.become("failed");
-      expect(old!.closed).toBe(true);
-      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+      // It may be another Dana whose laptop comes back: still in the room, so still here.
+      expect(old!.closed).toBe(false);
+      expect(call.view.members.map((m) => [m.id, m.connection])).toEqual([[dana.id, "failed"], [dana2.id, "connected"]]);
+      // It does, on the same socket: its ICE restart reaches the same link, which answers it.
+      signal.sent = [];
+      signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "offer", sdp } } });
+      await vi.advanceTimersByTimeAsync(0);
+      old!.become("connected");
+      expect(pcs()).toHaveLength(2);
+      expect(signals().map((s) => [s.to, s.data.description?.type])).toEqual([[dana.id, "answer"]]);
+      expect(call.view.members.map((m) => [m.id, m.connection])).toEqual([[dana.id, "connected"], [dana2.id, "connected"]]);
+      expect(cues).toEqual([]);
+    });
+
+    it("drops a seat the server still holds when its member-left comes, silently if they came back after it broke", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      old!.become("disconnected");
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      old!.become("failed");
       // The server gives up on the old socket much later.
       await vi.advanceTimersByTimeAsync(50_000);
+      expect(old!.closed).toBe(false);
       signal.events!.message({ t: "member-left", id: dana.id });
+      expect(old!.closed).toBe(true);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(cues).toEqual([]);
+      // With no namesake after it, a seat leaves with the usual tone.
+      pcs()[1]!.become("failed");
+      signal.events!.message({ t: "member-left", id: dana2.id });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(cues).toEqual(["leave"]);
     });
 
     it("keeps a seat whose link fails when its namesake was here before it broke", () => {

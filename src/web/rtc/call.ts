@@ -111,7 +111,7 @@ interface Remote {
   link: PeerLink | null;
   /** Left signaling without pressing Leave. Their link stays up until they're back or the grace runs out. */
   away: boolean;
-  /** When we added them, from `stamps`. A namesake who arrived after a seat was lost may be its owner back (dropGhost). */
+  /** When we added them, from `stamps`. A namesake who arrived after a seat was lost may be its owner back (isGhost). */
   arrived: number;
   /** When they went away or their link stopped connecting, whichever came first; null while they're here and it works. */
   lostAt: number | null;
@@ -567,7 +567,8 @@ export class Call {
           this.emit();
           return;
         }
-        const name = remote?.info.name;
+        // No tone for a seat its friend is already back from as someone new.
+        const name = remote && !this.isGhost(remote) ? remote.info.name : undefined;
         this.dropRemote(msg.id);
         // Downloads from them pause (dropRemote). They fail at once if the friend pressed Leave, and
         // otherwise only if they stay away.
@@ -666,7 +667,6 @@ export class Call {
   /** A new link to a friend we hold, with our media attached. */
   private connect(remote: Remote): void {
     const id = remote.info.id;
-    if (!remote.away) remote.lostAt = null;
     const link: PeerLink = new PeerLink(
       id,
       this.selfId! > id,
@@ -679,7 +679,7 @@ export class Call {
           if (remote.link === link) {
             if (link.state === "connected" && !remote.away) remote.lostAt = null;
             else if (link.state === "disconnected" || link.state === "failed") remote.lostAt ??= ++this.stamps;
-            if (remote.lostAt !== null) this.dropGhost(remote.info.name);
+            if (remote.away) this.dropGhost(remote.info.name);
           }
           this.emit();
         },
@@ -749,17 +749,15 @@ export class Call {
 
   /** The other end closed or replaced its connection. Only an open link reports it, and every replaced link is closed. */
   private linkLost(remote: Remote): void {
-    // Silently, if they're already back under a new id.
-    this.dropGhost(remote.info.name);
-    if (this.remotes.get(remote.info.id) === remote) {
-      if (remote.away) {
-        // Gone for real; their downloads keep the rest of the grace (the gone timer).
-        this.dropRemote(remote.info.id);
-        this.leaveCue(remote.info.name);
-      } else if (this.online) this.replaceLink(remote);
-      // Offline: our `joined` builds the new link.
-      else this.closeLink(remote);
-    }
+    if (remote.away) {
+      // Gone for real; their downloads keep the rest of the grace (the gone timer). Silently, if
+      // they're already back under a new id.
+      const ghost = this.isGhost(remote);
+      this.dropRemote(remote.info.id);
+      if (!ghost) this.leaveCue(remote.info.name);
+    } else if (this.online) this.replaceLink(remote);
+    // Offline: our `joined` builds the new link.
+    else this.closeLink(remote);
     this.emit();
   }
 
@@ -773,19 +771,22 @@ export class Call {
    * A friend whose page died or froze and who came back as someone new (a fresh browser has no
    * token, so the server can't say the old id is gone) leaves a seat with their name behind: away,
    * or still in the room on a socket the server hasn't given up on yet. A namesake who arrived after
-   * that seat was lost is them; names aren't unique, so one who was here before never counts. The
-   * old seat goes silently once its link stops working: an away seat's once it isn't connected, one
-   * still in the room once its link has failed. True when there is such a seat, dropped or not yet:
-   * that's their return, so neither a join nor a leave tone.
+   * that seat was lost is them; names aren't unique, so one who was here before never counts. That's
+   * their return, so neither a join tone for the new seat nor a leave tone for the old one.
+   */
+  private isGhost(remote: Remote): boolean {
+    const lostAt = remote.lostAt;
+    return lostAt !== null && [...this.remotes.values()].some((r) => r.info.name === remote.info.name && r.lostAt === null && r.arrived > lostAt);
+  }
+
+  /**
+   * Drop the away ghosts named `name` whose link isn't connected. One still in the room stays until
+   * its `member-left`: it may be another friend with that name whose link heals. True when there is
+   * a ghost of that name, dropped or not.
    */
   private dropGhost(name: string): boolean {
-    const seats = [...this.remotes.values()].filter((r) => r.info.name === name);
-    const newest = Math.max(0, ...seats.filter((r) => r.lostAt === null).map((r) => r.arrived));
-    const ghosts = seats.filter((r) => r.lostAt !== null && r.lostAt < newest);
-    for (const r of ghosts) {
-      const working = r.away ? r.link?.alive && r.link.state === "connected" : r.link?.alive;
-      if (!working) this.dropRemote(r.info.id);
-    }
+    const ghosts = [...this.remotes.values()].filter((r) => r.info.name === name && this.isGhost(r));
+    for (const r of ghosts) if (r.away && !(r.link?.alive && r.link.state === "connected")) this.dropRemote(r.info.id);
     return ghosts.length > 0;
   }
 
