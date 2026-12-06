@@ -1633,10 +1633,17 @@ describe("links that outlive a signaling drop", () => {
     capture.resolve!({ id: "screen", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video] } as unknown as MediaStream);
     await sharing;
     capture.resolve = null;
+    signal.events!.message({ t: "joined", you: member, resume: "token", chat: [], room: { hostId: member, locked: false, members: [me] } });
     signal.events!.message({ t: "member-joined", member: dana });
     const voice = (call as unknown as { voice: { disposed: boolean } }).voice;
-    signal.events!.drop();
+    // Sent in the call, unconfirmed when the socket drops.
     const sent = call.sendChat("are you there?");
+    expect(signal.sent.at(-1)).toMatchObject({ t: "chat" });
+    const settled = vi.fn();
+    void sent.then(settled);
+    signal.events!.drop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
     signal.events!.message({ t: "error", code, message: code });
     expect(await sent).toBe(false);
     expect(call.view.phase).toBe(code);
