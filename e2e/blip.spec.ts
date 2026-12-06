@@ -208,7 +208,15 @@ test("a download running when the sender's connection blips picks up again and f
       w.__phases = new Set();
       w.__streamroom.subscribe((v) => { for (const t of v.transfers.incoming.values()) w.__phases.add(t.phase); });
     });
-    await blip(ada);
+    // Ada's signaling stays down while bytes keep arriving, so the download can't just finish first.
+    await hold(ada);
+    await expect(ada.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+    const received = () => ben.evaluate(() => {
+      const w = window as unknown as { __streamroom: { view: { transfers: { incoming: Map<string, { received?: number }> } } } };
+      return [...w.__streamroom.view.transfers.incoming.values()][0]?.received ?? -1;
+    });
+    await grows("Ben's download keeps going while Ada is off the room", received);
+    await release(ada);
     await expect(ada.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
     await expect(card).toHaveAttribute("data-state", "done", { timeout: 60_000 });
     // The link carried on through the blip, so the download never paused to start again.
