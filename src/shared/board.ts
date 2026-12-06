@@ -16,6 +16,12 @@ export const BOARD_POSITION_RE = /^[0-9A-Za-z]+$/;
 /** Board updates per member: a burst of this many, refilled at one per BOARD_REFILL_MS. */
 export const BOARD_BURST = 30;
 export const BOARD_REFILL_MS = 100;
+/** Room-wide board budget across all members, in 16 KiB tokens. */
+export const BOARD_ROOM_BURST = 300;
+export const BOARD_ROOM_REFILL_MS = 25;
+/** Room-wide compaction cap: burst of 6, refilled at 1 per 10 s (6 per minute). */
+export const BOARD_COMPACT_BURST = 6;
+export const BOARD_COMPACT_REFILL_MS = 10_000;
 
 const NON_BASE64 = /[^A-Za-z0-9+/]/;
 

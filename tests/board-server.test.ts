@@ -2,7 +2,19 @@ import * as Y from "yjs";
 import { describe, expect, it } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { SignalingSession } from "../src/server/signaling.ts";
-import { MAX_BOARD_ITEMS, MAX_BOARD_STATE_BYTES, MAX_BOARD_UPDATE_BYTES, BOARD_TOKEN_BYTES, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import {
+  BOARD_COMPACT_BURST,
+  BOARD_COMPACT_POSITION,
+  BOARD_COMPACT_REFILL_MS,
+  BOARD_ROOM_BURST,
+  BOARD_TOKEN_BYTES,
+  MAX_BOARD_ITEMS,
+  MAX_BOARD_STATE_BYTES,
+  MAX_BOARD_UPDATE_BYTES,
+  MAX_NOTES,
+  fromBase64,
+  toBase64,
+} from "../src/shared/board.ts";
 import { parseClientMessage, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
@@ -319,6 +331,60 @@ describe("Rooms board", () => {
     join(rooms, "a2", a.resume);
     ada.doc.getText("notes").insert(0, "a");
     expect(sent(sendBoard(rooms, "a2", ada.updates.at(-1)!, 31), "a2")).toEqual([{ t: "board-reply", seq: 31, code: "board_slow_down" }]);
+  });
+
+  it("keeps rate-limit state when the same socket rejoins with resume null", () => {
+    const { rooms } = setup();
+    join(rooms, "a");
+    join(rooms, "b");
+    const ada = client();
+    for (let i = 0; i < 30; i++) {
+      ada.doc.getText("notes").insert(0, "a");
+      expect(sent(sendBoard(rooms, "a", ada.updates.at(-1)!), "a")).toEqual([{ t: "board-reply", seq: i + 1, code: "ok" }]);
+    }
+    // Rejoin on the same socket without a resume token: bucket must stay empty.
+    join(rooms, "a", null);
+    ada.doc.getText("notes").insert(0, "a");
+    expect(sent(sendBoard(rooms, "a", ada.updates.at(-1)!, 31), "a")).toEqual([{ t: "board-reply", seq: 31, code: "board_slow_down" }]);
+  });
+
+  it("caps compactions per room even across repeated rejoins with resume null", () => {
+    const { rooms, now } = setup();
+    join(rooms, "keeper");
+    let generation = 0;
+    const compactOnce = (conn: string, seq: number, id: string) => {
+      const tab = client();
+      tab.doc.getArray("items").push([row(id, { pos: "V".repeat(BOARD_COMPACT_POSITION) })]);
+      return sendBoard(rooms, conn, tab.updates[0]!, seq, generation);
+    };
+    for (let i = 0; i < BOARD_COMPACT_BURST; i++) {
+      const conn = `spam-${i}`;
+      join(rooms, conn, null);
+      const reply = sent(compactOnce(conn, 1, `r-${i}`), conn);
+      expect(reply).toMatchObject([{ t: "board-snapshot", generation: ++generation }]);
+      rooms.leave(conn, true);
+    }
+    join(rooms, "spam-over", null);
+    expect(sent(compactOnce("spam-over", 1, "r-over"), "spam-over")).toEqual([{ t: "board-reply", seq: 1, code: "board_slow_down" }]);
+    now.t += BOARD_COMPACT_REFILL_MS;
+    expect(sent(compactOnce("spam-over", 1, "r-after"), "spam-over")).toMatchObject([{ t: "board-snapshot", generation: ++generation }]);
+  });
+
+  it("enforces a room-wide board token budget across fresh sockets", () => {
+    const { rooms } = setup();
+    join(rooms, "keeper");
+    let accepted = 0;
+    let slowed = 0;
+    for (let i = 0; i < BOARD_ROOM_BURST + 5; i++) {
+      const conn = `sock-${i}`;
+      join(rooms, conn, null);
+      const reply = sent(sendBoard(rooms, conn, "AAA=", 1), conn)[0];
+      if (reply?.t === "board-reply" && reply.code === "ok") accepted++;
+      if (reply?.t === "board-reply" && reply.code === "board_slow_down") slowed++;
+      rooms.leave(conn, true);
+    }
+    expect(accepted).toBe(BOARD_ROOM_BURST);
+    expect(slowed).toBe(5);
   });
 
   it("wipes the board when the room empties, and gives the next room at the invite a new epoch", () => {

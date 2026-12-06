@@ -5,10 +5,14 @@
 import * as Y from "yjs";
 import {
   BOARD_BURST,
+  BOARD_COMPACT_BURST,
   BOARD_COMPACT_BYTES,
   BOARD_COMPACT_POSITION,
+  BOARD_COMPACT_REFILL_MS,
   BOARD_POSITION_RE,
   BOARD_REFILL_MS,
+  BOARD_ROOM_BURST,
+  BOARD_ROOM_REFILL_MS,
   BOARD_TOKEN_BYTES,
   MAX_BOARD_ITEMS,
   MAX_BOARD_POSITION,
@@ -82,21 +86,38 @@ interface Buckets {
   board: Bucket;
 }
 
-const LIMITS: Record<keyof Buckets, { burst: number; refillMs: number }> = {
+interface Limit {
+  burst: number;
+  refillMs: number;
+}
+
+const LIMITS: Record<keyof Buckets, Limit> = {
   chat: { burst: 10, refillMs: 1000 },
   board: { burst: BOARD_BURST, refillMs: BOARD_REFILL_MS },
 };
+const ROOM_BOARD_LIMIT: Limit = { burst: BOARD_ROOM_BURST, refillMs: BOARD_ROOM_REFILL_MS };
+const ROOM_COMPACT_LIMIT: Limit = { burst: BOARD_COMPACT_BURST, refillMs: BOARD_COMPACT_REFILL_MS };
+
+function refill(bucket: Bucket, limit: Limit, now: number): void {
+  const added = Math.floor((now - bucket.refilledAt) / limit.refillMs);
+  if (added > 0) {
+    bucket.tokens = Math.min(limit.burst, bucket.tokens + added);
+    bucket.refilledAt = bucket.tokens === limit.burst ? now : bucket.refilledAt + added * limit.refillMs;
+  }
+}
 
 /** Refills the bucket for the time passed and takes a token, if there is one. */
-function take(bucket: Bucket, limit: { burst: number; refillMs: number }, now: number, cost = 1): boolean {
-  const refill = Math.floor((now - bucket.refilledAt) / limit.refillMs);
-  if (refill > 0) {
-    bucket.tokens = Math.min(limit.burst, bucket.tokens + refill);
-    bucket.refilledAt = bucket.tokens === limit.burst ? now : bucket.refilledAt + refill * limit.refillMs;
-  }
+function take(bucket: Bucket, limit: Limit, now: number, cost = 1): boolean {
+  refill(bucket, limit, now);
   if (bucket.tokens < cost) return false;
   bucket.tokens -= cost;
   return true;
+}
+
+function tighter(a: Bucket, b: Bucket, limit: Limit, now: number): Bucket {
+  refill(a, limit, now);
+  refill(b, limit, now);
+  return a.tokens <= b.tokens ? a : b;
 }
 
 function fullBuckets(now: number): Buckets {
@@ -116,7 +137,7 @@ interface Room {
   /** Tells this room apart from a later one at the same invite after it empties. */
   instance: string;
   /** The shared checklist and notes. Like chat, it lives only as long as the room has members. */
-  board: { encoded: Uint8Array; generation: number; receipts: Map<string, BoardSettlement> };
+  board: { encoded: Uint8Array; generation: number; receipts: Map<string, BoardSettlement>; bucket: Bucket; compactBucket: Bucket };
 }
 
 interface Departed {
@@ -149,6 +170,7 @@ export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | 
 export class Rooms {
   private readonly rooms = new Map<RoomId, Room>();
   private readonly byConn = new Map<ConnId, { room: Room; member: Member }>();
+  private readonly connBuckets = new Map<ConnId, Buckets>();
   private readonly departed = new Map<string, Departed>();
   private readonly maxMembers: number;
   private readonly capacityOf: (roomId: RoomId) => number | undefined;
@@ -195,8 +217,10 @@ export class Rooms {
    */
   join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`): JoinOutcome {
     this.pruneDeparted();
+    const now = this.now();
     const effects: Effect[] = [];
-    if (this.byConn.has(conn)) effects.push(...this.leave(conn));
+    const connBuckets = this.connBuckets.get(conn);
+    if (this.byConn.has(conn)) effects.push(...this.leaveMember(conn));
 
     let room = this.rooms.get(roomId);
     let inheritHost = false;
@@ -249,7 +273,14 @@ export class Rooms {
       if (room.members.length >= this.seats(roomId)) return { ok: false, error: "full", effects };
       if (room.locked && !mayPassLock) return { ok: false, error: "locked", effects };
     } else {
-      room = { id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9), board: { encoded: Uint8Array.of(0, 0), generation: 0, receipts: new Map() } };
+      room = {
+        id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
+        board: {
+          encoded: Uint8Array.of(0, 0), generation: 0, receipts: new Map(),
+          bucket: { tokens: ROOM_BOARD_LIMIT.burst, refilledAt: now },
+          compactBucket: { tokens: ROOM_COMPACT_LIMIT.burst, refilledAt: now },
+        },
+      };
       this.rooms.set(roomId, room);
     }
     if (spendOnJoin !== null) this.spend(spendOnJoin);
@@ -259,8 +290,18 @@ export class Rooms {
       // Friends were told it only dropped; it rejoined under a new id, so the old one is gone for good.
       for (const other of room.members) effects.push({ kind: "send", to: other.conn, msg: { t: "member-left", id: departedId, gone: true } });
     }
+    if (connBuckets) {
+      buckets = buckets
+        ? {
+            chat: tighter(buckets.chat, connBuckets.chat, LIMITS.chat, now),
+            board: tighter(buckets.board, connBuckets.board, LIMITS.board, now),
+          }
+        : connBuckets;
+    }
+    const memberBuckets = buckets ?? fullBuckets(now);
+    this.connBuckets.set(conn, memberBuckets);
     const member: Member = {
-      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: buckets ?? fullBuckets(this.now()), boardWriter,
+      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter,
     };
     for (const other of room.members) {
       effects.push({ kind: "send", to: other.conn, msg: { t: "member-joined", member: publicInfo(member) } });
@@ -284,6 +325,11 @@ export class Rooms {
 
   /** Socket closed or member left. Passes host to the longest-present member; deletes empty rooms. */
   leave(conn: ConnId, deliberate = false): Effect[] {
+    this.connBuckets.delete(conn);
+    return this.leaveMember(conn, deliberate);
+  }
+
+  private leaveMember(conn: ConnId, deliberate = false): Effect[] {
     const entry = this.byConn.get(conn);
     if (!entry) return [];
     const { room, member } = entry;
@@ -386,17 +432,27 @@ export class Rooms {
         if (!oldest.done) receipts.delete(oldest.value);
       }
     };
+    const now = this.now();
     const receipt = receipts.get(writer);
     if (receipt) remember(receipt);
     const match = receipt?.seq === seq && receipt.generation === generation ? receipt : null;
     const sameGeneration = generation === board.generation;
-    if (sameGeneration && match?.code === "ok") {
-      return reply({ t: "board-reply", seq, code: "ok" });
-    }
+    const duplicateOk = sameGeneration && match?.code === "ok";
     const replay = !sameGeneration || seq <= (receipt?.seq ?? 0);
-    const cost = replay ? Math.ceil(board.encoded.byteLength / BOARD_TOKEN_BYTES) : boardUpdateCost(update);
-    if (!take(member.buckets.board, LIMITS.board, this.now(), cost)) {
+    const cost = duplicateOk
+      ? 1
+      : replay
+        ? Math.max(1, Math.ceil(board.encoded.byteLength / BOARD_TOKEN_BYTES))
+        : boardUpdateCost(update);
+    refill(member.buckets.board, LIMITS.board, now);
+    refill(board.bucket, ROOM_BOARD_LIMIT, now);
+    if (member.buckets.board.tokens < cost || board.bucket.tokens < cost) {
       return reply({ t: "board-reply", seq, code: "board_slow_down" });
+    }
+    member.buckets.board.tokens -= cost;
+    board.bucket.tokens -= cost;
+    if (duplicateOk) {
+      return reply({ t: "board-reply", seq, code: "ok" });
     }
     if (match && match.code !== "ok") {
       return reply({ t: "board-reply", seq, code: match.code, message: match.message, ...snapshot() });
@@ -416,7 +472,12 @@ export class Rooms {
       const items = next.getArray<Y.Map<unknown>>("items");
       const compact = encoded.byteLength >= BOARD_COMPACT_BYTES
         || items.toArray().some((item) => String(item.get("pos")).length >= BOARD_COMPACT_POSITION);
-      if (compact) encoded = compactBoard(next);
+      if (compact) {
+        if (!take(board.compactBucket, ROOM_COMPACT_LIMIT, now)) {
+          return reply({ t: "board-reply", seq, code: "board_slow_down" });
+        }
+        encoded = compactBoard(next);
+      }
       if (encoded.byteLength > MAX_BOARD_STATE_BYTES) return refuse({ code: "board_full", message: "The board has reached its storage limit." });
       board.encoded = encoded;
       remember({ seq, generation, code: "ok" });
