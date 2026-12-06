@@ -4,12 +4,13 @@
 
 import type { AudioEngine } from "./audio.ts";
 
-export type Cue = "join" | "leave" | "chat";
+export type Cue = "join" | "leave" | "chat" | "ping";
 
 const NOTES: Record<Cue, readonly number[]> = {
   join: [659.25, 880], // E5 then A5: rising
   leave: [880, 659.25], // A5 then E5: falling
   chat: [783.99], // G5
+  ping: [1318.51, 1318.51], // E6 twice: a tap on the shoulder
 };
 const NOTE_S = 0.11;
 const GAP_S = 0.07;

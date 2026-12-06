@@ -115,7 +115,11 @@ Limits:
 
 Press the pen in a shared screen's caption to point and draw on it. Everyone watching that screen sees your pointer with your name, and your strokes in your color. Hold the mouse button, or touch and drag, to draw. A stroke stays for a few seconds after you let go, then fades. The eraser clears your own strokes, and **Esc** or the pen puts the pen down. Clicks pass through to the page again once the pen is down.
 
-Pointers and strokes travel directly between browsers on a `draw` data channel, as fractions of the shared picture, so they line up on any screen size. They are never stored.
+To say "look here" without the pen, click the picture. A ring in your color, with your name, pulses at that spot for a few seconds on that screen in everyone's Streamroom (a popped-out picture shows the video alone, without marks). Pinging needs a mouse or touch; there's no keyboard way to pick a spot. A click that only brings the Streamroom window to the front, a click that takes you out of the chat box, and a drag across the picture don't ping. A friend watching a different screen gets a lit tab and a note such as "Ada pinged Ben's screen", but their stage doesn't move; screen readers announce a ping on the screen you're watching. The person sharing hears a short double tone when a friend pings their screen, so they know to look even from another app. Room sounds and Deafen apply to it, and like the other tones it's skipped while they share system audio. With Streamroom Glass on, the ring also appears on their desktop.
+
+The camera in the caption posts a snapshot of the screen to the chat, with the marks that are on it at that moment. It's an ordinary picture file under your name: friends see it in the chat and can save it while you stay in the room, as with any file you send. Pictures larger than 1920 pixels on either side are scaled down.
+
+Pointers, strokes and pings travel directly between browsers on a `draw` data channel, as fractions of the shared picture, so they line up on any screen size. They are never stored.
 
 ### Marks on the sharer's desktop
 

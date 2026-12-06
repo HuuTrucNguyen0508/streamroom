@@ -20,7 +20,7 @@ import {
 } from "../../shared/protocol.ts";
 import { AudioEngine, type Meter } from "./audio.ts";
 import { Voice } from "./denoise.ts";
-import { Cues } from "./cues.ts";
+import { Cues, type Cue } from "./cues.ts";
 import { MutedTalk, TALK_SAMPLE_MS } from "./talk.ts";
 import { LOWER_PRESET, STRAIN_SAMPLE_MS, ShareStrain, type StrainReason } from "./strain.ts";
 import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, saveMic, speakerBehindReplayer } from "./media.ts";
@@ -133,6 +133,8 @@ const FIRST_OFFER_WAIT_MS = 1500;
 /** A friend whose connection blips leaves and comes straight back; wait this long before chiming "left". */
 const LEAVE_CUE_DELAY_MS = 3000;
 const CHAT_CUE_GAP_MS = 1500;
+/** Pings on our share make at most one tone this often. */
+const PING_CUE_GAP_MS = 1000;
 /** A friend who left and isn't back within this long has taken their files with them. */
 const MEMBER_GONE_MS = 30_000;
 /** Retry a failed credentials fetch after this long; a reconnect also refetches. */
@@ -178,6 +180,7 @@ export class Call {
    */
   private readonly leaving = new Map<string, ReturnType<typeof setTimeout>>();
   private lastChatCue = 0;
+  private lastPingCue = 0;
   /** Friends who left moments ago: their files fail when this fires, unless they come back first. */
   private readonly goneTimers = new Map<MemberId, ReturnType<typeof setTimeout>>();
   /** Each credentials fetch; a newer one makes an older one's result moot. */
@@ -281,6 +284,13 @@ export class Call {
       },
     });
     this.resume = readResume(roomId);
+    // A friend pings our screen: we're usually in the shared app, not this tab, so a tone says so.
+    this.draw.onEvent((e) => {
+      if (e.k !== "mark" || e.msg.t !== "ping" || e.author === this.selfId || e.msg.s !== this.selfId || !this.screen) return;
+      if (Date.now() - this.lastPingCue <= PING_CUE_GAP_MS) return;
+      this.lastPingCue = Date.now();
+      this.cue("ping");
+    });
     const speaker = savedSpeaker();
     this.speakerChosen = speaker !== "";
     // A saved device that's gone (unplugged headset) leaves the call on the system default.
@@ -1333,7 +1343,7 @@ export class Call {
     this.leaving.clear();
   }
 
-  private cue(cue: "join" | "leave" | "chat"): void {
+  private cue(cue: Cue): void {
     // A system-audio share would carry the tone to friends.
     if (!this.roomSounds || this.phase !== "in-call" || (this.callInDisplayAudio && this.audioSource === "browser")) return;
     this.cues.play(cue);

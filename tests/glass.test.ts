@@ -123,6 +123,29 @@ describe("Glass", () => {
     ]);
   });
 
+  it("draws a ping on our share as a round stroke, leaving the friend's pointer in the middle", () => {
+    const { glass, draw, toBob, last } = setup();
+    glass.update(screen("s1"), me);
+    last().accept();
+    last().sent.length = 0;
+    draw.send({ t: "ping", s: other, x: 0.5, y: 0.5 });
+    expect(last().sent).toEqual([]);
+    toBob.receive(encodeDraw({ t: "ping", s: me, x: 0.5, y: 0.5 }));
+    const marks = last().sent.map((m) => m.m as { t: string; x?: number; y?: number });
+    expect(marks[0]?.t).toBe("down");
+    expect(marks.at(-2)).toEqual({ t: "up" });
+    expect(marks.at(-1)).toEqual({ t: "move", x: 0.5, y: 0.5 });
+    const ring = marks.slice(0, -2);
+    expect(ring.slice(1).every((m) => m.t === "line")).toBe(true);
+    // A circle on the real screen (2560×1072), so a wider spread across than down in fractions.
+    const xs = ring.map((m) => m.x!);
+    const ys = ring.map((m) => m.y!);
+    const spanX = (Math.max(...xs) - Math.min(...xs)) * 2560;
+    const spanY = (Math.max(...ys) - Math.min(...ys)) * 1072;
+    expect(spanX).toBeCloseTo(spanY, 0);
+    expect(last().sent.every((m) => m.a === bob && m.name === "Bob")).toBe(true);
+  });
+
   it("says when a member's marks go and when the call closes", () => {
     const { glass, draw, last, types } = setup();
     glass.update(screen("s1"), me);

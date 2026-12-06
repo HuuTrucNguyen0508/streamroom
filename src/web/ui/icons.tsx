@@ -107,6 +107,13 @@ export const ScreenMarksIcon = (p: P) => (
     <path d="M8.5 20h7M12 16v4M7 11.5c1.2-2.2 2.4-2.2 3.4-.6s2.2 1.6 3.3-.4 2.1-1.8 3.3-.2" />
   </Svg>
 );
+/** A camera: post a snapshot of the screen. */
+export const CameraIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2.2l1.4-2h5.8l1.4 2h2.2A1.5 1.5 0 0 1 20 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z" />
+    <circle cx="12" cy="12.5" r="3.5" />
+  </Svg>
+);
 export const EraserIcon = (p: P) => (
   <Svg {...p}>
     <path d="M8.5 20H20M4.6 14.6l8.8-8.8a2 2 0 0 1 2.8 0l2.8 2.8a2 2 0 0 1 0 2.8L11 19.4a2 2 0 0 1-1.4.6H8.3a2 2 0 0 1-1.4-.6l-2.3-2.3a2 2 0 0 1 0-2.5zM9 10.2l5 5" />

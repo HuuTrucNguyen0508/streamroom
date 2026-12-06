@@ -99,8 +99,8 @@ test("screen sound volume, a chosen stage that stays put, chat links and the tab
     await share(cy);
     await expect(ada.locator(".toast")).toHaveText("Cy started sharing");
     await expect(ada.getByTestId("stage")).toContainText("Ben is sharing");
-    await expect(ada.getByRole("tab", { name: "Cy's screen (new)" })).toHaveClass(/is-unseen/);
-    await ada.getByRole("tab", { name: "Cy's screen (new)" }).click();
+    await expect(ada.getByRole("tab", { name: "Cy's screen (new activity)" })).toHaveClass(/is-unseen/);
+    await ada.getByRole("tab", { name: "Cy's screen (new activity)" }).click();
     await expect(ada.getByTestId("stage")).toContainText("Cy is sharing");
     await expect(ada.getByRole("tab", { name: "Cy's screen" })).not.toHaveClass(/is-unseen/);
 
