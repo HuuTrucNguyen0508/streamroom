@@ -579,9 +579,14 @@ export class Call {
         return;
       case "signal": {
         const remote = this.remotes.get(msg.from);
-        // The friend built a new connection, so ours to their old one is dead: start over with this offer.
-        if (remote?.link?.fromNewConnection(msg.data)) this.replaceLink(remote);
-        remote?.link?.receive(msg.data);
+        if (!remote?.link) return;
+        if (remote.link.fromNewConnection(msg.data)) {
+          // The friend built a new connection, so ours to their old one is dead: start over. An answer
+          // from it is to our old link's offer, and the new link would never connect on it.
+          this.replaceLink(remote);
+          if (msg.data.description?.type === "answer") return;
+        }
+        remote.link.receive(msg.data);
         return;
       }
       case "chat": {

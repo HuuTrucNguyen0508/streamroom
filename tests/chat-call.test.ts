@@ -1463,6 +1463,35 @@ describe("links that outlive a signaling drop", () => {
     expect(signals().at(-1)).toMatchObject({ to: dana.id, data: { description: { type: "answer" } } });
   });
 
+  it("starts over when the friend answers from a new connection, and keeps that answer off the new link", async () => {
+    start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    const answer = (sdp: string) => {
+      danaPc!.signalingState = "have-local-offer";
+      signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "answer", sdp } } });
+    };
+    danaPc!.remoteDescription = { type: "answer", sdp: "v=0\r\na=fingerprint:sha-256 AA:BB\r\n" };
+    // An answer from the same connection settles the same link.
+    answer("v=0\r\na=fingerprint:sha-256 AA:BB\r\n");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(danaPc!.signalingState).toBe("stable");
+    expect(pcs()).toHaveLength(2);
+    // Our offer, sent again after a blip, reached a connection Dana built since: the answer is to our old link.
+    answer("v=0\r\na=fingerprint:sha-256 CC:DD\r\n");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(danaPc!.closed).toBe(true);
+    expect(eliPc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(3);
+    const fresh = pcs()[2]!;
+    expect(fresh.remoteDescription).toBeNull();
+    // Her next offer comes from that connection, and the new link takes it.
+    signal.events!.message({ t: "signal", from: dana.id, data: { description: { type: "offer", sdp: "v=0\r\na=fingerprint:sha-256 CC:DD\r\n" } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pcs()).toHaveLength(3);
+    expect(fresh.remoteDescription?.type).toBe("offer");
+    expect(signals().at(-1)).toMatchObject({ to: dana.id, data: { description: { type: "answer" } } });
+  });
+
   it("closes links it kept when the room turns it away on return", () => {
     const call = start(dana);
     signal.events!.drop();

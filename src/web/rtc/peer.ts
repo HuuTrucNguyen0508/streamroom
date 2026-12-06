@@ -113,12 +113,12 @@ export class PeerLink {
     return !this.closed && this.ctl?.readyState === "open" && this.state !== "failed" && this.state !== "closed";
   }
 
-  /** An offer from another DTLS certificate than the connected one: the other end built a new connection. */
+  /** An offer or answer from another DTLS certificate than the one we hold: the other end built a new connection. */
   fromNewConnection(data: SignalData): boolean {
-    const offer = data.description?.type === "offer" ? data.description.sdp : undefined;
+    const sdp = data.description?.sdp;
     const current = this.pc.remoteDescription?.sdp;
-    if (!offer || !current) return false;
-    const next = sdpFingerprint(offer);
+    if (!sdp || !current) return false;
+    const next = sdpFingerprint(sdp);
     return next !== null && next !== sdpFingerprint(current);
   }
 
