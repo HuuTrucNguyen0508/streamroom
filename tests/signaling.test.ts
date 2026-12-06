@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Rooms } from "../src/server/rooms.ts";
-import { SignalingSession } from "../src/server/signaling.ts";
+import { SignalingSession, applyEffects, type EffectSocket } from "../src/server/signaling.ts";
 import { isRoomId, MAX_MESSAGE_BYTES, newRoomId } from "../src/shared/protocol.ts";
 
 const room = newRoomId();
@@ -76,5 +76,51 @@ describe("chat dispatch", () => {
       { kind: "send", to: "b", msg: { t: "chat", entry: { body: { kind: "text", text: "hi" } } } },
     ]);
     expect(a.receive(JSON.stringify({ t: "chat", body: { kind: "text", text: "" } }))).toMatchObject([{ msg: { code: "bad_request" } }]);
+  });
+});
+
+describe("effect delivery backpressure", () => {
+  it("closes a socket and leaves its room when send drops a frame (status 0) or throws", () => {
+    const { rooms, a, b } = setup();
+    const closed: { conn: string; code?: number; reason?: string }[] = [];
+    const received: { conn: string; msg: string }[] = [];
+    const dropped: string[] = [];
+    const makeSocket = (conn: string, send: (data: string) => number | void): EffectSocket => ({
+      readyState: 1,
+      send(data) {
+        const res = send(data);
+        if (res !== 0) received.push({ conn, msg: data });
+        return res;
+      },
+      close(code, reason) { closed.push({ conn, code, reason }); },
+    });
+
+    // Socket b simulates Bun returning 0 on a dropped send; socket a succeeds (returns byte length).
+    const sockets = new Map<string, EffectSocket>([
+      ["a", makeSocket("a", (data) => data.length)],
+      ["b", makeSocket("b", () => 0)],
+    ]);
+    applyEffects(a.receive(join()), sockets, rooms, (conn) => dropped.push(conn));
+    applyEffects(b.receive(join()), sockets, rooms, (conn) => dropped.push(conn));
+
+    // b's send of `joined` returned 0, so b must be closed, forgotten, and removed from the room.
+    expect(closed).toEqual([{ conn: "b", code: 4000, reason: "backpressure" }]);
+    expect(dropped).toEqual(["b"]);
+    expect(sockets.has("b")).toBe(false);
+    expect(rooms.memberOf("b")).toBeNull();
+    // Socket a receives member-left without gone: true (so b keeps its resume grace).
+    const aMsgs = received.filter((r) => r.conn === "a").map((r) => JSON.parse(r.msg) as { t: string; gone?: boolean });
+    expect(aMsgs.some((m) => m.t === "member-left" && m.gone === undefined)).toBe(true);
+
+    // Workers-style socket (returns undefined) and Bun backpressure-buffered (-1) stay open; throwing closes.
+    const c = new SignalingSession(rooms, "c", room);
+    const d = new SignalingSession(rooms, "d", room);
+    sockets.set("c", makeSocket("c", () => undefined));
+    sockets.set("d", makeSocket("d", () => { throw new Error("buffer full"); }));
+    applyEffects(c.receive(join()), sockets, rooms);
+    applyEffects(d.receive(join()), sockets, rooms);
+    expect(sockets.has("c")).toBe(true);
+    expect(sockets.has("d")).toBe(false);
+    expect(rooms.memberOf("d")).toBeNull();
   });
 });

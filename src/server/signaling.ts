@@ -55,3 +55,39 @@ export class SignalingSession {
 export function closeCode(reason: string): number {
   return reason === "rate limit" ? 1008 : reason === "message too large" ? 1009 : 4000;
 }
+
+export interface EffectSocket {
+  readonly readyState: number;
+  send(data: string): number | void;
+  close(code?: number, reason?: string): void;
+}
+
+/**
+ * Deliver room effects over Bun or Workers WebSockets. If a send is dropped (Bun returns 0 on
+ * backpressure) or throws, close the socket so the client reconnects and resyncs via `joined`.
+ */
+export function applyEffects<S extends EffectSocket>(
+  effects: Effect[],
+  sockets: Map<ConnId, S>,
+  rooms: Rooms,
+  onDrop?: (conn: ConnId) => void,
+): void {
+  const drop = (conn: ConnId, socket: S, reason: string) => {
+    sockets.delete(conn);
+    onDrop?.(conn);
+    // A half-open socket may refuse to close; the join that replaced it must still go out.
+    try { socket.close(closeCode(reason), reason); } catch { /* Already dead. */ }
+    applyEffects(rooms.leave(conn), sockets, rooms, onDrop);
+  };
+  for (const effect of effects) {
+    const socket = sockets.get(effect.to);
+    if (!socket) continue;
+    if (effect.kind === "close") {
+      drop(effect.to, socket, effect.reason);
+    } else if (socket.readyState === 1) {
+      let sent: number | void = 0;
+      try { sent = socket.send(JSON.stringify(effect.msg)); } catch { sent = 0; }
+      if (sent === 0) drop(effect.to, socket, "backpressure");
+    }
+  }
+}
