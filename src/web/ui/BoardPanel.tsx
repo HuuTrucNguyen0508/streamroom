@@ -85,7 +85,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
 
   const remove = (item: BoardItem, index: number) => {
     const next = items[index + 1] ?? items[index - 1];
-    call.board.remove(item.id);
+    if (refused(call.board.remove(item.id))) return;
     say(`Removed ${label(item)}.`);
     refocus(next ? `[data-item="${CSS.escape(next.id)}"] .board-check` : ".board-add-input", () => addRef.current);
   };
@@ -136,7 +136,9 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
                   class="board-check"
                   checked={item.done}
                   aria-label={`Done: ${item.text || "empty item"}`}
-                  onChange={(e) => call.board.setDone(item.id, e.currentTarget.checked)}
+                  onChange={(e) => {
+                    if (refused(call.board.setDone(item.id, e.currentTarget.checked))) e.currentTarget.checked = item.done;
+                  }}
                 />
                 <div class="board-item-body">
                   <input
@@ -236,6 +238,8 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
           <DownloadIcon width={16} height={16} /> Download .md
         </button>
         {said && <p class="board-said" aria-hidden="true">{said.text}</p>}
+        {view.board.notice && <p class="board-said" aria-hidden="true">{view.board.notice}</p>}
+        {view.board.pending && <p class="board-said" role="status">Board changes are waiting to sync.</p>}
       </footer>
     </section>
   );

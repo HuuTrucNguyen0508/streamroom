@@ -150,15 +150,19 @@ export type ClientMessage =
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
   | { t: "chat"; body: ChatBody }
-  /** One Yjs update to the room's board, base64. */
-  | { t: "board"; update: string }
+  | BoardUpdate
   | { t: "ping" };
 
 export type JoinError = "full" | "locked";
-/** Refusals of a board update. The update is dropped; nobody else sees it. */
-export const BOARD_ERRORS = ["board_full", "board_invalid", "board_slow_down"] as const;
-export type BoardError = (typeof BOARD_ERRORS)[number];
-export type ErrorCode = JoinError | BoardError | "bad_request" | "not_joined" | "not_host" | "slow_down";
+export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | "slow_down";
+
+/** One base64 Yjs update with a sequence number local to the tab. */
+export type BoardUpdate = { t: "board"; seq: number; update: string };
+export type BoardRejection = { code: "board_full" | "board_invalid"; message: string };
+export type BoardReply =
+  | { t: "board-reply"; seq: number; code: "ok" }
+  | { t: "board-reply"; seq: number; code: "board_slow_down" }
+  | ({ t: "board-reply"; seq: number; board: string } & BoardRejection);
 
 export type ServerMessage =
   /**
@@ -176,6 +180,7 @@ export type ServerMessage =
   | { t: "chat"; entry: ChatEntry }
   /** A friend's board update, relayed as they sent it. */
   | { t: "board"; update: string }
+  | BoardReply
   | { t: "pong" };
 
 export interface RoomPeek {
@@ -330,7 +335,9 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       return body === null ? null : { t: "chat", body };
     }
     case "board":
-      return isBoardUpdate(v.update) ? { t: "board", update: v.update } : null;
+      return typeof v.seq === "number" && Number.isSafeInteger(v.seq) && v.seq > 0 && isBoardUpdate(v.update)
+        ? { t: "board", seq: v.seq, update: v.update }
+        : null;
     case "ping":
       return { t: "ping" };
     default:

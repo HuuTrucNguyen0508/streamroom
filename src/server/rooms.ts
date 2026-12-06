@@ -23,7 +23,9 @@ import {
   RESUME_GRACE_MS,
   type ChatBody,
   type ChatEntry,
-  type BoardError,
+  type BoardRejection,
+  type BoardReply,
+  type BoardUpdate,
   randomId,
   type JoinError,
   type MemberId,
@@ -358,23 +360,27 @@ export class Rooms {
    * Apply one board update and relay it, as sent, to everyone else. A malformed update, or one that
    * would grow the board past MAX_BOARD_STATE_BYTES, is refused and leaves the board as it was.
    */
-  board(conn: ConnId, update: string): Effect[] {
+  board(conn: ConnId, { seq, update }: BoardUpdate): Effect[] {
     const entry = this.byConn.get(conn);
     if (!entry) return [notJoined(conn)];
     const { room, member } = entry;
-    const refuse = (code: BoardError, message: string): Effect[] =>
-      [{ kind: "send", to: conn, msg: { t: "error", code, message } }];
-    if (!take(member.buckets.board, LIMITS.board, this.now())) return refuse("board_slow_down", "The board is getting changes from you too fast. Your last change wasn't shared.");
+    const reply = (msg: BoardReply): Effect => ({ kind: "send", to: conn, msg });
+    const refuse = (problem: BoardRejection): Effect[] =>
+      [reply({ t: "board-reply", seq, ...problem, board: toBase64(Y.encodeStateAsUpdate(room.board)) })];
+    if (!take(member.buckets.board, LIMITS.board, this.now())) return [reply({ t: "board-reply", seq, code: "board_slow_down" })];
     const next = applied(room.board, update);
-    if (next === null) return refuse("board_invalid", "The board couldn't read your last change, so it wasn't shared.");
+    if (next === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
     const problem = boardProblem(next);
     if (problem) {
       next.destroy();
-      return refuse(problem.code, problem.message);
+      return refuse(problem);
     }
     room.board.destroy();
     room.board = next;
-    return room.members.filter((m) => m !== member).map((m) => ({ kind: "send", to: m.conn, msg: { t: "board", update } }));
+    return [
+      ...room.members.filter((m) => m !== member).map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update } })),
+      reply({ t: "board-reply", seq, code: "ok" }),
+    ];
   }
 
   private broadcastRoom(room: Room, except?: MemberId): Effect[] {
@@ -389,7 +395,7 @@ export class Rooms {
   }
 }
 
-function boardProblem(doc: Y.Doc): { code: "board_invalid" | "board_full"; message: string } | null {
+function boardProblem(doc: Y.Doc): BoardRejection | null {
   const invalid = { code: "board_invalid", message: "The board couldn't apply that change." } as const;
   const full = (message: string) => ({ code: "board_full", message } as const);
   if (doc.store.pendingStructs || doc.store.pendingDs) return invalid;
@@ -403,11 +409,14 @@ function boardProblem(doc: Y.Doc): { code: "board_invalid" | "board_full"; messa
     if (!part.deleted && !(part.content instanceof Y.ContentString)) return invalid;
   }
   if (items.length > MAX_BOARD_ITEMS) return full(`The checklist holds up to ${MAX_BOARD_ITEMS} items.`);
-  if (notes.length > MAX_NOTES) return full("Notes hold up to 20,000 characters.");
+  if (notes.length > MAX_NOTES) return full(`Notes hold up to ${MAX_NOTES.toLocaleString("en")} characters.`);
 
   const ids = new Set<string>();
   const isName = (name: unknown): name is string => typeof name === "string" && name.length <= MAX_NAME_LENGTH;
-  for (const item of items) {
+  for (let part = items._start; part; part = part.right) {
+    if (part.deleted) continue;
+    if (!(part.content instanceof Y.ContentType)) return invalid;
+    const item = part.content.type;
     if (!(item instanceof Y.Map) || item.size !== 6 || item._start !== null) return invalid;
     const id: unknown = item.get("id");
     const text: unknown = item.get("text");

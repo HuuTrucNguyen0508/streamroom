@@ -1,16 +1,16 @@
 import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
-import type { MemberState, RoomId, ServerMessage } from "../src/shared/protocol.ts";
-import { BOARD_FLUSH_MS, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
+import { BOARD_BURST, MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import type { BoardReply, BoardUpdate, MemberState, RoomId, ServerMessage } from "../src/shared/protocol.ts";
+import { BOARD_FLUSH_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const state: MemberState = { muted: false, hasMic: true, share: null };
 
 /** Friends with real Boards, talking to a real Rooms server. */
-function room() {
-  const rooms = new Rooms();
+function room(now = Date.now) {
+  const rooms = new Rooms({ now });
   const people = new Map<string, Person>();
   let conns = 0;
   const errors: ServerMessage[] = [];
@@ -20,7 +20,9 @@ function room() {
     conn: string;
     resume: string | null;
     board: Board;
-    sent: string[];
+    sent: BoardUpdate[];
+    notices: string[];
+    heldReplies: BoardReply[] | null;
     remoteChanges: number;
   }
 
@@ -29,6 +31,11 @@ function room() {
       if (e.kind !== "send") continue;
       const to = [...people.values()].find((p) => p.conn === e.to);
       if (e.msg.t === "board") to?.board.receive(e.msg.update);
+      if (e.msg.t === "board-reply") {
+        if (e.msg.code !== "ok") errors.push(e.msg);
+        if (to?.heldReplies) to.heldReplies.push(e.msg);
+        else to?.board.reply(e.msg);
+      }
       if (e.msg.t === "error") errors.push(e.msg);
     }
   };
@@ -48,13 +55,14 @@ function room() {
     errors,
     arrive(name: string): Person {
       const p: Person = {
-        name, conn: "", resume: null, sent: [], remoteChanges: 0,
+        name, conn: "", resume: null, sent: [], notices: [], heldReplies: null, remoteChanges: 0,
         board: new Board({
           send: (update) => {
             p.sent.push(update);
             deliver(rooms.board(p.conn, update));
           },
           changed: (remote) => { if (remote) p.remoteChanges++; },
+          notice: (message) => { p.notices.push(message); },
           name: () => p.name,
         }),
       };
@@ -145,7 +153,7 @@ describe("Board sync", () => {
       for (const [field, value] of Object.entries({ id, text: id, done: false, doneBy: null, by: "Host", pos })) map.set(field, value);
       return map;
     }));
-    r.rooms.board(host.conn, toBase64(Y.encodeStateAsUpdate(seed)));
+    r.rooms.board(host.conn, { t: "board", seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
     r.drop(bo);
@@ -233,7 +241,7 @@ describe("Board sync", () => {
     expect(ada.board.editNotes(paste)).toBeNull();
     settle();
     expect(ada.sent.length).toBeGreaterThan(1);
-    for (const u of ada.sent) expect(fromBase64(u)!.byteLength).toBeLessThanOrEqual(MAX_BOARD_UPDATE_BYTES);
+    for (const { update } of ada.sent) expect(fromBase64(update)!.byteLength).toBeLessThanOrEqual(MAX_BOARD_UPDATE_BYTES);
     expect(r.errors).toEqual([]);
     expect(bo.board.content.notes).toBe(paste);
   });
@@ -264,7 +272,7 @@ describe("Board sync", () => {
       notes.insert(i, "x");
     }
     for (let i = 0; i < parts.length; i += 100) {
-      r.rooms.board(host.conn, toBase64(Y.mergeUpdates(parts.slice(i, i + 100))));
+      r.rooms.board(host.conn, { t: "board", seq: i + 1, update: toBase64(Y.mergeUpdates(parts.slice(i, i + 100))) });
     }
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
@@ -272,10 +280,115 @@ describe("Board sync", () => {
     expect(ada.board.editNotes("")).toBeNull();
     settle();
     expect(ada.sent.length).toBeGreaterThan(1);
-    for (const u of ada.sent) expect(fromBase64(u)!.byteLength).toBeLessThanOrEqual(MAX_BOARD_UPDATE_BYTES);
+    for (const { update } of ada.sent) expect(fromBase64(update)!.byteLength).toBeLessThanOrEqual(MAX_BOARD_UPDATE_BYTES);
     expect(r.errors).toEqual([]);
     expect(ada.board.content.notes).toBe("");
     expect(bo.board.content.notes).toBe("");
+  });
+
+  it("retries the refused batch in order until both tabs and the server converge", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    for (let seq = 100; seq < 100 + BOARD_BURST; seq++) {
+      r.rooms.board(ada.conn, { t: "board", seq, update: "AAA=" });
+    }
+
+    ada.board.editNotes("First");
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(r.errors).toEqual([{ t: "board-reply", seq: ada.sent[0]?.seq, code: "board_slow_down" }]);
+    expect(ada.board.pending).toBe(true);
+    ada.board.editNotes("First, then second");
+    expect(bo.board.content.notes).toBe("");
+    expect(ada.sent).toHaveLength(1);
+
+    serverTime += 200;
+    settle();
+    const server = r.arrive("Server snapshot");
+    for (const board of [ada.board, bo.board, server.board]) expect(board.content).toEqual({ notes: "First, then second", items: [] });
+    expect(ada.sent[1]).toEqual(ada.sent[0]);
+    expect(ada.sent[2]?.seq).toBeGreaterThan(ada.sent[0]!.seq);
+    expect(ada.board.pending).toBe(false);
+  });
+
+  it("resyncs after a full-board refusal and keeps a later independent removal", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const seed = "x".repeat(MAX_NOTES - 1000);
+    ada.board.editNotes(seed);
+    ada.board.addItem("Already shared");
+    settle();
+    const id = ada.board.content.items[0]!.id;
+
+    r.drop(ada);
+    ada.board.editNotes(seed + "a".repeat(1000));
+    const authoritative = seed + "b".repeat(1000);
+    bo.board.editNotes(authoritative);
+    settle();
+    ada.heldReplies = [];
+    r.rejoin(ada);
+    expect(ada.heldReplies).toEqual([expect.objectContaining({ code: "board_full" })]);
+    ada.board.remove(id);
+    ada.board.addItem("Depends on the refused range");
+    const reply = ada.heldReplies[0]!;
+    ada.heldReplies = null;
+    ada.board.reply(reply);
+    settle();
+
+    expect(ada.board.content).toEqual({ notes: authoritative, items: [] });
+    expect(bo.board.content).toEqual(ada.board.content);
+    expect(ada.notices).toEqual(["Couldn't share your notes edit and 1 other board change. Notes hold up to 20,000 characters."]);
+    ada.board.addItem("Works after resync");
+    settle();
+    expect(texts(bo.board)).toEqual(["Works after resync"]);
+    expect(r.arrive("Server snapshot").board.content).toEqual(ada.board.content);
+  });
+
+  it("does not resend acknowledged deletions, and replays a deletion whose reply was lost", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.addItem("To remove");
+    settle();
+    ada.heldReplies = [];
+    ada.board.remove(ada.board.content.items[0]!.id);
+    settle();
+    expect(texts(bo.board)).toEqual([]);
+    const deletion = ada.sent.at(-1);
+    expect(deletion).toBeDefined();
+    r.drop(ada);
+    ada.board.addItem("Added after the drop");
+    ada.heldReplies = null;
+    const sentBeforeRejoin = ada.sent.length;
+    r.rejoin(ada);
+    settle();
+    expect(ada.sent.slice(sentBeforeRejoin)[0]).toEqual(deletion);
+    expect(texts(bo.board)).toEqual(["Added after the drop"]);
+    r.drop(ada);
+    const sentAfterAck = ada.sent.length;
+    r.rejoin(ada);
+    settle();
+    expect(ada.sent).toHaveLength(sentAfterAck);
+    expect(r.arrive("Server snapshot").board.content).toEqual(ada.board.content);
+  });
+
+  it("keeps queued bytes bounded without changing the note when an edit cannot be queued", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    r.arrive("Bo");
+    r.drop(ada);
+    const limit = Math.ceil(MAX_BOARD_PENDING_BYTES / (4000 * 3));
+    let refusal = null;
+    for (let i = 0; i <= limit && !refusal; i++) {
+      const before = ada.board.content.notes;
+      const next = (i % 2 === 0 ? "漢" : "語").repeat(4000);
+      refusal = ada.board.editNotes(next);
+      expect(ada.board.content.notes).toBe(refusal ? before : next);
+    }
+    expect(refusal).toBe("sync_pending");
+    expect(ada.board.pending).toBe(true);
   });
 
   it("holds updates back instead of going over the server's rate limit", () => {

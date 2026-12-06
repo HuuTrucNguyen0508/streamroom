@@ -1794,18 +1794,27 @@ describe("board", () => {
     vi.advanceTimersByTime(1000);
     expect(signal.sent.filter((m) => m.t === "board")).toHaveLength(0);
     signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", room: { hostId: member, locked: false, members: [] } });
+    const first = signal.sent.find((m) => m.t === "board");
+    if (!first) throw new Error("expected retry after the rejoin");
+    signal.events!.message({ t: "board-reply", seq: first.seq, code: "ok" });
+    vi.advanceTimersByTime(1);
     const resent = signal.sent.filter((m) => m.t === "board");
-    expect(resent.length).toBeGreaterThan(0);
     const server = new Y.Doc();
     for (const m of resent) if (m.t === "board") Y.applyUpdate(server, fromBase64(m.update)!);
     expect(server.getArray("items").length).toBe(2);
   });
 
   it("shows a refused board update without failing a chat message on its way", async () => {
+    vi.useFakeTimers();
     const call = setup();
+    call.board.addItem("Bring snacks");
+    vi.advanceTimersByTime(100);
+    const sent = signal.sent.find((m) => m.t === "board");
+    if (!sent) throw new Error("expected a board update");
     const pending = call.sendChat("still sending");
-    signal.events!.message({ t: "error", code: "board_full", message: "The board is full." });
-    expect(call.view.notice).toBe("The board is full.");
+    signal.events!.message({ t: "board-reply", seq: sent.seq, code: "board_invalid", message: "The board couldn't apply that change.", board: friendUpdate("Authoritative notes") });
+    expect(call.view.notice).toContain("Couldn't share adding “Bring snacks”.");
+    expect(call.view.board).toMatchObject({ items: [], notes: "Authoritative notes", unseen: false });
     signal.events!.message({ t: "chat", entry: { seq: 1, from: member, name: "Sender", at: 1, body: { kind: "text", text: "still sending" } } });
     expect(await pending).toBe(true);
   });

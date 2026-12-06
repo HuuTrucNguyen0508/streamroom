@@ -206,6 +206,42 @@ test("the mobile Board traps keyboard focus and returns it on close", async ({ b
   await expect(toggle).toBeFocused();
 });
 
+test("the mobile Board shows pending work and explains a refused notes edit", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await ben.setViewportSize({ width: 390, height: 844 });
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  const seed = "x".repeat(19_000);
+  const full = `${seed}${"a".repeat(1000)}`;
+  await notes(ada).fill(seed);
+  await expect(notes(ben)).toHaveValue(seed);
+  await hold(ben);
+  await expect(ben.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+  await notes(ben).fill(`${seed}${"b".repeat(1000)}`);
+  const panel = ben.getByTestId("board-panel");
+  const pending = panel.getByText("Board changes are waiting to sync.");
+  await expect(pending).toBeVisible();
+  await notes(ada).fill(full);
+  await expect(notes(ada)).toHaveValue(full);
+  // A fresh tab only sees the accepted state, so Ben's reconnect runs against a full board.
+  const observer = await friend(browser, "Observer");
+  await join(observer, url, "Observer");
+  await expect(observer.getByTestId("board-dot")).toHaveCount(0);
+  await observer.getByTestId("board-toggle").click();
+  await expect(notes(observer)).toHaveValue(full);
+  await release(ben);
+  await expect(panel.getByText("Couldn't share your notes edit. Notes hold up to 20,000 characters.")).toBeVisible();
+  await expect(pending).toHaveCount(0);
+  await expect(notes(ben)).toHaveValue(full);
+  await notes(ben).fill("Shared again");
+  await expect(notes(ada)).toHaveValue("Shared again");
+  await expect(notes(observer)).toHaveValue("Shared again");
+});
+
 test("board screenshots", async ({ browser, baseURL }) => {
   const dir = process.env.BOARD_SHOTS;
   test.skip(!dir, "Set BOARD_SHOTS to a folder to take screenshots of the board.");

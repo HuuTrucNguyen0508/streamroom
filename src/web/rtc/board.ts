@@ -1,10 +1,9 @@
 // The room's shared board on this tab: one Yjs document holding the checklist and the notes.
-// Local edits go out as updates, batched while typing. Every local update is also logged, so
-// after a drop the server gets whatever it missed, and edits made offline merge in.
+// Local edits go out in order, batched while typing. The queue retains updates until the server
+// acknowledges them, including edits made while the socket is down.
 
 import * as Y from "yjs";
 import {
-  BOARD_BURST,
   BOARD_REFILL_MS,
   MAX_BOARD_ITEMS,
   MAX_BOARD_POSITION,
@@ -14,8 +13,7 @@ import {
   fromBase64,
   toBase64,
 } from "../../shared/board.ts";
-import { MAX_NAME_LENGTH, randomId } from "../../shared/protocol.ts";
-import { TokenBucket } from "./bucket.ts";
+import { MAX_NAME_LENGTH, randomId, type BoardReply, type BoardUpdate } from "../../shared/protocol.ts";
 
 export interface BoardItem {
   id: string;
@@ -34,7 +32,7 @@ export interface BoardContent {
 }
 
 /** Why a local edit was refused. */
-export type BoardRefusal = "empty" | "too_many_items" | "item_too_long" | "notes_too_long" | "order_too_long";
+export type BoardRefusal = "empty" | "too_many_items" | "item_too_long" | "notes_too_long" | "order_too_long" | "sync_pending";
 
 export const REFUSALS: Record<BoardRefusal, string> = {
   empty: "Write something before adding it.",
@@ -42,6 +40,7 @@ export const REFUSALS: Record<BoardRefusal, string> = {
   item_too_long: `An item can be ${MAX_ITEM_TEXT} characters long.`,
   notes_too_long: `Notes can be ${MAX_NOTES.toLocaleString("en")} characters long.`,
   order_too_long: "The checklist has reached its ordering limit here.",
+  sync_pending: "Too many changes are waiting to sync. Try again once they're shared.",
 };
 
 /** One change to the notes text, as Yjs describes it. */
@@ -54,7 +53,6 @@ export interface NotesChange {
   delta: NotesDelta;
 }
 
-/** Whatever the server sends arrives with this origin; everything else is ours. */
 const REMOTE = Symbol("remote");
 const BASELINE = Symbol("baseline");
 /** Typing is gathered this long before it goes out. */
@@ -63,14 +61,24 @@ export const BOARD_FLUSH_MS = 100;
 const NOTES_CHUNK = 4000;
 /** A fragmented note can require a separate encoded delete range for each character. */
 const NOTES_DELETE_CHUNK = 512;
-/** The log is merged down once it holds this many updates. */
-const LOG_COMPACT_AT = 64;
+const RETRY_MS = BOARD_REFILL_MS + 10;
+export const MAX_BOARD_PENDING_BYTES = 1024 * 1024;
+
+interface LocalEdit {
+  description: string;
+}
+
+interface QueuedUpdate {
+  edit: LocalEdit;
+  bytes: Uint8Array;
+}
 
 export interface BoardOptions {
   /** Sends one update to the room. */
-  send(update: string): void;
+  send(update: BoardUpdate): void;
   /** The board changed; `remote` when the change came from someone else. */
   changed(remote: boolean): void;
+  notice(message: string): void;
   /** Our name, stamped on items we add or tick. */
   name(): string;
 }
@@ -80,13 +88,14 @@ export class Board {
   /** The room lifetime this document belongs to (`joined.boardEpoch`), null before the first join. */
   private epoch: string | null = null;
   private online = false;
-  /** Every update we made in this epoch, merged down now and then. The server may have missed any of them. */
-  private log: Uint8Array[] = [];
-  /** Updates waiting to go out. */
-  private outbox: Uint8Array[] = [];
+  private queue: QueuedUpdate[] = [];
+  private queuedBytes = 0;
+  private batch: { count: number; message: BoardUpdate } | null = null;
+  private seq = 0;
+  private awaitingReply = false;
+  private retrying = false;
+  private blocked = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  /** A little under the server's limit, so the server never has to refuse us. */
-  private readonly bucket = new TokenBucket(BOARD_BURST - 2, BOARD_REFILL_MS + 10);
   private snapshot: BoardContent = { items: [], notes: "" };
   private readonly notesListeners = new Set<(change: NotesChange) => void>();
 
@@ -98,6 +107,10 @@ export class Board {
     return this.snapshot;
   }
 
+  get pending(): boolean {
+    return this.queue.length > 0 && (!this.online || this.retrying || this.blocked);
+  }
+
   // ---------------------------------------------------------------------------
   // Sync
 
@@ -106,43 +119,90 @@ export class Board {
    * seen: its board replaces ours. The same epoch means we're back after a drop: merge both ways.
    */
   joined(board: string, epoch: string): boolean {
-    const state = fromBase64(board);
+    this.clearTimer();
+    this.awaitingReply = false;
+    this.retrying = false;
     const reset = epoch !== this.epoch;
     if (reset) {
+      const lostEdits = this.epoch !== null && this.queue.length > 0;
       this.epoch = epoch;
       this.replaceDoc();
+      if (lostEdits) this.options.notice("The room restarted before your board changes were shared.");
     }
     this.online = true;
-    this.outbox = [];
-    if (state === null) return reset;
-    try {
-      Y.applyUpdate(this.doc, state, reset ? BASELINE : REMOTE);
-    } catch (err) {
-      console.warn("board: unreadable state from the server", err);
-      return reset;
-    }
-    const known = Y.encodeStateVectorFromUpdate(state);
-    this.outbox = this.log.map((u) => Y.diffUpdate(u, known)).filter(hasContent);
-    this.flush();
+    if (this.apply(board, reset ? BASELINE : REMOTE)) this.flush();
     return reset;
   }
 
   /** The socket dropped. Edits stay here and go out after the next `joined`. */
   offline(): void {
     this.online = false;
-    this.outbox = [];
+    this.awaitingReply = false;
     this.clearTimer();
+    if (this.pending) this.options.changed(false);
   }
 
   /** A friend's update, relayed by the server. */
   receive(update: string): void {
+    this.apply(update, REMOTE);
+  }
+
+  private apply(update: string, origin: typeof REMOTE | typeof BASELINE): boolean {
     const bytes = fromBase64(update);
-    if (bytes === null) return;
+    if (bytes === null) return false;
     try {
-      Y.applyUpdate(this.doc, bytes, REMOTE);
+      Y.applyUpdate(this.doc, bytes, origin);
+      return true;
     } catch (err) {
       console.warn("board: unreadable update", err);
+      return false;
     }
+  }
+
+  reply(reply: BoardReply): void {
+    if (!this.awaitingReply || this.batch?.message.seq !== reply.seq) return;
+    const before = this.pending;
+    this.awaitingReply = false;
+    if (reply.code === "board_slow_down") {
+      this.retrying = true;
+      this.clearTimer();
+      this.schedule(RETRY_MS);
+    } else {
+      const { count } = this.batch;
+      this.batch = null;
+      this.retrying = false;
+      if (reply.code === "ok") {
+        for (const { bytes } of this.queue.splice(0, count)) this.queuedBytes -= bytes.byteLength;
+      } else {
+        this.resync(reply.board, count, reply.message);
+      }
+      this.schedule(0);
+    }
+    if (before !== this.pending) this.options.changed(false);
+  }
+
+  private resync(board: string, refusedCount: number, message: string): void {
+    const previousQueue = this.queue;
+    const refused = new Set(previousQueue.slice(0, refusedCount).map(({ edit }) => edit));
+    const later = previousQueue.slice(refusedCount);
+    this.replaceDoc();
+    this.apply(board, BASELINE);
+    const known = Y.decodeStateVector(Y.encodeStateVector(this.doc));
+    // Later structs may depend on the missing clock range. Whole deletions of known data
+    // can still be applied independently, including after this tab gets a new client ID.
+    const discarded = new Set(refused);
+    for (const { edit, bytes } of later) {
+      if (!isKnownDeletion(bytes, known)) discarded.add(edit);
+    }
+    for (const { edit, bytes } of later) {
+      if (discarded.has(edit)) continue;
+      Y.applyUpdate(this.doc, bytes, BASELINE);
+      this.record(bytes, edit);
+    }
+    const changes = [...new Set([...discarded].map((edit) => edit.description))];
+    const others = changes.length - 1;
+    const extra = others > 0 ? ` and ${others} other board ${others === 1 ? "change" : "changes"}` : "";
+    this.options.notice(`Couldn't share ${changes[0]}${extra}. ${message}`);
   }
 
   close(): void {
@@ -162,54 +222,70 @@ export class Board {
   private replaceDoc(): void {
     this.doc.destroy();
     this.doc = new Y.Doc();
-    this.log = [];
+    this.queue = [];
+    this.queuedBytes = 0;
+    this.batch = null;
+    this.blocked = false;
     this.attach();
     this.refresh();
   }
 
   private attach(): void {
     const doc = this.doc;
-    doc.on("update", (update: Uint8Array, origin: unknown) => {
+    doc.on("update", (update: Uint8Array, origin: LocalEdit | symbol) => {
       if (doc !== this.doc) return;
-      const remote = origin === REMOTE;
-      if (!remote && origin !== BASELINE) this.record(update);
+      if (typeof origin === "object") this.record(update, origin);
       this.refresh();
-      this.options.changed(remote);
+      if (origin !== BASELINE) this.options.changed(origin === REMOTE);
     });
     this.notesText().observe((event) => {
       if (doc !== this.doc || event.transaction.origin !== REMOTE) return;
       // Observers run before the update event refreshes the snapshot, so it still holds the old text.
-      const change = { before: this.snapshot.notes, after: event.target.toString(), delta: event.delta as NotesDelta };
+      const change: NotesChange = { before: this.snapshot.notes, after: event.target.toString(), delta: event.delta };
       for (const fn of this.notesListeners) fn(change);
     });
   }
 
-  private record(update: Uint8Array): void {
-    this.log.push(update);
-    if (this.log.length >= LOG_COMPACT_AT) this.log = packed(this.log);
-    if (!this.online) return;
-    this.outbox.push(update);
+  private record(bytes: Uint8Array, edit: LocalEdit): void {
+    this.queue.push({ bytes, edit });
+    this.queuedBytes += bytes.byteLength;
+    this.schedule(BOARD_FLUSH_MS);
+  }
+
+  private schedule(delay: number): void {
+    if (!this.online || this.blocked || this.queue.length === 0 || this.awaitingReply) return;
     this.timer ??= setTimeout(() => {
       this.timer = null;
       this.flush();
-    }, BOARD_FLUSH_MS);
+    }, delay);
   }
 
   private flush(): void {
-    if (!this.online) return;
-    this.outbox = packed(this.outbox);
-    while (this.outbox.length > 0) {
-      if (!this.bucket.take()) {
-        this.timer ??= setTimeout(() => {
-          this.timer = null;
-          this.flush();
-        }, BOARD_REFILL_MS + 10);
+    const first = this.queue[0];
+    if (!this.online || this.awaitingReply || this.blocked || !first) return;
+    if (!this.batch) {
+      const parts: Uint8Array[] = [];
+      let size = 0;
+      for (const { bytes } of this.queue) {
+        if (size + bytes.byteLength > MAX_BOARD_UPDATE_BYTES) break;
+        size += bytes.byteLength;
+        parts.push(bytes);
+      }
+      let count = parts.length;
+      let bytes = count > 1 ? Y.mergeUpdates(parts) : first.bytes;
+      if (bytes.byteLength > MAX_BOARD_UPDATE_BYTES) {
+        bytes = first.bytes;
+        count = 1;
+      }
+      if (bytes.byteLength > MAX_BOARD_UPDATE_BYTES) {
+        this.blocked = true;
+        this.options.notice("Your board change is too large to share and is still on this tab.");
         return;
       }
-      const update = this.outbox.shift()!;
-      if (update.byteLength > MAX_BOARD_UPDATE_BYTES) console.warn("board: an update too big to send was kept on this tab");
-      else this.options.send(toBase64(update));
+      this.batch = { count, message: { t: "board", seq: ++this.seq, update: toBase64(bytes) } };
     }
+    this.awaitingReply = true;
+    this.options.send(this.batch.message);
   }
 
   private clearTimer(): void {
@@ -259,35 +335,39 @@ export class Board {
     const pos = between(list.at(-1)?.key, undefined);
     if (pos.length > MAX_BOARD_POSITION) return "order_too_long";
     const map = new Y.Map<unknown>();
-    const fields: Record<string, unknown> = { id: randomId(9), text, done: false, doneBy: null, by: this.who(), pos };
+    const fields = { id: randomId(9), text, done: false, doneBy: null, by: this.who(), pos };
     for (const [key, value] of Object.entries(fields)) map.set(key, value);
-    this.itemsArray().push([map]);
-    return null;
+    return this.edit(`adding “${text}”`, (write) => write(() => this.itemsArray().push([map])));
   }
 
   setItemText(id: string, raw: string): BoardRefusal | null {
     const text = oneLine(raw);
     if (text.length > MAX_ITEM_TEXT) return "item_too_long";
     const map = this.find(id);
-    if (map && map.get("text") !== text) map.set("text", text);
-    return null;
+    if (!map || map.get("text") === text) return null;
+    return this.edit(`editing “${map.get("text")}”`, (write) => write(() => map.set("text", text)));
   }
 
-  setDone(id: string, done: boolean): void {
+  setDone(id: string, done: boolean): BoardRefusal | null {
     const map = this.find(id);
-    if (!map) return;
-    this.doc.transact(() => {
+    if (!map) return null;
+    const action = done ? "ticking" : "unticking";
+    return this.edit(`${action} “${map.get("text")}”`, (write) => write(() => {
       map.set("done", done);
       map.set("doneBy", done ? this.who() : null);
-    });
+    }));
   }
 
-  remove(id: string): void {
+  remove(id: string): BoardRefusal | null {
     const array = this.itemsArray();
     const map = this.find(id);
+    if (!map) return null;
     for (let i = 0; i < array.length; i++) {
-      if (array.get(i) === map) return array.delete(i, 1);
+      if (array.get(i) === map) {
+        return this.edit(`removing “${map.get("text")}”`, (write) => write(() => array.delete(i, 1)));
+      }
     }
+    return null;
   }
 
   /** Moves one item by assigning it a key between its new neighbours. */
@@ -301,8 +381,7 @@ export class Board {
     const hi = to < from ? list[to]?.key : list[to + 1]?.key;
     const pos = between(lo, hi);
     if (pos.length > MAX_BOARD_POSITION) return "order_too_long";
-    moved.map.set("pos", pos);
-    return null;
+    return this.edit(`moving “${moved.item.text}”`, (write) => write(() => moved.map.set("pos", pos)));
   }
 
   /** Takes the textarea's whole new value and applies just what changed. */
@@ -320,18 +399,32 @@ export class Board {
     if (end > 0 && isLowSurrogate(current.charCodeAt(current.length - end))) end--;
     const removed = current.length - start - end;
     const inserted = next.slice(start, next.length - end);
-    for (let at = 0; at < removed; ) {
-      let size = Math.min(NOTES_DELETE_CHUNK, removed - at);
-      if (at + size < removed && isHighSurrogate(current.charCodeAt(start + at + size - 1))) size--;
-      text.delete(start, size);
-      at += size;
-    }
-    for (let at = 0; at < inserted.length; ) {
-      let size = Math.min(NOTES_CHUNK, inserted.length - at);
-      if (at + size < inserted.length && isHighSurrogate(inserted.charCodeAt(at + size - 1))) size--;
-      text.insert(start + at, inserted.slice(at, at + size));
-      at += size;
-    }
+    // Reserve room for the entire edit, including chunks shortened to keep surrogate pairs intact.
+    const chunks = Math.ceil(removed / (NOTES_DELETE_CHUNK - 1)) + Math.ceil(inserted.length / (NOTES_CHUNK - 1));
+    return this.edit("your notes edit", (write) => {
+      for (let at = 0; at < removed; ) {
+        let size = Math.min(NOTES_DELETE_CHUNK, removed - at);
+        if (at + size < removed && isHighSurrogate(current.charCodeAt(start + at + size - 1))) size--;
+        write(() => text.delete(start, size));
+        at += size;
+      }
+      for (let at = 0; at < inserted.length; ) {
+        let size = Math.min(NOTES_CHUNK, inserted.length - at);
+        if (at + size < inserted.length && isHighSurrogate(inserted.charCodeAt(at + size - 1))) size--;
+        write(() => text.insert(start + at, inserted.slice(at, at + size)));
+        at += size;
+      }
+    }, chunks * MAX_BOARD_UPDATE_BYTES);
+  }
+
+  private edit(
+    description: string,
+    apply: (write: (change: () => void) => void) => void,
+    budget = MAX_BOARD_UPDATE_BYTES,
+  ): BoardRefusal | null {
+    if (this.blocked || this.queuedBytes + budget > MAX_BOARD_PENDING_BYTES) return "sync_pending";
+    const edit = { description };
+    apply((change) => this.doc.transact(change, edit));
     return null;
   }
 
@@ -409,31 +502,13 @@ function between(lower: string | undefined, upper: string | undefined): string {
   }
 }
 
-/** Groups updates into as few as fit under the wire limit each. */
-function packed(updates: Uint8Array[]): Uint8Array[] {
-  const out: Uint8Array[] = [];
-  let group: Uint8Array[] = [];
-  let size = 0;
-  const close = () => {
-    if (group.length === 0) return;
-    const merged = group.length === 1 ? group[0]! : Y.mergeUpdates(group);
-    if (merged.byteLength <= MAX_BOARD_UPDATE_BYTES) out.push(merged);
-    else out.push(...group);
-    group = [];
-    size = 0;
-  };
-  for (const u of updates) {
-    if (size + u.byteLength > MAX_BOARD_UPDATE_BYTES - 256) close();
-    group.push(u);
-    size += u.byteLength;
-  }
-  close();
-  return out;
-}
-
-function hasContent(update: Uint8Array): boolean {
+function isKnownDeletion(update: Uint8Array, known: Map<number, number>): boolean {
   const { structs, ds } = Y.decodeUpdate(update);
-  return structs.length > 0 || ds.clients.size > 0;
+  if (structs.length > 0) return false;
+  for (const [client, ranges] of ds.clients) {
+    if (ranges.some(({ clock, len }) => clock + len > (known.get(client) ?? 0))) return false;
+  }
+  return true;
 }
 
 function oneLine(text: string): string {

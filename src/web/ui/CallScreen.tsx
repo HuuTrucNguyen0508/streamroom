@@ -442,7 +442,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           {view.phase === "reconnecting" ? "Connection lost. Reconnecting to the room." : "Connecting to the room."}
         </div>
       )}
-      {shownNotice && (
+      {shownNotice && (!boardOpen || shownNotice.text !== view.board.notice) && (
         <div class="banner banner-error" data-testid="banner">
           {shownNotice.text}
           <button class="btn btn-ghost btn-sm" onClick={() => { setError(null); call.clearNotice(); }}>

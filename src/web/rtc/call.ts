@@ -2,7 +2,6 @@
 // the UI subscribes to `view` snapshots and calls the action methods.
 
 import {
-  BOARD_ERRORS,
   MAX_FILE_BYTES,
   RESUME_GRACE_MS,
   cleanName,
@@ -103,6 +102,8 @@ export interface CallView {
 export interface BoardView extends BoardContent {
   /** A friend changed the board while it was out of sight. */
   unseen: boolean;
+  pending: boolean;
+  notice: string | null;
 }
 
 export interface ShareStrainView {
@@ -285,8 +286,13 @@ export class Call {
   });
   /** The shared checklist and notes. The UI edits it directly; changes come back through the view. */
   readonly board = new Board({
-    send: (update) => this.sig.send({ t: "board", update }),
+    send: (message) => this.sig.send(message),
     name: () => this.name,
+    notice: (message) => {
+      this.notice = message;
+      this.boardNoticeSeq = this.noticeSeq;
+      this.emit();
+    },
     changed: (remote) => {
       if (remote && (!this.boardOpen || globalThis.document?.hidden)) this.boardUnseen = true;
       this.emit();
@@ -294,6 +300,7 @@ export class Call {
   });
   private boardOpen = false;
   private boardUnseen = false;
+  private boardNoticeSeq = -1;
   /** Pointers and pen strokes over shared screens. Changes reach `draw.subscribe`, not the view. */
   readonly draw = new Draw(() => this.selfId);
   /** Our own share's marks, drawn on our real desktop by Streamroom Glass when it's turned on. */
@@ -384,7 +391,12 @@ export class Call {
       unread: this.unread,
       ownIds: this.ownIds,
       transfers: this.transfers.view(),
-      board: { ...this.board.content, unseen: this.boardUnseen },
+      board: {
+        ...this.board.content,
+        unseen: this.boardUnseen,
+        pending: this.board.pending,
+        notice: this.boardNoticeSeq === this.noticeSeq ? this.notice : null,
+      },
       members: [...this.remotes.values()].map((r) => ({
         id: r.info.id,
         name: r.info.name,
@@ -655,10 +667,12 @@ export class Call {
       case "board":
         this.board.receive(msg.update);
         return;
+      case "board-reply":
+        this.board.reply(msg);
+        return;
       case "error": {
-        const boardError = (BOARD_ERRORS as readonly string[]).includes(msg.code);
-        // not_host answers a lock request, and board errors a board update: never a chat message.
-        if (msg.code !== "not_host" && !boardError && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
+        // not_host answers a lock request.
+        if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
           // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
           // the old page), so drop the token and don't let the lobby promise a held seat. The server
