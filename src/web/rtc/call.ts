@@ -2,6 +2,7 @@
 // the UI subscribes to `view` snapshots and calls the action methods.
 
 import {
+  BOARD_ERRORS,
   MAX_FILE_BYTES,
   RESUME_GRACE_MS,
   cleanName,
@@ -34,6 +35,8 @@ import { PREVIEW_FETCH_BYTES, previewKind } from "./files.ts";
 import { FileTransfers, downloadKey, type TransfersView } from "./transfers.ts";
 import { DRAW_LABEL, Draw } from "./draw.ts";
 import { Glass } from "./glass.ts";
+import { TokenBucket } from "./bucket.ts";
+import { Board, type BoardContent } from "./board.ts";
 
 /** "gone": the room no longer exists (expired, deleted by its host, or lost in a server restart). */
 export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone";
@@ -94,6 +97,12 @@ export interface CallView {
   /** Every member id this tab has had in the room, so entries from before a reconnect stay "yours". */
   ownIds: ReadonlySet<MemberId>;
   transfers: TransfersView;
+  board: BoardView;
+}
+
+export interface BoardView extends BoardContent {
+  /** A friend changed the board while it was out of sight. */
+  unseen: boolean;
 }
 
 export interface ShareStrainView {
@@ -274,6 +283,17 @@ export class Call {
     maxMessageSize: (member) => this.remotes.get(member)?.link?.maxMessageSize ?? 0,
     changed: () => this.emit(),
   });
+  /** The shared checklist and notes. The UI edits it directly; changes come back through the view. */
+  readonly board = new Board({
+    send: (update) => this.sig.send({ t: "board", update }),
+    name: () => this.name,
+    changed: (remote) => {
+      if (remote && (!this.boardOpen || globalThis.document?.hidden)) this.boardUnseen = true;
+      this.emit();
+    },
+  });
+  private boardOpen = false;
+  private boardUnseen = false;
   /** Pointers and pen strokes over shared screens. Changes reach `draw.subscribe`, not the view. */
   readonly draw = new Draw(() => this.selfId);
   /** Our own share's marks, drawn on our real desktop by Streamroom Glass when it's turned on. */
@@ -298,6 +318,7 @@ export class Call {
       drop: () => {
         if (this.phase === "in-call") this.setPhase("reconnecting");
         this.online = false;
+        this.board.offline();
         if (++this.drops >= DROPS_BEFORE_PROBE) void this.probeRoom();
       },
     });
@@ -363,6 +384,7 @@ export class Call {
       unread: this.unread,
       ownIds: this.ownIds,
       transfers: this.transfers.view(),
+      board: { ...this.board.content, unseen: this.boardUnseen },
       members: [...this.remotes.values()].map((r) => ({
         id: r.info.id,
         name: r.info.name,
@@ -409,6 +431,7 @@ export class Call {
     for (const id of [...this.remotes.keys()]) this.dropRemote(id);
     this.transfers.close();
     this.draw.close();
+    this.board.close();
     this.stopShare();
     this.setVoice(null);
     this.audio.close();
@@ -539,6 +562,8 @@ export class Call {
         this.chat = this.keepDownloads(history);
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
+        // Older servers have no board: it stays empty, and edits stay on this tab.
+        if (typeof msg.board === "string" && typeof msg.boardEpoch === "string") this.board.joined(msg.board, msg.boardEpoch);
         this.phase = "in-call";
         if (rejoining && arrived > 0 && !seen) this.chatCue();
         this.emit();
@@ -627,9 +652,13 @@ export class Call {
         this.emit();
         return;
       }
+      case "board":
+        this.board.receive(msg.update);
+        return;
       case "error": {
-        // not_host answers a lock request, never a chat message.
-        if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
+        const boardError = (BOARD_ERRORS as readonly string[]).includes(msg.code);
+        // not_host answers a lock request, and board errors a board update: never a chat message.
+        if (msg.code !== "not_host" && !boardError && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
           // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
           // the old page), so drop the token and don't let the lobby promise a held seat. The server
@@ -1337,6 +1366,12 @@ export class Call {
     this.emit();
   }
 
+  setBoardOpen(open: boolean): void {
+    this.boardOpen = open;
+    if (open) this.boardUnseen = false;
+    this.emit();
+  }
+
   /** False when the message wasn't sent; the composer keeps it. */
   sendChat(text: string): Promise<boolean> {
     const body = parseChatBody({ kind: "text", text });
@@ -1631,30 +1666,6 @@ function saveVolumes(name: string, v: Volumes): void {
 
 function savedAudioSource(): string {
   try { return localStorage.getItem("streamroom:share-audio") || "browser"; } catch { return "browser"; }
-}
-
-class TokenBucket {
-  private tokens: number;
-  private refilledAt = Date.now();
-
-  constructor(
-    private readonly burst: number,
-    private readonly refillMs: number,
-  ) {
-    this.tokens = burst;
-  }
-
-  take(): boolean {
-    const now = Date.now();
-    const refill = Math.floor((now - this.refilledAt) / this.refillMs);
-    if (refill > 0) {
-      this.tokens = Math.min(this.burst, this.tokens + refill);
-      this.refilledAt = this.tokens === this.burst ? now : this.refilledAt + refill * this.refillMs;
-    }
-    if (this.tokens < 1) return false;
-    this.tokens--;
-    return true;
-  }
 }
 
 /** The server is trusted, but a file name is shown and saved under, so check it again here. */

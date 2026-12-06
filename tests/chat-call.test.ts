@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Call, retainFileCards, savedVolumes } from "../src/web/rtc/call.ts";
 import type { ChatEntry, ClientMessage, FileId, FileMeta, MemberId, RoomId } from "../src/shared/protocol.ts";
 import type { SignalingEvents } from "../src/web/rtc/signaling.ts";
+import * as Y from "yjs";
+import { fromBase64, toBase64 } from "../src/shared/board.ts";
 const signal = vi.hoisted(() => ({ events: null as SignalingEvents | null, sent: [] as ClientMessage[] }));
 vi.mock("../src/web/rtc/signaling.ts", () => ({ Signaling: class {
   open = true;
@@ -1743,5 +1745,54 @@ describe("links that outlive a signaling drop", () => {
     signal.sent = [];
     await vi.advanceTimersByTimeAsync(120_000);
     expect(signal.sent).toEqual([]);
+  });
+});
+
+describe("board", () => {
+  const friendUpdate = (text: string) => {
+    const doc = new Y.Doc();
+    doc.getText("notes").insert(0, text);
+    return toBase64(Y.encodeStateAsUpdate(doc));
+  };
+
+  it("shows a friend's change and marks it unseen only while the board is closed", () => {
+    const call = setup();
+    signal.events!.message({ t: "board", update: friendUpdate("from a friend") });
+    expect(call.view.board.notes).toBe("from a friend");
+    expect(call.view.board.unseen).toBe(true);
+    call.setBoardOpen(true);
+    expect(call.view.board.unseen).toBe(false);
+    signal.events!.message({ t: "board", update: friendUpdate("more") });
+    expect(call.view.board.unseen).toBe(false);
+  });
+
+  it("sends local edits after a short batch, and holds them while offline until the rejoin", () => {
+    vi.useFakeTimers();
+    const call = setup();
+    call.board.addItem("Bring snacks");
+    expect(signal.sent.filter((m) => m.t === "board")).toHaveLength(0);
+    vi.advanceTimersByTime(100);
+    expect(signal.sent.filter((m) => m.t === "board")).toHaveLength(1);
+    expect(call.view.board.items.map((i) => [i.text, i.by])).toEqual([["Bring snacks", ""]]);
+    signal.sent = [];
+    signal.events!.drop();
+    call.board.addItem("Offline item");
+    vi.advanceTimersByTime(1000);
+    expect(signal.sent.filter((m) => m.t === "board")).toHaveLength(0);
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", room: { hostId: member, locked: false, members: [] } });
+    const resent = signal.sent.filter((m) => m.t === "board");
+    expect(resent.length).toBeGreaterThan(0);
+    const server = new Y.Doc();
+    for (const m of resent) if (m.t === "board") Y.applyUpdate(server, fromBase64(m.update)!);
+    expect(server.getArray("items").length).toBe(2);
+  });
+
+  it("shows a refused board update without failing a chat message on its way", async () => {
+    const call = setup();
+    const pending = call.sendChat("still sending");
+    signal.events!.message({ t: "error", code: "board_full", message: "The board is full." });
+    expect(call.view.notice).toBe("The board is full.");
+    signal.events!.message({ t: "chat", entry: { seq: 1, from: member, name: "Sender", at: 1, body: { kind: "text", text: "still sending" } } });
+    expect(await pending).toBe(true);
   });
 });
