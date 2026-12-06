@@ -14,7 +14,9 @@ export type DrawMessage =
   | { t: "line"; s: MemberId; x: number; y: number }
   | { t: "up"; s: MemberId }
   | { t: "leave"; s: MemberId }
-  | { t: "clear"; s: MemberId };
+  | { t: "clear"; s: MemberId }
+  /** "Look here": a pulse at one spot, from a click on the picture while the pen isn't picked up. */
+  | { t: "ping"; s: MemberId; x: number; y: number };
 
 /** A finished stroke stays fully visible this long, then fades out over STROKE_FADE_MS. */
 export const STROKE_HOLD_MS = 2500;
@@ -24,6 +26,11 @@ export const POINTER_IDLE_MS = 5000;
 /** An open stroke with no new point for this long counts as finished (its "up" was lost). */
 export const STROKE_STALL_MS = 10_000;
 export const MAX_STROKE_POINTS = 4000;
+/** A ping pulses this long, fading over its last PING_FADE_MS. */
+export const PING_MS = 3000;
+export const PING_FADE_MS = 600;
+/** Live pings per author on one share; a new one past this pushes out the oldest. */
+export const MAX_PINGS = 3;
 export const MAX_STROKES = 64;
 /** Rooms hold at most 10 members; anything past this is junk from a misbehaving peer. */
 const MAX_SHARES = 16;
@@ -49,7 +56,8 @@ export function parseDraw(data: unknown): DrawMessage | null {
   switch (m.t) {
     case "move":
     case "down":
-    case "line": {
+    case "line":
+    case "ping": {
       if (typeof m.x !== "number" || typeof m.y !== "number" || !Number.isFinite(m.x) || !Number.isFinite(m.y)) return null;
       return { t: m.t, s, x: clamp01(m.x), y: clamp01(m.y) };
     }
@@ -76,12 +84,15 @@ interface Stroke {
 interface Marks {
   pointer: { x: number; y: number; at: number } | null;
   strokes: Stroke[];
+  pings: { x: number; y: number; at: number }[];
 }
 
 export interface VisibleMarks {
   author: MemberId;
   pointer: { x: number; y: number } | null;
   strokes: { points: readonly number[]; alpha: number }[];
+  /** `age` is how long ago the ping arrived, in ms. */
+  pings: { x: number; y: number; age: number }[];
 }
 
 /** Who drew what on which share. Times come from the caller, so tests can drive the clock. */
@@ -95,7 +106,7 @@ export class DrawBoard {
       this.shares.set(msg.s, (byAuthor = new Map()));
     }
     let marks = byAuthor.get(author);
-    if (!marks) byAuthor.set(author, (marks = { pointer: null, strokes: [] }));
+    if (!marks) byAuthor.set(author, (marks = { pointer: null, strokes: [], pings: [] }));
     const open = marks.strokes.at(-1)?.endedAt === null ? marks.strokes.at(-1)! : null;
     switch (msg.t) {
       case "move":
@@ -128,6 +139,10 @@ export class DrawBoard {
       case "clear":
         marks.strokes = [];
         return;
+      case "ping":
+        marks.pings.push({ x: msg.x, y: msg.y, at: now });
+        if (marks.pings.length > MAX_PINGS) marks.pings.shift();
+        return;
     }
   }
 
@@ -158,11 +173,13 @@ export class DrawBoard {
         strokes.push({ points: stroke.points, alpha });
         return true;
       });
-      if (!marks.pointer && marks.strokes.length === 0) {
+      marks.pings = marks.pings.filter((ping) => now - ping.at < PING_MS);
+      if (!marks.pointer && marks.strokes.length === 0 && marks.pings.length === 0) {
         byAuthor.delete(author);
         continue;
       }
-      out.push({ author, pointer: marks.pointer && { x: marks.pointer.x, y: marks.pointer.y }, strokes });
+      const pings = marks.pings.map((ping) => ({ x: ping.x, y: ping.y, age: now - ping.at }));
+      out.push({ author, pointer: marks.pointer && { x: marks.pointer.x, y: marks.pointer.y }, strokes, pings });
     }
     if (byAuthor.size === 0) this.shares.delete(share);
     return out;
@@ -209,8 +226,7 @@ export class Draw {
   readonly board = new DrawBoard();
   private readonly channels = new Map<MemberId, Channel>();
   private readonly listeners = new Set<() => void>();
-  /** Told about every accepted message and every forget, synchronously, even in a hidden tab. */
-  onEvent: ((event: DrawEvent) => void) | null = null;
+  private readonly eventListeners = new Set<(event: DrawEvent) => void>();
 
   constructor(
     private readonly selfId: () => MemberId | null,
@@ -228,7 +244,7 @@ export class Draw {
       const msg = parseDraw(ev.data);
       if (!msg) return;
       this.board.apply(member, msg, this.now());
-      this.onEvent?.({ k: "mark", author: member, msg });
+      this.event({ k: "mark", author: member, msg });
       this.changed();
     };
     dc.onclose = () => {
@@ -244,7 +260,7 @@ export class Draw {
     }
     this.channels.delete(member);
     this.board.forget(member);
-    this.onEvent?.({ k: "forget", member });
+    this.event({ k: "forget", member });
     this.changed();
   }
 
@@ -253,7 +269,7 @@ export class Draw {
     const self = this.selfId();
     if (self === null) return;
     this.board.apply(self, msg, this.now());
-    this.onEvent?.({ k: "mark", author: self, msg });
+    this.event({ k: "mark", author: self, msg });
     this.changed();
     const data = encodeDraw(msg);
     for (const dc of this.channels.values()) {
@@ -272,6 +288,16 @@ export class Draw {
     return () => this.listeners.delete(fn);
   }
 
+  /** Told about every accepted message and every forget, synchronously, even in a hidden tab. */
+  onEvent(fn: (event: DrawEvent) => void): () => void {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
+  }
+
+  private event(event: DrawEvent): void {
+    for (const fn of this.eventListeners) fn(event);
+  }
+
   close(): void {
     for (const member of [...this.channels.keys()]) {
       const dc = this.channels.get(member)!;
@@ -279,7 +305,7 @@ export class Draw {
       dc.close();
     }
     this.board.clearAll();
-    this.onEvent?.({ k: "clear" });
+    this.event({ k: "clear" });
     this.changed();
   }
 

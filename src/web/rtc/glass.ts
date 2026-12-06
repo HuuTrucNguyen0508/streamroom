@@ -6,13 +6,16 @@
 // WebSocket events aren't throttled the way timers and animation frames are.
 
 import type { MemberId } from "../../shared/protocol.ts";
-import { colorFor, type Draw, type DrawEvent } from "./draw.ts";
+import { colorFor, type Draw, type DrawEvent, type DrawMessage } from "./draw.ts";
 
 export const GLASS_PORT = 47291;
 export const GLASS_VERSION = 1;
 /** The close code Streamroom Glass sends a tab whose place another tab took. */
 const REPLACED = 4001;
 const STORAGE_KEY = "streamroom:glass";
+/** A ping reaches the desktop as a ring this many screen pixels across, drawn as a stroke. */
+const PING_RING_PX = 56;
+const PING_RING_STEPS = 20;
 /** Pointer moves are dropped behind this much unsent data; past the hard limit the link restarts. */
 const MOVE_BUFFER_LIMIT = 256 * 1024;
 const HARD_BUFFER_LIMIT = 1024 * 1024;
@@ -76,7 +79,7 @@ export class Glass {
   constructor(private readonly deps: GlassDeps) {
     this.enabled = readEnabled(this.storage());
     this.current = this.enabled ? { k: "idle" } : { k: "off" };
-    deps.draw.onEvent = (event) => this.forward(event);
+    deps.draw.onEvent((event) => this.forward(event));
   }
 
   get state(): GlassState {
@@ -141,20 +144,27 @@ export class Glass {
     const share = this.share;
     if (!share || !this.ready) return;
     switch (event.k) {
-      case "mark":
-        if (event.msg.s !== share.me) return;
-        this.send(
-          {
-            t: "mark",
-            gen: share.gen,
-            a: event.author,
-            name: this.deps.names().get(event.author) ?? "",
-            color: colorFor(event.author),
-            m: "x" in event.msg ? { t: event.msg.t, x: event.msg.x, y: event.msg.y } : { t: event.msg.t },
-          },
-          event.msg.t === "move",
-        );
+      case "mark": {
+        const { msg, author } = event;
+        if (msg.s !== share.me) return;
+        const name = this.deps.names().get(author) ?? "";
+        const color = colorFor(author);
+        const mark = (m: Exclude<DrawMessage, { t: "ping" }>) =>
+          this.send({ t: "mark", gen: share.gen, a: author, name, color, m: "x" in m ? { t: m.t, x: m.x, y: m.y } : { t: m.t } }, m.t === "move");
+        if (msg.t !== "ping") return mark(msg);
+        // Streamroom Glass knows strokes and pointers, not pings: draw a ring that fades like a
+        // stroke, and leave the author's named pointer in the middle of it.
+        const rx = PING_RING_PX / 2 / share.w;
+        const ry = PING_RING_PX / 2 / share.h;
+        const clamp = (v: number) => Math.min(1, Math.max(0, v));
+        for (let i = 0; i <= PING_RING_STEPS; i++) {
+          const a = (i / PING_RING_STEPS) * 2 * Math.PI;
+          mark({ t: i === 0 ? "down" : "line", s: msg.s, x: clamp(msg.x + rx * Math.cos(a)), y: clamp(msg.y + ry * Math.sin(a)) });
+        }
+        mark({ t: "up", s: msg.s });
+        mark({ t: "move", s: msg.s, x: msg.x, y: msg.y });
         return;
+      }
       case "forget":
         this.send({ t: "forget", a: event.member });
         return;

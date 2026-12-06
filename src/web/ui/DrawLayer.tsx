@@ -1,11 +1,15 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { MemberId } from "../../shared/protocol.ts";
-import { colorFor, contentRect, type Draw } from "../rtc/draw.ts";
+import { PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type VisibleMarks } from "../rtc/draw.ts";
 
 /** Pointer moves go out at most this often; pen points go out as they come. */
 const MOVE_EVERY_MS = 33;
 /** Pen points closer than this (fraction of the picture) to the last one are skipped. */
 const MIN_STEP = 0.0015;
+/** Clicks closer together than this make one ping, so a double-click doesn't stack two. */
+const PING_EVERY_MS = 400;
+/** A ping's ring grows to full size over this long. */
+const PING_GROW_MS = 450;
 
 interface Props {
   draw: Draw;
@@ -17,14 +21,18 @@ interface Props {
   /** Our pointer and pen go out only while this is on; everyone else's marks always show. */
   active: boolean;
   onExit(): void;
+  /** We pinged this share, by clicking the picture with the pen put down. */
+  onPing(): void;
 }
 
-export function DrawLayer({ draw, share, selfId, video, names, active, onExit }: Props) {
+export function DrawLayer({ draw, share, selfId, video, names, active, onExit, onPing }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const namesRef = useRef(names);
   namesRef.current = names;
   const selfRef = useRef(selfId);
   selfRef.current = selfId;
+  const onPingRef = useRef(onPing);
+  onPingRef.current = onPing;
 
   // Paint whenever the board changes, and keep painting while anything is still fading.
   useEffect(() => {
@@ -45,16 +53,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit }:
       ctx.clearRect(0, 0, w, h);
       const v = video.current;
       const rect = contentRect(w, h, v?.videoWidth ?? 0, v?.videoHeight ?? 0);
-      const at = (x: number, y: number) => [rect.x + x * rect.w, rect.y + y * rect.h] as const;
-      for (const m of marks) {
-        const color = colorFor(m.author);
-        for (const stroke of m.strokes) paintStroke(ctx, stroke.points, stroke.alpha, color, dpr, at);
-        // Our own pointer is the real mouse cursor.
-        if (m.pointer && m.author !== selfRef.current) {
-          const [px, py] = at(m.pointer.x, m.pointer.y);
-          paintPointer(ctx, px, py, color, namesRef.current.get(m.author) ?? "", dpr);
-        }
-      }
+      paintMarks(ctx, marks, (x, y) => [rect.x + x * rect.w, rect.y + y * rect.h], dpr, namesRef.current, selfRef.current);
       if (marks.length > 0) frame = requestAnimationFrame(paint);
     };
     const wake = () => {
@@ -84,17 +83,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit }:
     let lastMoveAt = 0;
     let pendingMove: ReturnType<typeof setTimeout> | null = null;
 
-    /** The pointer as a fraction of the picture, or null over the letterbox bars. */
-    const locate = (ev: PointerEvent, clampToPicture: boolean) => {
-      const box = canvas.getBoundingClientRect();
-      const v = video.current;
-      const rect = contentRect(box.width, box.height, v?.videoWidth ?? 0, v?.videoHeight ?? 0);
-      if (rect.w <= 0 || rect.h <= 0) return null;
-      const x = (ev.clientX - box.left - rect.x) / rect.w;
-      const y = (ev.clientY - box.top - rect.y) / rect.h;
-      if (!clampToPicture && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
-      return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
-    };
+    const locate = (ev: PointerEvent, clampToPicture: boolean) => locateOn(canvas, video.current, ev, clampToPicture);
     const cancelMove = () => {
       if (pendingMove) clearTimeout(pendingMove);
       pendingMove = null;
@@ -177,7 +166,68 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit }:
     };
   }, [draw, share, video, active, onExit]);
 
+  // With the pen put down, a click on the picture pings that spot for everyone.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const frame = canvas?.parentElement;
+    if (!canvas || !frame || active) return;
+    let lastAt = -Infinity;
+    const onClick = (ev: MouseEvent) => {
+      // The picture only: not the caption, its buttons, or a note over the share.
+      if (ev.button !== 0 || !(ev.target instanceof HTMLVideoElement || ev.target === canvas)) return;
+      const p = locateOn(canvas, video.current, ev, false);
+      const now = performance.now();
+      if (!p || now - lastAt < PING_EVERY_MS) return;
+      lastAt = now;
+      draw.send({ t: "ping", s: share, ...p });
+      onPingRef.current();
+    };
+    frame.addEventListener("click", onClick);
+    return () => frame.removeEventListener("click", onClick);
+  }, [draw, share, video, active]);
+
   return <canvas ref={canvasRef} class={active ? "draw-layer is-active" : "draw-layer"} data-testid="draw-layer" aria-hidden="true" />;
+}
+
+/** The pointer as a fraction of the picture, or null over the letterbox bars. */
+function locateOn(canvas: HTMLCanvasElement, v: HTMLVideoElement | null, ev: MouseEvent, clampToPicture: boolean): { x: number; y: number } | null {
+  const box = canvas.getBoundingClientRect();
+  const rect = contentRect(box.width, box.height, v?.videoWidth ?? 0, v?.videoHeight ?? 0);
+  if (rect.w <= 0 || rect.h <= 0) return null;
+  const x = (ev.clientX - box.left - rect.x) / rect.w;
+  const y = (ev.clientY - box.top - rect.y) / rect.h;
+  if (!clampToPicture && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
+  return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+}
+
+const still = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/**
+ * Everyone's marks on one share. `at` turns picture fractions into canvas pixels, and `scale` is
+ * canvas pixels per CSS pixel. Our own pointer is left out: on screen it's the real mouse cursor.
+ */
+export function paintMarks(
+  ctx: CanvasRenderingContext2D,
+  marks: readonly VisibleMarks[],
+  at: (x: number, y: number) => readonly [number, number],
+  scale: number,
+  names: ReadonlyMap<MemberId, string>,
+  selfId: MemberId | null,
+): void {
+  const reduce = still();
+  for (const m of marks) {
+    const color = colorFor(m.author);
+    const name = names.get(m.author) ?? "";
+    for (const stroke of m.strokes) paintStroke(ctx, stroke.points, stroke.alpha, color, scale, at);
+    for (const ping of m.pings) {
+      const [px, py] = at(ping.x, ping.y);
+      paintPing(ctx, px, py, ping.age, color, name, scale, reduce);
+    }
+    if (m.pointer && m.author !== selfId) {
+      const [px, py] = at(m.pointer.x, m.pointer.y);
+      paintPointer(ctx, px, py, color, name, scale);
+    }
+  }
 }
 
 function paintStroke(
@@ -231,16 +281,61 @@ function paintPointer(ctx: CanvasRenderingContext2D, x: number, y: number, color
   ctx.lineJoin = "round";
   ctx.fill();
   ctx.stroke();
-  if (name) {
-    ctx.font = '600 12px "Bricolage Grotesque Variable", system-ui, sans-serif';
-    const tw = ctx.measureText(name).width;
-    ctx.fillStyle = color;
+  if (name) paintName(ctx, name, color, 14, 16);
+  ctx.restore();
+}
+
+/** A name pill with its top-left corner at (x, y), in CSS pixels. */
+function paintName(ctx: CanvasRenderingContext2D, name: string, color: string, x: number, y: number): void {
+  ctx.font = '600 12px "Bricolage Grotesque Variable", system-ui, sans-serif';
+  const tw = ctx.measureText(name).width;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.roundRect(x, y, tw + 14, 20, 10);
+  ctx.fill();
+  ctx.fillStyle = "#15132a";
+  ctx.textBaseline = "middle";
+  ctx.fillText(name, x + 7, y + 10.5);
+}
+
+/**
+ * A ping: a ring that springs open around a dot, with a fainter echo rolling outward, then the
+ * whole mark fades. Under reduced motion the ring is drawn at full size from the start, with no echo.
+ */
+function paintPing(ctx: CanvasRenderingContext2D, x: number, y: number, age: number, color: string, name: string, scale: number, reduce: boolean): void {
+  const t = Math.min(1, age / PING_GROW_MS);
+  const grow = reduce ? 1 : 1 - (1 - t) ** 3;
+  const alpha = Math.max(0, Math.min(1, (PING_MS - age) / PING_FADE_MS));
+  const r = 6 + 12 * grow;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  ctx.globalAlpha = alpha;
+  const ring = (radius: number, width: number) => {
     ctx.beginPath();
-    ctx.roundRect(14, 16, tw + 14, 20, 10);
-    ctx.fill();
-    ctx.fillStyle = "#15132a";
-    ctx.textBaseline = "middle";
-    ctx.fillText(name, 21, 26.5);
+    ctx.arc(0, 0, radius, 0, 2 * Math.PI);
+    // A dark edge keeps light colors readable on bright screens, as with strokes.
+    ctx.strokeStyle = "rgb(10 9 20 / 0.55)";
+    ctx.lineWidth = width + 2.5;
+    ctx.stroke();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  };
+  if (!reduce && age < PING_GROW_MS * 2) {
+    const echo = age / (PING_GROW_MS * 2);
+    ctx.globalAlpha = alpha * (1 - echo) * 0.7;
+    ring(r + 22 * echo, 2);
+    ctx.globalAlpha = alpha;
   }
+  ring(r, 3.5);
+  ctx.beginPath();
+  ctx.arc(0, 0, 3.5, 0, 2 * Math.PI);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = "rgb(10 9 20 / 0.85)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  if (name) paintName(ctx, name, color, 24, -10);
   ctx.restore();
 }

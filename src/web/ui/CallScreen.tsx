@@ -6,10 +6,11 @@ import { glassCommand, type Glass, type GlassState } from "../rtc/glass.ts";
 import { canPickSpeaker, listMics, listSpeakers, replayerName } from "../rtc/media.ts";
 import { PRESETS } from "../rtc/presets.ts";
 import { ChatPanel, type Staged } from "./ChatPanel.tsx";
-import { DrawLayer } from "./DrawLayer.tsx";
+import { DrawLayer, paintMarks } from "./DrawLayer.tsx";
 import { initials, useLevel } from "./hooks.ts";
 import { downloading, latestNotice, leaveNote, strainNote } from "./notes.ts";
 import {
+  CameraIcon,
   ChatIcon,
   ChevronIcon,
   EraserIcon,
@@ -37,6 +38,8 @@ import { StatsPanel } from "./StatsPanel.tsx";
 let nextStagedKey = 1;
 /** A share back within this long after its friend's connection blipped is the same share. */
 const SHARE_RETURN_MS = 30_000;
+/** Snapshots wider than this are scaled down, which keeps most under the chat's picture-preview size. */
+const SNAPSHOT_MAX_WIDTH = 1920;
 
 interface Share {
   id: MemberId | "self";
@@ -195,6 +198,27 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     setStageId(next);
     prevKey.current = shareKey;
   }, [shareKey]);
+  // A friend's ping on a screen you aren't watching lights its tab and says who pinged it. It never
+  // moves your stage.
+  const pingSeen = useRef({ stageId: stage?.id, shares, selfId: view.selfId, members: view.members });
+  pingSeen.current = { stageId: stage?.id, shares, selfId: view.selfId, members: view.members };
+  useEffect(
+    () =>
+      call.draw.onEvent((e) => {
+        const { stageId: onStage, shares: live, selfId, members } = pingSeen.current;
+        if (e.k !== "mark" || e.msg.t !== "ping" || e.author === selfId) return;
+        const id: Share["id"] = e.msg.s === selfId ? "self" : e.msg.s;
+        const target = live.find((s) => s.id === id);
+        if (!target || id === onStage) return;
+        const who = members.find((m) => m.id === e.author)?.name ?? "A friend";
+        setUnseen((now) => (now.has(id) ? now : new Set([...now, id])));
+        setToast(`${who} pinged ${id === "self" ? "your screen" : `${target.name}'s screen`}`);
+      }),
+    [call],
+  );
+  const postSnapshot = (file: File) => {
+    if (call.shareFiles([file]).length === 0) setToast("Snapshot posted to chat");
+  };
   // A lamp only marks a share you haven't looked at, so it goes out on stage and when the share ends.
   useEffect(() => {
     setUnseen((now) => {
@@ -400,7 +424,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
       <main class="floor">
         {stage ? (
-          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={shownNotice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} draw={call.draw} glass={call.glass} view={view} />
+          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={shownNotice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} onSnapshot={postSnapshot} draw={call.draw} glass={call.glass} view={view} />
         ) : (
           <div class="empty-stage">
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
@@ -614,6 +638,8 @@ interface StageProps {
   notice: { text: string; key: string } | null;
   onPick: (id: Share["id"]) => void;
   onShareVolume: (id: MemberId, volume: number) => void;
+  /** A still of the share with everyone's marks, to post in the chat. */
+  onSnapshot: (file: File) => void;
   draw: Draw;
   glass: Glass;
   view: CallView;
@@ -621,7 +647,7 @@ interface StageProps {
 
 const canPopOut = typeof document !== "undefined" && document.pictureInPictureEnabled === true;
 
-function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, draw, glass, view }: StageProps) {
+function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, onSnapshot, draw, glass, view }: StageProps) {
   // Fullscreen takes the whole stage, so the screen tabs and the room's notes come along.
   const stageRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -681,6 +707,28 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, dr
   }, [share.id]);
   const owner = share.id === "self" ? view.selfId : share.id;
   const names = useMemo(() => new Map(view.members.map((m) => [m.id, m.name])), [view.members]);
+  const ping = useCallback(() => onPick(share.id), [onPick, share.id]);
+  const snapshot = async () => {
+    const video = videoRef.current;
+    if (!video || !owner || video.videoWidth === 0 || video.videoHeight === 0) return;
+    onPick(share.id);
+    const shrink = Math.min(1, SNAPSHOT_MAX_WIDTH / video.videoWidth);
+    const w = Math.round(video.videoWidth * shrink);
+    const h = Math.round(video.videoHeight * shrink);
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, w, h);
+    // Marks keep the size they have on a typical stage, whatever the picture's resolution.
+    paintMarks(ctx, draw.board.visible(owner, performance.now()), (x, y) => [x * w, y * h], Math.max(1, w / 1280), names, null);
+    const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/png"));
+    if (!blob) return;
+    const whose = share.id === "self" ? view.name : share.name;
+    const time = new Date().toTimeString().slice(0, 8).replaceAll(":", "-");
+    onSnapshot(new File([blob], `${whose}'s screen ${time}.png`, { type: "image/png" }));
+  };
   return (
     <section class="stage" ref={stageRef} aria-label={`${share.name === "You" ? "Your" : `${share.name}'s`} screen`}>
       {full && (toast || (freshNotice && freshNotice === notice?.text) || view.mutedTalking) && (
@@ -694,7 +742,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, dr
       <div class="stage-frame" data-testid="stage">
         {share.stream ? <Video stream={share.stream} videoRef={videoRef} /> : <p class="stage-wait">Connecting to {share.name}'s screen.</p>}
         {share.stream && owner && (
-          <DrawLayer draw={draw} share={owner} selfId={view.selfId} video={videoRef} names={names} active={drawing} onExit={stopDrawing} />
+          <DrawLayer draw={draw} share={owner} selfId={view.selfId} video={videoRef} names={names} active={drawing} onExit={stopDrawing} onPing={ping} />
         )}
         {share.id === "self" && share.stream && <GlassNote glass={glass} />}
         <div class="stage-caption">
@@ -707,9 +755,14 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, dr
               data-testid="draw-toggle"
               onClick={() => { if (!drawing) onPick(share.id); setDrawing(!drawing); }}
               aria-label={drawing ? "Stop drawing" : "Point and draw on this screen"}
-              title={drawing ? "Stop drawing (Esc)" : "Point and draw"}
+              title={drawing ? "Stop drawing (Esc)" : "Point and draw. Click the screen to ping a spot."}
             >
               <PenIcon width={16} height={16} />
+            </button>
+          )}
+          {share.stream && owner && (
+            <button class="btn btn-ghost btn-sm" data-testid="snapshot" onClick={() => void snapshot()} aria-label="Post a snapshot of this screen to the chat" title="Snapshot to chat">
+              <CameraIcon width={16} height={16} />
             </button>
           )}
           {share.id === "self" && share.stream && <GlassToggle glass={glass} />}

@@ -761,6 +761,11 @@ select.input {
   display: block;
 }
 
+/* With the pen put down, a click on the picture pings that spot for everyone. */
+.stage-frame:has(.draw-layer:not(.is-active)) .stage-video {
+  cursor: pointer;
+}
+
 .stage-wait {
   color: var(--dust);
 }
