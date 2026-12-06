@@ -168,7 +168,7 @@ test("friends share a live checklist and notes, and an emptied room starts a new
     "",
   ].join("\n");
   await ada.getByTestId("board-copy").click();
-  await expect(ada.locator(".board-said")).toHaveText("Copied the board as Markdown.");
+  await expect(ada.getByTestId("board-panel").locator("footer").getByText("Copied the board as Markdown.")).toBeVisible();
   expect(await ada.evaluate(() => navigator.clipboard.readText())).toBe(expected);
   const [download] = await Promise.all([ada.waitForEvent("download"), ada.getByTestId("board-download").click()]);
   expect(download.suggestedFilename()).toBe(`streamroom-board-${today()}.md`);
@@ -242,7 +242,7 @@ test("the mobile Board shows pending work and explains a refused notes edit", as
   await expect(notes(observer)).toHaveValue("Shared again");
 });
 
-test("a refused offline paste leaves the full shared note intact", async ({ browser, baseURL }) => {
+test("refused offline pastes leave the shared notes intact and keep both drafts", async ({ browser, baseURL }) => {
   const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
   const ada = await friend(browser, "Ada");
   const ben = await friend(browser, "Ben");
@@ -276,6 +276,25 @@ test("a refused offline paste leaves the full shared note intact", async ({ brow
   }
   await ada.getByText("Unshared notes draft").click();
   await expect(ada.getByRole("textbox", { name: "Unshared notes draft" })).toHaveValue(paste);
+
+  const secondPaste = "字".repeat(20_000);
+  const secondShared = `${original.slice(0, -1)}C`;
+  await hold(ada);
+  await expect(ada.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+  await notes(ada).fill(secondPaste);
+  await notes(ben).fill(secondShared);
+  await expect(notes(observer)).toHaveValue(secondShared);
+  await release(ada);
+  await expect(notes(ada)).toHaveValue(secondShared);
+
+  const drafts = panel.locator("details").filter({ hasText: "Unshared notes draft" });
+  await expect(drafts).toHaveCount(2);
+  await drafts.nth(1).locator("summary").click();
+  await expect(drafts.nth(0).getByRole("textbox")).toHaveValue(paste);
+  await expect(drafts.nth(1).getByRole("textbox")).toHaveValue(secondPaste);
+  await drafts.nth(0).getByRole("button", { name: "Dismiss draft" }).click();
+  await expect(drafts).toHaveCount(1);
+  await expect(drafts.getByRole("textbox")).toHaveValue(secondPaste);
 });
 
 test("focus follows the surviving rows when a peer removes the focused item", async ({ browser, baseURL }) => {

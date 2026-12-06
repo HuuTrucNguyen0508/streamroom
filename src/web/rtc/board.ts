@@ -79,6 +79,11 @@ interface QueuedUpdate {
   bytes: Uint8Array;
 }
 
+interface NotesDraft {
+  id: number;
+  text: string;
+}
+
 function batchKind(action: Action): "add" | "notes" | "grow-notes" | "checklist" {
   if (action.kind === "notes") return action.splice.inserted.length > action.splice.removed ? "grow-notes" : "notes";
   return action.kind === "add" ? "add" : "checklist";
@@ -112,7 +117,8 @@ export class Board {
   private savingTimer: ReturnType<typeof setTimeout> | null = null;
   private snapshot: BoardContent = { items: [], notes: "" };
   private readonly notesListeners = new Set<(change: NotesChange) => void>();
-  private draft: string | null = null;
+  private drafts: NotesDraft[] = [];
+  private draftId = 0;
 
   constructor(private readonly options: BoardOptions) {}
 
@@ -124,12 +130,12 @@ export class Board {
     return this.queue.length > 0 && (!this.online || this.retrying || this.saving);
   }
 
-  get refusedNotes(): string | null {
-    return this.draft;
+  get refusedNotes(): readonly NotesDraft[] {
+    return this.drafts;
   }
 
-  dismissRefusedNotes(): void {
-    this.draft = null;
+  dismissRefusedNotes(id: number): void {
+    this.drafts = this.drafts.filter((draft) => draft.id !== id);
     this.options.changed(false);
   }
 
@@ -142,7 +148,6 @@ export class Board {
     if (reset) {
       const lostEdits = this.epoch !== null && this.queue.length > 0;
       this.epoch = epoch;
-      this.draft = null;
       this.rebase(snapshot, true);
       if (lostEdits) this.options.notice("The room restarted before your board changes were shared.");
     } else if (snapshot.generation !== this.generation || (this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.code !== "ok")) {
@@ -268,7 +273,8 @@ export class Board {
   private keepDraft(action: Action): void {
     if (action.kind === "notes") {
       const { start, removed, inserted } = action.splice;
-      this.draft = action.base.slice(0, start) + inserted + action.base.slice(start + removed);
+      const text = action.base.slice(0, start) + inserted + action.base.slice(start + removed);
+      this.drafts = [...this.drafts, { id: ++this.draftId, text }];
     }
   }
 

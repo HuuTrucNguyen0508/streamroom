@@ -245,16 +245,16 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
               el.setSelectionRange(caret, caret);
             }}
           />
-          {refusedNotes !== null && (
-            <details class="board-said">
+          {refusedNotes.map(({ id, text }) => (
+            <details class="board-said" key={id}>
               <summary>Unshared notes draft</summary>
-              <textarea class="board-notes board-notes-draft" aria-label="Unshared notes draft" value={refusedNotes} rows={3} readOnly />
+              <textarea class="board-notes board-notes-draft" aria-label="Unshared notes draft" value={text} rows={3} readOnly />
               <button class="btn btn-ghost btn-sm" onClick={() => {
-                call.board.dismissRefusedNotes();
+                call.board.dismissRefusedNotes(id);
                 notesRef.current?.focus();
               }}>Dismiss draft</button>
             </details>
-          )}
+          ))}
         </section>
       </div>
 
@@ -265,7 +265,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
         </button>
         {said && <p class="board-said" aria-hidden="true">{said.text}</p>}
         {view.board.notice && <p class="board-said" aria-hidden="true">{view.board.notice}</p>}
-        {view.board.pending && <p class="board-said" role="status">Board changes are waiting to sync.</p>}
+        <p class="board-said" role="status">{view.board.pending ? "Board changes are waiting to sync." : ""}</p>
       </footer>
     </section>
   );

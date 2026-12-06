@@ -347,7 +347,7 @@ describe("Board sync", () => {
 
     expect(ada.board.content.notes).toBe(authoritative);
     expect(ada.board.content.items.map(({ text, done }) => [text, done])).toEqual([["To tick", true], ["Added during refusal", false]]);
-    expect(ada.board.refusedNotes).toBe(seed + "a".repeat(1000));
+    expect(ada.board.refusedNotes.map(({ text }) => text)).toEqual([seed + "a".repeat(1000)]);
     expect(bo.board.content).toEqual(ada.board.content);
     expect(ada.notices).toEqual(["Couldn't share your notes edit. Notes hold up to 20,000 characters."]);
     ada.board.addItem("Works after resync");
@@ -437,7 +437,7 @@ describe("Board sync", () => {
     expect(texts(ada.board)).toEqual(["Compact"]);
     expect(ada.board.content.notes).toBe("Ada's line\n");
     expect(bo.board.content.notes).toBe("Ada's line\n");
-    expect(ada.board.refusedNotes).toBe(evict ? "Ada's line\n" : null);
+    expect(ada.board.refusedNotes).toEqual(evict ? [expect.objectContaining({ text: "Ada's line\n" })] : []);
     expect(ada.board.pending).toBe(false);
   });
 
@@ -462,6 +462,35 @@ describe("Board sync", () => {
     expect(texts(bo.board)).not.toContain("Ada's row");
     expect(bo.board.content.items.find((item) => item.id === id)).toMatchObject({ done: true, doneBy: "Ada" });
     expect(ada.board.content).toEqual(bo.board.content);
+  });
+
+  it("keeps both refused notes drafts until each is dismissed", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const seed = "x".repeat(MAX_NOTES - 1);
+    for (const suffix of ["a", "z"]) {
+      expect(bo.board.editNotes(seed)).toBeNull();
+      settle();
+      r.drop(ada);
+      expect(ada.board.editNotes(seed + suffix)).toBeNull();
+      expect(bo.board.editNotes(seed + "b")).toBeNull();
+      settle();
+      r.rejoin(ada);
+      settle();
+    }
+
+    expect(r.errors).toMatchObject([{ code: "board_full" }, { code: "board_full" }]);
+    expect(ada.board.refusedNotes).toEqual([
+      expect.objectContaining({ text: seed + "a" }),
+      expect.objectContaining({ text: seed + "z" }),
+    ]);
+    const [first, second] = ada.board.refusedNotes;
+    ada.board.dismissRefusedNotes(first!.id);
+    expect(ada.board.refusedNotes).toEqual([second]);
+    ada.board.dismissRefusedNotes(second!.id);
+    expect(ada.board.refusedNotes).toEqual([]);
+    expect(bo.board.content.notes).toBe(seed + "b");
   });
 
   it("replaces a full note atomically after editing it offline", () => {

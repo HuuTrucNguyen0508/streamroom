@@ -103,7 +103,7 @@ export interface BoardView extends BoardContent {
   /** A friend changed the board while it was out of sight. */
   unseen: boolean;
   pending: boolean;
-  refusedNotes: string | null;
+  refusedNotes: Board["refusedNotes"];
   notice: string | null;
 }
 

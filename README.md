@@ -117,6 +117,8 @@ Open **Board** in the call controls for a checklist and notes the whole room sha
 
 **Copy as Markdown** and **Download .md** export the board: a title with the date, the checklist as `- [x] item (ticked by Ada)` and `- [ ] item`, then the notes under a `## Notes` heading.
 
+If the server refuses a notes edit or can't confirm it after reconnecting, look under **Unshared notes draft**. You can copy each draft or dismiss it when you're done.
+
 Like chat, the board lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts. Limits: 100 items, 200 characters an item, and 20,000 characters of notes.
 
 ## Point and draw
