@@ -569,7 +569,7 @@ function between(lower: string | undefined, upper: string | undefined): string {
   }
 }
 
-function textSplice(current: string, next: string): TextSplice {
+export function textSplice(current: string, next: string): TextSplice {
   let start = 0;
   while (start < current.length && start < next.length && current[start] === next[start]) start++;
   let end = 0;

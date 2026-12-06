@@ -316,6 +316,105 @@ test("focus follows the surviving rows when a peer removes the focused item", as
   await expect(ada.getByTestId("board-add")).toBeFocused();
 });
 
+test("IME composition waits until compositionend and preserves remote notes edits", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  await notes(ada).fill("hello world");
+  await expect(notes(ben)).toHaveValue("hello world");
+
+  // Count board messages Ada sends while composing.
+  await ada.evaluate(() => {
+    const w = window as unknown as { __streamroom: { sig: { send(m: { t: string }): void } }; __boardSent: number };
+    w.__boardSent = 0;
+    const orig = w.__streamroom.sig.send.bind(w.__streamroom.sig);
+    w.__streamroom.sig.send = (m: { t: string }) => {
+      if (m.t === "board") w.__boardSent++;
+      return orig(m);
+    };
+  });
+
+  // Start composing at index 5 ("hello| world"), emit update + input mid-composition.
+  await notes(ada).evaluate((el: HTMLTextAreaElement) => {
+    el.focus();
+    el.setSelectionRange(5, 5);
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+    el.value = "helloni world";
+    el.setSelectionRange(7, 7);
+    el.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "ni" }));
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true, inputType: "insertCompositionText", data: "ni" }));
+  });
+
+  // Wait past the 100 ms flush window: nothing should be sent yet.
+  await ada.waitForTimeout(250);
+  expect(await ada.evaluate(() => (window as unknown as { __boardSent: number }).__boardSent)).toBe(0);
+  await expect(notes(ben)).toHaveValue("hello world");
+
+  // Remote edit arrives mid-composition: Ada's DOM value must not be clobbered.
+  await notes(ben).fill("! hello world");
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { content: { notes: string } } } }).__streamroom.board.content.notes)).toBe("! hello world");
+  await expect(notes(ada)).toHaveValue("helloni world");
+  expect(await ada.evaluate(() => (window as unknown as { __boardSent: number }).__boardSent)).toBe(0);
+
+  // Commit composition: both tabs get the merged text, and Ada's caret maps past Ben's prefix.
+  const caret = await notes(ada).evaluate((el: HTMLTextAreaElement) => {
+    el.value = "hello你 world";
+    el.setSelectionRange(6, 6);
+    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你" }));
+    return [el.selectionStart, el.selectionEnd];
+  });
+  expect(caret).toEqual([8, 8]);
+  await expect(notes(ada)).toHaveValue("! hello你 world");
+  await expect(notes(ben)).toHaveValue("! hello你 world");
+
+  // Item text input: composition ignores mid-composition input and keyCode 229 Enter.
+  await add(ada, "Task");
+  await expect.poll(() => values(ben)).toEqual(["Task"]);
+  const itemInput = (await item(ada, "Task")).getByTestId("board-item-text");
+  await itemInput.evaluate((el: HTMLInputElement) => {
+    el.focus();
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+    el.value = "Taskni";
+    el.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "ni" }));
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true, inputType: "insertCompositionText", data: "ni" }));
+    const kd = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", isComposing: true });
+    Object.defineProperty(kd, "keyCode", { value: 229 });
+    el.dispatchEvent(kd);
+  });
+  await ada.waitForTimeout(250);
+  await expect(itemInput).toBeFocused();
+  await expect.poll(() => values(ben)).toEqual(["Task"]);
+  await itemInput.evaluate((el: HTMLInputElement) => {
+    el.value = "Task你";
+    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你" }));
+  });
+  await expect.poll(() => values(ben)).toEqual(["Task你"]);
+
+  // Add field: keyCode 229 Enter during composition does not submit half-finished text.
+  const addInput = ada.getByTestId("board-add");
+  await addInput.evaluate((el: HTMLInputElement) => {
+    el.focus();
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+    el.value = "kaimono";
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true, inputType: "insertCompositionText", data: "kaimono" }));
+    const kd = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", isComposing: true });
+    Object.defineProperty(kd, "keyCode", { value: 229 });
+    el.dispatchEvent(kd);
+  });
+  await ada.waitForTimeout(250);
+  await expect.poll(() => values(ada)).toEqual(["Task你"]);
+  await addInput.evaluate((el: HTMLInputElement) => {
+    el.value = "買い物";
+    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "買い物" }));
+  });
+  await addInput.press("Enter");
+  await expect.poll(() => values(ben)).toEqual(["Task你", "買い物"]);
+});
+
 test("board screenshots", async ({ browser, baseURL }) => {
   const dir = process.env.BOARD_SHOTS;
   test.skip(!dir, "Set BOARD_SHOTS to a folder to take screenshots of the board.");

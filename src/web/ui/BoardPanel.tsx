@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { MAX_ITEM_TEXT, MAX_NOTES } from "../../shared/board.ts";
-import { REFUSALS, boardMarkdown, mapIndex, type BoardItem, type BoardRefusal } from "../rtc/board.ts";
+import { REFUSALS, boardMarkdown, mapIndex, textSplice, type BoardItem, type BoardRefusal, type NotesChange } from "../rtc/board.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import { useSidePanelFit } from "./hooks.ts";
 import { ArrowDownIcon, ArrowUpIcon, CloseIcon, DownloadIcon, PlusIcon } from "./icons.tsx";
@@ -27,6 +27,11 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const notesRef = useRef<HTMLTextAreaElement>(null);
   const mobile = useSidePanelFit(panelRef);
   const [draft, setDraft] = useState("");
+  const notesComposing = useRef(false);
+  const notesBase = useRef("");
+  const pendingNotes = useRef<NotesChange[]>([]);
+  const composingItem = useRef<string | null>(null);
+  const addComposing = useRef(false);
   // What the panel last had to say (a refused edit, a finished export). Keyed, so saying it again reads it out again.
   const [said, setSaid] = useState<{ text: string; n: number } | null>(null);
   const say = (text: string) => setSaid((s) => ({ text, n: (s?.n ?? 0) + 1 }));
@@ -79,12 +84,61 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   // A friend's typing lands in the notes while you type too: move your caret with the text around it.
   useEffect(() => call.board.onRemoteNotes((change) => {
     const el = notesRef.current;
-    if (!el || el.value !== change.before) return;
+    if (!el) return;
+    if (notesComposing.current) {
+      pendingNotes.current.push(change);
+      return;
+    }
+    if (el.value !== change.before) return;
     const { selectionStart, selectionEnd, selectionDirection, scrollTop } = el;
     el.value = change.after;
     if (document.activeElement === el) el.setSelectionRange(mapIndex(selectionStart, change.delta), mapIndex(selectionEnd, change.delta), selectionDirection ?? undefined);
     el.scrollTop = scrollTop;
   }), [call]);
+
+  const commitNotes = (el: HTMLTextAreaElement) => {
+    if (!refused(call.board.editNotes(el.value))) return;
+    const kept = call.board.content.notes;
+    const caret = Math.max(0, el.selectionStart - (el.value.length - kept.length));
+    el.value = kept;
+    el.setSelectionRange(caret, caret);
+  };
+
+  const finishNotesComposition = (el: HTMLTextAreaElement) => {
+    notesComposing.current = false;
+    const pending = pendingNotes.current.splice(0);
+    if (pending.length === 0) {
+      commitNotes(el);
+      return;
+    }
+    const current = call.board.content.notes;
+    const { selectionStart, selectionEnd, selectionDirection, scrollTop } = el;
+    const local = textSplice(notesBase.current, el.value);
+    const mapAll = (index: number) => pending.reduce((at, change) => mapIndex(at, change.delta), index);
+    const mappedStart = mapAll(local.start);
+    const mappedEnd = mapAll(local.start + local.removed);
+    const next = current.slice(0, mappedStart) + local.inserted + current.slice(mappedEnd);
+    const clamp = (index: number, max: number) => Math.max(0, Math.min(max, index));
+    const mapCaret = (index: number) => {
+      if (index <= local.start) return mapAll(index);
+      if (index <= local.start + local.inserted.length) return mappedStart + (index - local.start);
+      return mapAll(index - local.inserted.length + local.removed) + mappedStart + local.inserted.length - mappedEnd;
+    };
+    if (refused(call.board.editNotes(next))) {
+      const kept = call.board.content.notes;
+      el.value = kept;
+      if (document.activeElement === el) {
+        const caret = clamp(mappedStart, kept.length);
+        el.setSelectionRange(caret, caret, selectionDirection ?? undefined);
+      }
+    } else {
+      el.value = next;
+      if (document.activeElement === el) {
+        el.setSelectionRange(clamp(mapCaret(selectionStart), next.length), clamp(mapCaret(selectionEnd), next.length), selectionDirection ?? undefined);
+      }
+    }
+    el.scrollTop = scrollTop;
+  };
 
   /** After a move or removal re-renders the list, put focus back where the keyboard user expects it. */
   const refocus = (selector: string, fallback: () => HTMLElement | null | undefined) => requestAnimationFrame(() => {
@@ -159,18 +213,25 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
                 <div class="board-item-body">
                   <input
                     class="board-item-text"
-                    value={item.text}
+                    value={composingItem.current === item.id ? undefined : item.text}
                     maxLength={MAX_ITEM_TEXT}
                     placeholder="Empty item"
                     aria-label={`Item ${i + 1} of ${items.length}`}
                     aria-describedby={item.done && item.doneBy ? `board-by-${item.id}` : undefined}
                     data-testid="board-item-text"
+                    onCompositionStart={() => { composingItem.current = item.id; }}
+                    onCompositionEnd={(e) => {
+                      composingItem.current = null;
+                      const el = e.currentTarget;
+                      if (refused(call.board.setItemText(item.id, el.value))) el.value = item.text;
+                    }}
                     onInput={(e) => {
+                      if (composingItem.current === item.id || e.isComposing) return;
                       const el = e.currentTarget;
                       if (refused(call.board.setItemText(item.id, el.value))) el.value = item.text;
                     }}
                     onKeyDown={(e) => {
-                      if (e.isComposing) return;
+                      if (composingItem.current === item.id || e.isComposing || e.keyCode === 229) return;
                       if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
                         e.preventDefault();
                         move(item, e.key === "ArrowUp" ? -1 : 1, "text");
@@ -202,19 +263,35 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
             class="board-add"
             onSubmit={(e) => {
               e.preventDefault();
-              if (!refused(call.board.addItem(draft))) setDraft("");
+              if (addComposing.current) return;
+              const text = addRef.current?.value ?? draft;
+              if (!refused(call.board.addItem(text))) {
+                setDraft("");
+                if (addRef.current) addRef.current.value = "";
+              }
             }}
           >
             <input
               ref={addRef}
               class="board-add-input"
-              value={draft}
+              value={addComposing.current ? undefined : draft}
               maxLength={MAX_ITEM_TEXT}
               placeholder="Add an item"
               aria-label="Add an item"
               enterkeyhint="done"
               data-testid="board-add"
-              onInput={(e) => setDraft(e.currentTarget.value)}
+              onCompositionStart={() => { addComposing.current = true; }}
+              onCompositionEnd={(e) => {
+                addComposing.current = false;
+                setDraft(e.currentTarget.value);
+              }}
+              onInput={(e) => {
+                if (addComposing.current || e.isComposing) return;
+                setDraft(e.currentTarget.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (addComposing.current || e.isComposing || e.keyCode === 229)) e.preventDefault();
+              }}
             />
             <button class="btn btn-ghost board-tool board-add-button" type="submit" aria-label="Add item">
               <PlusIcon width={18} height={18} />
@@ -233,16 +310,18 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
             id="board-notes"
             ref={notesRef}
             class="board-notes"
-            value={notes}
+            value={notesComposing.current ? undefined : notes}
             placeholder="Plans, links, scores. Everyone here can type at once."
             data-testid="board-notes"
+            onCompositionStart={(e) => {
+              notesComposing.current = true;
+              notesBase.current = e.currentTarget.value;
+              pendingNotes.current = [];
+            }}
+            onCompositionEnd={(e) => finishNotesComposition(e.currentTarget)}
             onInput={(e) => {
-              const el = e.currentTarget;
-              if (!refused(call.board.editNotes(el.value))) return;
-              const kept = call.board.content.notes;
-              const caret = Math.max(0, el.selectionStart - (el.value.length - kept.length));
-              el.value = kept;
-              el.setSelectionRange(caret, caret);
+              if (notesComposing.current || e.isComposing) return;
+              commitNotes(e.currentTarget);
             }}
           />
           {refusedNotes.map(({ id, text }) => (
