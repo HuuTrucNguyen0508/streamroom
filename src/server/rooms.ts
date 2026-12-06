@@ -3,14 +3,27 @@
 // ("effects"); the caller owns the sockets.
 
 import * as Y from "yjs";
-import { BOARD_BURST, BOARD_REFILL_MS, MAX_BOARD_STATE_BYTES, fromBase64, toBase64 } from "../shared/board.ts";
+import {
+  BOARD_BURST,
+  BOARD_POSITION_RE,
+  BOARD_REFILL_MS,
+  MAX_BOARD_ITEMS,
+  MAX_BOARD_POSITION,
+  MAX_BOARD_STATE_BYTES,
+  MAX_ITEM_TEXT,
+  MAX_NOTES,
+  fromBase64,
+  toBase64,
+} from "../shared/board.ts";
 import {
   CHAT_HISTORY,
   CHAT_HISTORY_BYTES,
   DEFAULT_SEATS,
+  MAX_NAME_LENGTH,
   RESUME_GRACE_MS,
   type ChatBody,
   type ChatEntry,
+  type BoardError,
   randomId,
   type JoinError,
   type MemberId,
@@ -349,14 +362,15 @@ export class Rooms {
     const entry = this.byConn.get(conn);
     if (!entry) return [notJoined(conn)];
     const { room, member } = entry;
-    const refuse = (code: "board_full" | "board_invalid" | "board_slow_down", message: string): Effect[] =>
+    const refuse = (code: BoardError, message: string): Effect[] =>
       [{ kind: "send", to: conn, msg: { t: "error", code, message } }];
     if (!take(member.buckets.board, LIMITS.board, this.now())) return refuse("board_slow_down", "The board is getting changes from you too fast. Your last change wasn't shared.");
     const next = applied(room.board, update);
     if (next === null) return refuse("board_invalid", "The board couldn't read your last change, so it wasn't shared.");
-    if (Y.encodeStateAsUpdate(next).byteLength > MAX_BOARD_STATE_BYTES) {
+    const problem = boardProblem(next);
+    if (problem) {
       next.destroy();
-      return refuse("board_full", "The board is full. Remove some items or notes before adding more.");
+      return refuse(problem.code, problem.message);
     }
     room.board.destroy();
     room.board = next;
@@ -373,6 +387,46 @@ export class Rooms {
     const now = this.now();
     for (const [token, d] of this.departed) if (d.expiresAt <= now) this.departed.delete(token);
   }
+}
+
+function boardProblem(doc: Y.Doc): { code: "board_invalid" | "board_full"; message: string } | null {
+  const invalid = { code: "board_invalid", message: "The board couldn't apply that change." } as const;
+  const full = (message: string) => ({ code: "board_full", message } as const);
+  if (doc.store.pendingStructs || doc.store.pendingDs) return invalid;
+  for (const root of doc.share.keys()) if (root !== "items" && root !== "notes") return invalid;
+
+  // Root types are inferred on the receiver, so also check the kinds of data they contain.
+  const items = doc.getArray<unknown>("items");
+  const notes = doc.getText("notes");
+  if (items._map.size > 0 || notes._map.size > 0) return invalid;
+  for (let part = notes._start; part; part = part.right) {
+    if (!part.deleted && !(part.content instanceof Y.ContentString)) return invalid;
+  }
+  if (items.length > MAX_BOARD_ITEMS) return full(`The checklist holds up to ${MAX_BOARD_ITEMS} items.`);
+  if (notes.length > MAX_NOTES) return full("Notes hold up to 20,000 characters.");
+
+  const ids = new Set<string>();
+  const isName = (name: unknown): name is string => typeof name === "string" && name.length <= MAX_NAME_LENGTH;
+  for (const item of items) {
+    if (!(item instanceof Y.Map) || item.size !== 6 || item._start !== null) return invalid;
+    const id: unknown = item.get("id");
+    const text: unknown = item.get("text");
+    const pos: unknown = item.get("pos");
+    const by: unknown = item.get("by");
+    const doneBy: unknown = item.get("doneBy");
+    if (typeof id !== "string" || id.length === 0 || id.length > 64 || ids.has(id)) return invalid;
+    if (typeof text !== "string" || /[\r\n\t]/.test(text) || typeof item.get("done") !== "boolean") return invalid;
+    if (!isName(by) || (doneBy !== null && !isName(doneBy))) return invalid;
+    const validPosition = typeof pos === "string"
+      ? pos.length <= MAX_BOARD_POSITION && BOARD_POSITION_RE.test(pos)
+      : typeof pos === "number" && Number.isFinite(pos);
+    if (!validPosition) return invalid;
+    if (text.length > MAX_ITEM_TEXT) return full(`An item can be ${MAX_ITEM_TEXT} characters long.`);
+    ids.add(id);
+  }
+
+  if (Y.encodeStateAsUpdate(doc).byteLength > MAX_BOARD_STATE_BYTES) return full("The board has reached its storage limit.");
+  return null;
 }
 
 /** A copy of the board with the update applied, or null when the update is malformed. The board itself is untouched. */

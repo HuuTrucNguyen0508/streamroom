@@ -1,6 +1,4 @@
 // The room's shared board: a checklist and free-form notes, kept as one Yjs document.
-// The server only checks that an update is valid and that the board stays under its size cap;
-// what's inside (the item maps, the notes text) is the client's business.
 
 /** One update on the wire, decoded. Big local edits are split into transactions that fit. */
 export const MAX_BOARD_UPDATE_BYTES = 16 * 1024;
