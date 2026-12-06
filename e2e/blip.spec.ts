@@ -488,7 +488,7 @@ test("a friend whose page died and who reloads with its token has one seat, and 
 
 test("a friend whose browser froze and who comes back from a fresh one has one seat, and no tones", async ({ browser, baseURL }, testInfo) => {
   // Ben's browser is its own process, so it can stop answering without closing anything.
-  const server = await chromium.launchServer(testInfo.project.use.launchOptions);
+  const server = await chromium.launchServer({ ...testInfo.project.use.launchOptions, headless: true });
   const group = -server.process().pid!;
   const ada = await friend(browser, "Ada"), newBen = await friend(browser, "Ben (new browser)");
   try {
