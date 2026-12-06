@@ -152,3 +152,24 @@ export const HeadphonesOffIcon = (p: P) => (
     <path d="M3.5 3.5l17 17" />
   </Svg>
 );
+export const BoardIcon = (p: P) => (
+  <Svg {...p}>
+    <rect x="4" y="4.5" width="5" height="5" rx="1.2" />
+    <path d="M5.4 16.2l1.3 1.3 2.6-2.8M12.5 7h7.5M12.5 16h7.5" />
+  </Svg>
+);
+export const ArrowUpIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 19V5M6.5 10.5L12 5l5.5 5.5" />
+  </Svg>
+);
+export const ArrowDownIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 5v14M6.5 13.5L12 19l5.5-5.5" />
+  </Svg>
+);
+export const PlusIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 5v14M5 12h14" />
+  </Svg>
+);

@@ -1,0 +1,233 @@
+import { useEffect, useRef, useState } from "preact/hooks";
+import { MAX_ITEM_TEXT, MAX_NOTES } from "../../shared/board.ts";
+import { REFUSALS, boardMarkdown, mapIndex, type BoardItem, type BoardRefusal } from "../rtc/board.ts";
+import type { Call, CallView } from "../rtc/call.ts";
+import { useSidePanelFit } from "./hooks.ts";
+import { ArrowDownIcon, ArrowUpIcon, CloseIcon, DownloadIcon, PlusIcon } from "./icons.tsx";
+
+/** The notes counter shows once they're this close to the limit. */
+const COUNT_FROM = MAX_NOTES * 0.9;
+const count = new Intl.NumberFormat("en");
+
+/** Today as 2026-12-06, in local time: the day the board was exported. */
+function today(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+const label = (item: BoardItem) => (item.text.trim() === "" ? "the empty item" : `“${item.text}”`);
+
+export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
+  call: Call; view: CallView; roomName: string | null; onClose: () => void; menuOpen: boolean;
+}) {
+  const panelRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const addRef = useRef<HTMLInputElement>(null);
+  const notesRef = useRef<HTMLTextAreaElement>(null);
+  const mobile = useSidePanelFit(panelRef);
+  const [draft, setDraft] = useState("");
+  // What the panel last had to say (a refused edit, a finished export). Keyed, so saying it again reads it out again.
+  const [said, setSaid] = useState<{ text: string; n: number } | null>(null);
+  const say = (text: string) => setSaid((s) => ({ text, n: (s?.n ?? 0) + 1 }));
+  const refused = (why: BoardRefusal | null) => { if (why) say(REFUSALS[why]); return why !== null; };
+  const { items, notes } = view.board;
+  const done = items.filter((i) => i.done).length;
+
+  useEffect(() => {
+    if (matchMedia("(pointer: coarse)").matches) closeRef.current?.focus();
+    else addRef.current?.focus();
+  }, []);
+
+  // Effects run after paint, so a listener closed over props would miss a menu that just closed.
+  const latest = useRef({ onClose, menuOpen });
+  latest.current = { onClose, menuOpen };
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing || e.keyCode === 229 || e.defaultPrevented || latest.current.menuOpen) return;
+      e.preventDefault();
+      latest.current.onClose();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+
+  // A friend's typing lands in the notes while you type too: move your caret with the text around it.
+  useEffect(() => call.board.onRemoteNotes((change) => {
+    const el = notesRef.current;
+    if (!el || el.value !== change.before) return;
+    const { selectionStart, selectionEnd, selectionDirection, scrollTop } = el;
+    el.value = change.after;
+    if (document.activeElement === el) el.setSelectionRange(mapIndex(selectionStart, change.delta), mapIndex(selectionEnd, change.delta), selectionDirection ?? undefined);
+    el.scrollTop = scrollTop;
+  }), [call]);
+
+  /** After a move or removal re-renders the list, put focus back where the keyboard user expects it. */
+  const refocus = (selector: string, fallback: () => HTMLElement | null | undefined) => requestAnimationFrame(() => {
+    const target = panelRef.current?.querySelector<HTMLElement>(selector);
+    (target && !(target as HTMLButtonElement).disabled ? target : fallback())?.focus();
+  });
+
+  const move = (item: BoardItem, by: -1 | 1, from: "button" | "text") => {
+    call.board.move(item.id, by);
+    const row = `[data-item="${CSS.escape(item.id)}"]`;
+    if (from === "text") refocus(`${row} .board-item-text`, () => null);
+    else refocus(`${row} [data-move="${by}"]`, () => panelRef.current?.querySelector<HTMLElement>(`${row} [data-move="${-by}"]`));
+  };
+
+  const remove = (item: BoardItem, index: number) => {
+    const next = items[index + 1] ?? items[index - 1];
+    call.board.remove(item.id);
+    say(`Removed ${label(item)}.`);
+    refocus(next ? `[data-item="${CSS.escape(next.id)}"] .board-check` : ".board-add-input", () => addRef.current);
+  };
+
+  const markdown = () => boardMarkdown(roomName ? `Board for ${roomName}, ${today()}` : `Streamroom board, ${today()}`, call.board.content);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(markdown());
+      say("Copied the board as Markdown.");
+    } catch {
+      say("Couldn't copy the board. Use Download .md instead.");
+    }
+  };
+
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([markdown()], { type: "text/markdown" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `streamroom-board-${today()}.md`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    say("Downloaded the board as Markdown.");
+  };
+
+  return (
+    <section ref={panelRef} class="chat board" role={mobile ? "dialog" : undefined} aria-modal={mobile ? "true" : undefined} aria-label="Board" data-testid="board-panel">
+      <p class="sr-only" role="status">{said && <span key={said.n}>{said.text}</span>}</p>
+      <header class="chat-head">
+        <h2 class="chat-title">Board</h2>
+        <button ref={closeRef} class="btn btn-ghost btn-sm" aria-label="Close board" onClick={onClose}>
+          <CloseIcon width={18} height={18} />
+        </button>
+      </header>
+
+      <div class="board-body">
+        <section class="board-section" aria-labelledby="board-checklist">
+          <div class="board-section-head">
+            <h3 id="board-checklist" class="board-heading">Checklist</h3>
+            {items.length > 0 && <span class="board-tally" data-testid="board-tally">{done} of {items.length} done</span>}
+          </div>
+          {items.length === 0 && <p class="board-empty">Add things to do together. Anyone in the call can tick them off.</p>}
+          <ul class="board-list">
+            {items.map((item, i) => (
+              <li key={item.id} class={`board-item${item.done ? " is-done" : ""}`} data-item={item.id} data-testid="board-item">
+                <input
+                  type="checkbox"
+                  class="board-check"
+                  checked={item.done}
+                  aria-label={`Done: ${item.text || "empty item"}`}
+                  onChange={(e) => call.board.setDone(item.id, e.currentTarget.checked)}
+                />
+                <div class="board-item-body">
+                  <input
+                    class="board-item-text"
+                    value={item.text}
+                    maxLength={MAX_ITEM_TEXT}
+                    placeholder="Empty item"
+                    aria-label={`Item ${i + 1} of ${items.length}`}
+                    aria-describedby={item.done && item.doneBy ? `board-by-${item.id}` : undefined}
+                    data-testid="board-item-text"
+                    onInput={(e) => {
+                      const el = e.currentTarget;
+                      if (refused(call.board.setItemText(item.id, el.value))) el.value = item.text;
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.isComposing) return;
+                      if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+                        e.preventDefault();
+                        move(item, e.key === "ArrowUp" ? -1 : 1, "text");
+                      } else if (e.key === "Enter") {
+                        e.preventDefault();
+                        addRef.current?.focus();
+                      }
+                    }}
+                  />
+                  {item.done && item.doneBy && (
+                    <span id={`board-by-${item.id}`} class="board-item-by" data-testid="board-ticked-by">Ticked by {item.doneBy}</span>
+                  )}
+                </div>
+                <div class="board-item-tools">
+                  <button class="btn btn-ghost board-tool" data-move="-1" disabled={i === 0} aria-label={`Move ${label(item)} up`} title="Move up (Alt+↑)" onClick={() => move(item, -1, "button")}>
+                    <ArrowUpIcon width={16} height={16} />
+                  </button>
+                  <button class="btn btn-ghost board-tool" data-move="1" disabled={i === items.length - 1} aria-label={`Move ${label(item)} down`} title="Move down (Alt+↓)" onClick={() => move(item, 1, "button")}>
+                    <ArrowDownIcon width={16} height={16} />
+                  </button>
+                  <button class="btn btn-ghost board-tool" aria-label={`Remove ${label(item)}`} title="Remove" onClick={() => remove(item, i)}>
+                    <CloseIcon width={16} height={16} />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <form
+            class="board-add"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!refused(call.board.addItem(draft))) setDraft("");
+            }}
+          >
+            <input
+              ref={addRef}
+              class="board-add-input"
+              value={draft}
+              maxLength={MAX_ITEM_TEXT}
+              placeholder="Add an item"
+              aria-label="Add an item"
+              enterkeyhint="done"
+              data-testid="board-add"
+              onInput={(e) => setDraft(e.currentTarget.value)}
+            />
+            <button class="btn btn-ghost board-tool board-add-button" type="submit" aria-label="Add item">
+              <PlusIcon width={18} height={18} />
+            </button>
+          </form>
+        </section>
+
+        <section class="board-section board-notes-section">
+          <div class="board-section-head">
+            <label for="board-notes" class="board-heading">Notes</label>
+            {notes.length >= COUNT_FROM && (
+              <span class={`board-tally${notes.length >= MAX_NOTES ? " is-full" : ""}`}>{count.format(notes.length)} of {count.format(MAX_NOTES)} characters</span>
+            )}
+          </div>
+          <textarea
+            id="board-notes"
+            ref={notesRef}
+            class="board-notes"
+            value={notes}
+            placeholder="Plans, links, scores. Everyone here can type at once."
+            data-testid="board-notes"
+            onInput={(e) => {
+              const el = e.currentTarget;
+              if (!refused(call.board.editNotes(el.value))) return;
+              const kept = call.board.content.notes;
+              const caret = Math.max(0, el.selectionStart - (el.value.length - kept.length));
+              el.value = kept;
+              el.setSelectionRange(caret, caret);
+            }}
+          />
+        </section>
+      </div>
+
+      <footer class="board-export">
+        <button class="btn btn-ghost btn-sm" data-testid="board-copy" onClick={() => void copy()}>Copy as Markdown</button>
+        <button class="btn btn-ghost btn-sm" data-testid="board-download" onClick={download}>
+          <DownloadIcon width={16} height={16} /> Download .md
+        </button>
+        {said && <p class="board-said" aria-hidden="true">{said.text}</p>}
+      </footer>
+    </section>
+  );
+}

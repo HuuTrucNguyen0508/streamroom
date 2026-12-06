@@ -3,7 +3,7 @@ import { MAX_CHAT_TEXT, type ChatEntry, type FileMeta, type MemberId } from "../
 import type { Call, CallView } from "../rtc/call.ts";
 import { previewKind } from "../rtc/files.ts";
 import { downloadKey, type IncomingView, type SendView } from "../rtc/transfers.ts";
-import { initials } from "./hooks.ts";
+import { initials, useSidePanelFit } from "./hooks.ts";
 import { AttachIcon, CloseIcon, DownloadIcon, SendIcon } from "./icons.tsx";
 import { usePreviewUrl } from "./preview.ts";
 import { linkify } from "./linkify.ts";
@@ -54,9 +54,9 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
   staged: Staged[]; stage: (files: readonly File[]) => void; unstage: (key: number) => void;
   sending: boolean; send: () => void;
 }) {
-  const [mobile, setMobile] = useState(() => matchMedia("(max-width: 900px)").matches);
   const closeRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const mobile = useSidePanelFit(panelRef);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -74,30 +74,6 @@ export function ChatPanel({ call, view, onClose, focusInput, menuOpen, draft, se
   useEffect(() => {
     if (matchMedia("(pointer: coarse)").matches) closeRef.current?.focus();
     else if (focusInput) inputRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const viewport = window.visualViewport;
-    const update = () => {
-      const panel = panelRef.current;
-      if (!panel) return;
-      const narrow = matchMedia("(max-width: 900px)").matches;
-      setMobile(narrow);
-      if (narrow && viewport) {
-        if (Math.abs(viewport.scale - 1) > 0.01) return;
-        panel.style.height = `${viewport.height}px`;
-        panel.style.top = `${viewport.offsetTop}px`;
-      } else { panel.style.height = ""; panel.style.top = ""; }
-    };
-    update();
-    viewport?.addEventListener("resize", update);
-    viewport?.addEventListener("scroll", update);
-    window.addEventListener("resize", update);
-    return () => {
-      viewport?.removeEventListener("resize", update);
-      viewport?.removeEventListener("scroll", update);
-      window.removeEventListener("resize", update);
-    };
   }, []);
 
   const newestKey = view.chat.length ? entryKey(view.chat.at(-1)!) : null;
