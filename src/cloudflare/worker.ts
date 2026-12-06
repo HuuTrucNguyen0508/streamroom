@@ -190,6 +190,9 @@ export class Room {
       this.apply(this.rooms.leave(conn, deliberate));
     };
     socket.addEventListener("message", (event) => {
+      // workerd still delivers frames that arrive after we close a socket (replaced, dropped, swept).
+      // Acting on them would seat a member whose socket is gone, and nothing would ever remove it.
+      if (this.sockets.get(conn) !== socket) return;
       this.lastHeard.set(conn, Date.now());
       this.apply(session.receive(event.data));
     });

@@ -258,6 +258,8 @@ const server = Bun.serve<SocketData>({
     },
     pong(ws) { ws.data.alive = true; },
     message(ws, raw) {
+      // Ignore frames from a socket we already closed or replaced, as the worker does.
+      if (sockets.get(ws.data.conn) !== ws) return;
       invites.touch(ws.data.room);
       apply(ws.data.session.receive(typeof raw === "string" ? raw : new ArrayBuffer(0)));
     },
