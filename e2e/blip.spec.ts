@@ -503,10 +503,63 @@ test("a friend whose browser froze and who comes back from a fresh one has one s
     await expect(seatOf(ada, "Ben")).toContainText("Reconnecting");
     process.kill(group, "SIGSTOP");
     expect((await inbound(ada, "Ben")).state).toBe("connected");
-    // A fresh browser has no token. Stay past the 30 s grace: no late leave tone either.
-    await cameBackAsNew(browser, ada, newBen, url, 32_000);
+    // A fresh browser has no token. Stay past the 35 s away grace and the leave tone's delay: no late tone either.
+    await cameBackAsNew(browser, ada, newBen, url, 38_000);
   } finally {
     process.kill(group, "SIGKILL");
     for (const p of [ada, newBen]) await p.context().close();
+  }
+});
+
+test("a friend's link that goes disconnected while they're off the room recovers on the same connection when they're back", async ({ browser, baseURL }, testInfo) => {
+  // Ben's browser is its own process, so it can go silent without closing anything.
+  const server = await chromium.launchServer({ ...testInfo.project.use.launchOptions, headless: true });
+  const group = -server.process().pid!;
+  const ada = await friend(browser, "Ada");
+  try {
+    const ben = await (await (await chromium.connect(server.wsEndpoint())).newContext()).newPage();
+    const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+    await join(ada, url, "Ada");
+    await join(ben, url, "Ben");
+    await grows("Ada hears Ben", async () => (await inbound(ada, "Ben")).packets);
+    await grows("Ben hears Ada", async () => (await inbound(ben, "Ada")).packets);
+    for (const p of [ada, ben]) {
+      await keepPcs(p);
+      await recordCues(p);
+    }
+
+    // Ben goes off the room, then his whole browser stops answering for a while.
+    await hold(ben);
+    await expect(seatOf(ada, "Ben")).toContainText("Reconnecting");
+    const frozenAt = Date.now();
+    process.kill(group, "SIGSTOP");
+    await expect.poll(async () => (await inbound(ada, "Ben")).state, { timeout: 15_000 }).toBe("disconnected");
+    await ada.waitForTimeout(Math.max(0, 10_000 - (Date.now() - frozenAt)));
+    process.kill(group, "SIGCONT");
+
+    // He's back under his id: the same connection on both ends carries sound again, with no tones.
+    await release(ben);
+    await expect(ben.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(async () => (await inbound(ada, "Ben")).state, { timeout: 20_000 }).toBe("connected");
+    await expect.poll(async () => (await inbound(ben, "Ada")).state, { timeout: 20_000 }).toBe("connected");
+    await expect(seatOf(ada, "Ben")).not.toContainText("Reconnecting");
+    expect(await samePc(ada, "Ben")).toBe(true);
+    expect(await samePc(ben, "Ada")).toBe(true);
+    await grows("Ada hears Ben again", async () => (await inbound(ada, "Ben")).packets);
+    await grows("Ben hears Ada again", async () => (await inbound(ben, "Ada")).packets);
+    // An ICE restart offered while Ben was away never reached him: it was sent again, so the link
+    // isn't stuck mid-negotiation, and a share started now still reaches Ada over it.
+    await expect.poll(() => signalingState(ada, "Ben")).toBe("stable");
+    await expect.poll(() => signalingState(ben, "Ada")).toBe("stable");
+    await share(ben);
+    await expect.poll(async () => (await inbound(ada, "Ben")).frames, { message: "Ada decodes Ben's new share" }).toBeGreaterThan(0);
+    expect(await samePc(ada, "Ben")).toBe(true);
+    expect(await samePc(ben, "Ada")).toBe(true);
+    await ada.waitForTimeout(4_000);
+    expect(await cuesOn(ada)).toEqual([]);
+    expect(await cuesOn(ben)).toEqual([]);
+  } finally {
+    process.kill(group, "SIGKILL");
+    await ada.context().close();
   }
 });
