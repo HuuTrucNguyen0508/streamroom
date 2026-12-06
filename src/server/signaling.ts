@@ -1,4 +1,4 @@
-import { MAX_MESSAGE_BYTES, parseClientMessage, type RoomId } from "../shared/protocol.ts";
+import { MAX_MESSAGE_BYTES, MAX_NON_BOARD_MESSAGE_BYTES, parseClientMessage, type RoomId } from "../shared/protocol.ts";
 import { Rooms, type ConnId, type Effect } from "./rooms.ts";
 
 /** Shared per-connection validation and dispatch for Bun and Durable Objects. */
@@ -22,10 +22,14 @@ export class SignalingSession {
       this.count = 0;
     }
     if (++this.count > 200) return [{ kind: "close", to: this.conn, reason: "rate limit" }];
-    if ((typeof raw === "string" ? new TextEncoder().encode(raw).byteLength : raw.byteLength) > MAX_MESSAGE_BYTES) {
+    const bytes = typeof raw === "string" ? new TextEncoder().encode(raw).byteLength : raw.byteLength;
+    if (bytes > MAX_MESSAGE_BYTES) {
       return [{ kind: "close", to: this.conn, reason: "message too large" }];
     }
     const msg = typeof raw === "string" ? parseClientMessage(raw) : null;
+    if (msg?.t !== "board" && bytes > MAX_NON_BOARD_MESSAGE_BYTES) {
+      return [{ kind: "close", to: this.conn, reason: "message too large" }];
+    }
     if (!msg || (msg.t === "join" && this.room !== undefined && msg.room !== this.room)) {
       return [{ kind: "send", to: this.conn, msg: { t: "error", code: "bad_request", message: "Malformed message." } }];
     }

@@ -103,6 +103,7 @@ export interface BoardView extends BoardContent {
   /** A friend changed the board while it was out of sight. */
   unseen: boolean;
   pending: boolean;
+  refusedNotes: string | null;
   notice: string | null;
 }
 
@@ -395,6 +396,7 @@ export class Call {
         ...this.board.content,
         unseen: this.boardUnseen,
         pending: this.board.pending,
+        refusedNotes: this.board.refusedNotes,
         notice: this.boardNoticeSeq === this.noticeSeq ? this.notice : null,
       },
       members: [...this.remotes.values()].map((r) => ({
@@ -575,7 +577,9 @@ export class Call {
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
         // Older servers have no board: it stays empty, and edits stay on this tab.
-        if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && this.board.joined(msg.board, msg.boardEpoch)) this.boardUnseen = false;
+        if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && typeof msg.boardGeneration === "number") {
+          if (this.board.joined(msg.boardEpoch, { board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled })) this.boardUnseen = false;
+        }
         this.phase = "in-call";
         if (rejoining && arrived > 0 && !seen) this.chatCue();
         this.emit();
@@ -666,6 +670,9 @@ export class Call {
       }
       case "board":
         this.board.receive(msg.update);
+        return;
+      case "board-snapshot":
+        this.board.receiveSnapshot(msg);
         return;
       case "board-reply":
         this.board.reply(msg);

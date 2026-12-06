@@ -39,7 +39,7 @@ beforeEach(() => { vi.stubGlobal("location", {protocol:"http:",host:"localhost"}
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 function setup() {
   const call = new Call("AAAAAAAAAAAAAAAAAAAAAA" as RoomId, {relayOnly:false});
-  signal.events!.message({t:"joined",you:member,resume:"token",chat: [], board: "AAA=", boardEpoch: "epoch",room:{hostId:member,locked:false,members:[]}});
+  signal.events!.message({t:"joined",you:member,resume:"token",chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null,room:{hostId:member,locked:false,members:[]}});
   return call;
 }
 it("confirms text only on echo and leaves rejected text available to the composer", async () => {
@@ -123,7 +123,7 @@ it.each([true, false])("reconciles a dropped send against rejoin history, accept
   const call = setup();
   const sent = call.sendChat("during drop");
   signal.events!.drop();
-  signal.events!.message({t:"joined",you:"sender0002" as MemberId,resume:"token",board:"AAA=",boardEpoch:"epoch",chat:accepted ? [{seq:1,from:member,name:"Sender",at:1,body:{kind:"text",text:"during drop"}}] : [],room:{hostId:member,locked:false,members:[]}});
+  signal.events!.message({t:"joined",you:"sender0002" as MemberId,resume:"token",board:"AAA=",boardEpoch:"epoch",boardGeneration:0,boardSettled:null,chat:accepted ? [{seq:1,from:member,name:"Sender",at:1,body:{kind:"text",text:"during drop"}}] : [],room:{hostId:member,locked:false,members:[]}});
   expect(await sent).toBe(accepted);
 });
 it("confirms the first message in a rebuilt room even when a kept file card has a higher seq", async () => {
@@ -132,7 +132,7 @@ it("confirms the first message in a rebuilt room even when a kept file card has 
   signal.events!.message({t:"chat",entry:card});
   call.download(card);
   // The room emptied and was created again, so its seqs start over.
-  signal.events!.message({t:"joined",you:"sender0002" as MemberId,resume:"token",board:"AAA=",boardEpoch:"epoch",chat:[],room:{hostId:"sender0002" as MemberId,locked:false,members:[]}});
+  signal.events!.message({t:"joined",you:"sender0002" as MemberId,resume:"token",board:"AAA=",boardEpoch:"epoch",boardGeneration:0,boardSettled:null,chat:[],room:{hostId:"sender0002" as MemberId,locked:false,members:[]}});
   expect(call.view.chat).toEqual([card]);
   const sent = call.sendChat("hi");
   signal.events!.message({t:"chat",entry:{seq:1,from:"sender0002" as MemberId,name:"Sender",at:2,body:{kind:"text",text:"hi"}}});
@@ -475,14 +475,14 @@ it("counts chat sent while we were reconnecting, even when we'd read everything 
   vi.advanceTimersByTime(2000);
   const missed = [2, 3].map((seq) => ({...seen, seq, at: seq, body:{kind:"text" as const,text:`missed ${seq}`}}));
   signal.events!.drop();
-  signal.events!.message({t:"joined",you:"sender0002" as MemberId,resume:"token",board:"AAA=",boardEpoch:"epoch",chat:[seen, ...missed],room:{hostId:friend,locked:false,members:[]}});
+  signal.events!.message({t:"joined",you:"sender0002" as MemberId,resume:"token",board:"AAA=",boardEpoch:"epoch",boardGeneration:0,boardSettled:null,chat:[seen, ...missed],room:{hostId:friend,locked:false,members:[]}});
   expect(call.view.unread).toBe(2);
   expect(cues).toEqual(["chat"]);
   // A live line right after the rejoin belongs to the same burst: no second tone.
   signal.events!.message({t:"chat",entry:{...seen, seq: 4, at: 4, body:{kind:"text",text:"live"}}});
   expect(cues).toEqual(["chat"]);
   // A room that emptied and started over reuses seq 1, under a new member id.
-  signal.events!.message({t:"joined",you:"sender0003" as MemberId,resume:"token",board:"AAA=",boardEpoch:"epoch",chat:[{...seen, from:"friend0002" as MemberId, at: 9}],room:{hostId:friend,locked:false,members:[]}});
+  signal.events!.message({t:"joined",you:"sender0003" as MemberId,resume:"token",board:"AAA=",boardEpoch:"epoch",boardGeneration:0,boardSettled:null,chat:[{...seen, from:"friend0002" as MemberId, at: 9}],room:{hostId:friend,locked:false,members:[]}});
   expect(call.view.unread).toBe(1);
 });
 it("deafens: mutes the mic and the room, then restores the mic as it was", () => {
@@ -587,7 +587,7 @@ describe("a drop that keeps the member id", () => {
     signal.events!.open();
     await vi.waitFor(() => expect(lastJoin()).toBeDefined());
     expect(lastJoin().keep).toBeUndefined();
-    signal.events!.message({t:"joined",you:member,resume:"token",chat: [], board: "AAA=", boardEpoch: "epoch",room:{hostId:member,locked:false,members:[]}});
+    signal.events!.message({t:"joined",you:member,resume:"token",chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null,room:{hostId:member,locked:false,members:[]}});
     call.shareFiles([new File(["hello"], "hello.txt")]);
     expect(call.view.transfers.offered.size).toBe(1);
     const card = (signal.sent.find((m) => m.t === "chat") as Extract<ClientMessage, { t: "chat" }>).body;
@@ -598,11 +598,11 @@ describe("a drop that keeps the member id", () => {
     signal.sent = [];
     signal.events!.open();
     await vi.waitFor(() => expect(lastJoin()?.keep).toBe(true));
-    signal.events!.message({t:"joined",you:member,resume:"token2",board:"AAA=",boardEpoch:"epoch",chat:[entry],room:{hostId:member,locked:false,members:[]}});
+    signal.events!.message({t:"joined",you:member,resume:"token2",board:"AAA=",boardEpoch:"epoch",boardGeneration:0,boardSettled:null,chat:[entry],room:{hostId:member,locked:false,members:[]}});
     expect(call.view.transfers.offered.size).toBe(1);
     // Back under a new id (the server couldn't keep it): the old cards can't be requested any more.
     signal.events!.drop();
-    signal.events!.message({t:"joined",you:"sender0009" as MemberId,resume:"token3",board:"AAA=",boardEpoch:"epoch",chat:[],room:{hostId:member,locked:false,members:[]}});
+    signal.events!.message({t:"joined",you:"sender0009" as MemberId,resume:"token3",board:"AAA=",boardEpoch:"epoch",boardGeneration:0,boardSettled:null,chat:[],room:{hostId:member,locked:false,members:[]}});
     expect(call.view.transfers.offered.size).toBe(0);
   });
 
@@ -650,7 +650,7 @@ describe("a drop that keeps the member id", () => {
     signal.events!.message({t:"member-joined",member:dana});
     signal.events!.message({t:"member-left",id:dana.id});
     signal.events!.drop();
-    signal.events!.message({t:"joined",you:member,resume:"token2",chat: [], board: "AAA=", boardEpoch: "epoch",room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }, dana]}});
+    signal.events!.message({t:"joined",you:member,resume:"token2",chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null,room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }, dana]}});
     await vi.advanceTimersByTimeAsync(60_000);
     expect(gone).not.toHaveBeenCalled();
     // We come back first, while Dana is still away: she gets the same grace, not an instant failure.
@@ -658,7 +658,7 @@ describe("a drop that keeps the member id", () => {
     const transfers = (call as unknown as { transfers: { absentSenders(m: ReadonlySet<string>): string[] } }).transfers;
     const absent = vi.spyOn(transfers, "absentSenders").mockReturnValue([dana.id]);
     signal.events!.drop();
-    signal.events!.message({t:"joined",you:member,resume:"token3",chat: [], board: "AAA=", boardEpoch: "epoch",room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }]}});
+    signal.events!.message({t:"joined",you:member,resume:"token3",chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null,room:{hostId:member,locked:false,members:[{ id: member, name: "Sender", state: { muted: false, hasMic: false, share: null } }]}});
     absent.mockRestore();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(gone).not.toHaveBeenCalled();
@@ -1298,7 +1298,7 @@ describe("links that outlive a signaling drop", () => {
   const seat = (call: Call, id: MemberId) => call.view.members.find((m) => m.id === id);
   const rejoin = (you: MemberId, members: typeof dana[]) => {
     signal.events!.drop();
-    signal.events!.message({ t: "joined", you, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", room: { hostId: member, locked: false, members: [{ ...me, id: you }, ...members] } });
+    signal.events!.message({ t: "joined", you, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [{ ...me, id: you }, ...members] } });
   };
   const start = (...friends: typeof dana[]) => {
     vi.useFakeTimers();
@@ -1368,7 +1368,7 @@ describe("links that outlive a signaling drop", () => {
     signal.events!.drop();
     danaPc!.candidate(); // Offline: lost.
     expect(signals()).toHaveLength(0);
-    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", room: { hostId: member, locked: false, members: [me, { ...dana, session: "dana-s2" }, fay] } });
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [me, { ...dana, session: "dana-s2" }, fay] } });
     expect(danaPc!.closed).toBe(false);
     expect(eliPc!.closed).toBe(false);
     expect(pcs()).toHaveLength(3);
@@ -1452,7 +1452,7 @@ describe("links that outlive a signaling drop", () => {
     pcs()[0]!.ctl().lose();
     expect(pcs()[0]!.closed).toBe(true);
     expect(pcs()).toHaveLength(1);
-    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", room: { hostId: member, locked: false, members: [me, dana] } });
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [me, dana] } });
     expect(pcs()).toHaveLength(2);
   });
 
@@ -1513,7 +1513,7 @@ describe("links that outlive a signaling drop", () => {
     // Our blip: the link to Dana failed meanwhile, and she may have built a new one.
     signal.events!.drop();
     danaPc!.connectionState = "failed";
-    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", room: { hostId: member, locked: false, members: [me, dana, eli] } });
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [me, dana, eli] } });
     expect(danaPc!.closed).toBe(true);
     expect(eliPc!.closed).toBe(false);
     expect(pcs()).toHaveLength(3);
@@ -1722,7 +1722,7 @@ describe("links that outlive a signaling drop", () => {
     capture.resolve!({ id: "screen", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video] } as unknown as MediaStream);
     await sharing;
     capture.resolve = null;
-    signal.events!.message({ t: "joined", you: member, resume: "token", chat: [], board: "AAA=", boardEpoch: "epoch", room: { hostId: member, locked: false, members: [me] } });
+    signal.events!.message({ t: "joined", you: member, resume: "token", chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [me] } });
     signal.events!.message({ t: "member-joined", member: dana });
     const voice = (call as unknown as { voice: { disposed: boolean } }).voice;
     // Sent in the call, unconfirmed when the socket drops.
@@ -1769,7 +1769,7 @@ describe("board", () => {
   it("uses the first snapshot and each new epoch as the unseen baseline", () => {
     const call = new Call("AAAAAAAAAAAAAAAAAAAAAA" as RoomId, { relayOnly: false });
     const joined = (board: string, boardEpoch: string) => {
-      signal.events!.message({ t: "joined", you: member, resume: "token", chat: [], board, boardEpoch, room: { hostId: member, locked: false, members: [] } });
+      signal.events!.message({ t: "joined", you: member, resume: "token", chat: [], board, boardEpoch, boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [] } });
     };
     joined(friendUpdate("Already here"), "first");
     const first = call.view.board;
@@ -1793,7 +1793,7 @@ describe("board", () => {
     call.board.addItem("Offline item");
     vi.advanceTimersByTime(1000);
     expect(signal.sent.filter((m) => m.t === "board")).toHaveLength(0);
-    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", room: { hostId: member, locked: false, members: [] } });
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [] } });
     const first = signal.sent.find((m) => m.t === "board");
     if (!first) throw new Error("expected retry after the rejoin");
     signal.events!.message({ t: "board-reply", seq: first.seq, code: "ok" });
@@ -1812,8 +1812,9 @@ describe("board", () => {
     const sent = signal.sent.find((m) => m.t === "board");
     if (!sent) throw new Error("expected a board update");
     const pending = call.sendChat("still sending");
-    signal.events!.message({ t: "board-reply", seq: sent.seq, code: "board_invalid", message: "The board couldn't apply that change.", board: friendUpdate("Authoritative notes") });
-    expect(call.view.notice).toContain("Couldn't share adding “Bring snacks”.");
+    const refused = { seq: sent.seq, code: "board_invalid", message: "The board couldn't apply that change." } as const;
+    signal.events!.message({ t: "board-reply", ...refused, board: friendUpdate("Authoritative notes"), generation: 0, settled: refused });
+    expect(call.view.notice).toContain("Couldn't share your checklist edit.");
     expect(call.view.board).toMatchObject({ items: [], notes: "Authoritative notes", unseen: false });
     signal.events!.message({ t: "chat", entry: { seq: 1, from: member, name: "Sender", at: 1, body: { kind: "text", text: "still sending" } } });
     expect(await pending).toBe(true);

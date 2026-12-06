@@ -31,7 +31,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const [said, setSaid] = useState<{ text: string; n: number } | null>(null);
   const say = (text: string) => setSaid((s) => ({ text, n: (s?.n ?? 0) + 1 }));
   const refused = (why: BoardRefusal | null) => { if (why) say(REFUSALS[why]); return why !== null; };
-  const { items, notes } = view.board;
+  const { items, notes, refusedNotes } = view.board;
   const done = items.filter((i) => i.done).length;
 
   useEffect(() => {
@@ -229,6 +229,16 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
               el.setSelectionRange(caret, caret);
             }}
           />
+          {refusedNotes !== null && (
+            <details class="board-said">
+              <summary>Unshared notes draft</summary>
+              <textarea class="board-notes board-notes-draft" aria-label="Unshared notes draft" value={refusedNotes} rows={3} readOnly />
+              <button class="btn btn-ghost btn-sm" onClick={() => {
+                call.board.dismissRefusedNotes();
+                notesRef.current?.focus();
+              }}>Dismiss draft</button>
+            </details>
+          )}
         </section>
       </div>
 

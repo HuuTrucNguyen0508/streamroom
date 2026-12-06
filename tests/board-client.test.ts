@@ -1,16 +1,16 @@
 import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_BURST, MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import type { BoardReply, BoardUpdate, MemberState, RoomId, ServerMessage } from "../src/shared/protocol.ts";
-import { BOARD_FLUSH_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
+import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const state: MemberState = { muted: false, hasMic: true, share: null };
 
 /** Friends with real Boards, talking to a real Rooms server. */
 function room(now = Date.now) {
-  const rooms = new Rooms({ now });
+  const rooms = new Rooms({ now, maxMembers: 6 });
   const people = new Map<string, Person>();
   let conns = 0;
   const errors: ServerMessage[] = [];
@@ -23,6 +23,7 @@ function room(now = Date.now) {
     sent: BoardUpdate[];
     notices: string[];
     heldReplies: BoardReply[] | null;
+    heldUpdates: BoardUpdate[] | null;
     remoteChanges: number;
   }
 
@@ -31,8 +32,9 @@ function room(now = Date.now) {
       if (e.kind !== "send") continue;
       const to = [...people.values()].find((p) => p.conn === e.to);
       if (e.msg.t === "board") to?.board.receive(e.msg.update);
+      if (e.msg.t === "board-snapshot") to?.board.receiveSnapshot(e.msg);
       if (e.msg.t === "board-reply") {
-        if (e.msg.code !== "ok") errors.push(e.msg);
+        if (e.msg.code !== "ok" && e.msg.code !== "board_stale") errors.push(e.msg);
         if (to?.heldReplies) to.heldReplies.push(e.msg);
         else to?.board.reply(e.msg);
       }
@@ -47,7 +49,7 @@ function room(now = Date.now) {
     if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
     p.resume = joined.msg.resume;
     deliver(r.effects.filter((e) => e !== joined));
-    p.board.joined(joined.msg.board, joined.msg.boardEpoch);
+    p.board.joined(joined.msg.boardEpoch, { board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled });
   };
 
   return {
@@ -55,11 +57,12 @@ function room(now = Date.now) {
     errors,
     arrive(name: string): Person {
       const p: Person = {
-        name, conn: "", resume: null, sent: [], notices: [], heldReplies: null, remoteChanges: 0,
+        name, conn: "", resume: null, sent: [], notices: [], heldReplies: null, heldUpdates: null, remoteChanges: 0,
         board: new Board({
           send: (update) => {
             p.sent.push(update);
-            deliver(rooms.board(p.conn, update));
+            if (p.heldUpdates) p.heldUpdates.push(update);
+            else deliver(rooms.board(p.conn, update));
           },
           changed: (remote) => { if (remote) p.remoteChanges++; },
           notice: (message) => { p.notices.push(message); },
@@ -76,6 +79,7 @@ function room(now = Date.now) {
       deliver(rooms.leave(p.conn));
     },
     rejoin: join,
+    deliverUpdate: (p: Person, update: BoardUpdate) => deliver(rooms.board(p.conn, update)),
   };
 }
 
@@ -153,7 +157,7 @@ describe("Board sync", () => {
       for (const [field, value] of Object.entries({ id, text: id, done: false, doneBy: null, by: "Host", pos })) map.set(field, value);
       return map;
     }));
-    r.rooms.board(host.conn, { t: "board", seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    r.rooms.board(host.conn, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
     r.drop(bo);
@@ -233,20 +237,20 @@ describe("Board sync", () => {
     expect(bo.board.content.notes).toBe("");
   });
 
-  it("sends a big paste in pieces the server accepts", () => {
+  it("sends a big paste as one update the server accepts", () => {
     const r = room();
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
     const paste = "漢字かな交じり🙂".repeat(Math.floor(MAX_NOTES / 9));
     expect(ada.board.editNotes(paste)).toBeNull();
     settle();
-    expect(ada.sent.length).toBeGreaterThan(1);
+    expect(ada.sent).toHaveLength(1);
     for (const { update } of ada.sent) expect(fromBase64(update)!.byteLength).toBeLessThanOrEqual(MAX_BOARD_UPDATE_BYTES);
     expect(r.errors).toEqual([]);
     expect(bo.board.content.notes).toBe(paste);
   });
 
-  it("sends a big paste made offline in pieces after the rejoin", () => {
+  it("sends a big paste made offline after the rejoin", () => {
     const r = room();
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
@@ -259,7 +263,7 @@ describe("Board sync", () => {
     expect(bo.board.content.notes).toBe(paste);
   });
 
-  it("clears fragmented notes in updates that fit on the wire", () => {
+  it("clears fragmented notes in one update that fits on the wire", () => {
     const r = room();
     const host = r.arrive("Host");
     const seed = new Y.Doc();
@@ -272,14 +276,14 @@ describe("Board sync", () => {
       notes.insert(i, "x");
     }
     for (let i = 0; i < parts.length; i += 100) {
-      r.rooms.board(host.conn, { t: "board", seq: i + 1, update: toBase64(Y.mergeUpdates(parts.slice(i, i + 100))) });
+      r.rooms.board(host.conn, { t: "board", generation: 0, seq: i + 1, update: toBase64(Y.mergeUpdates(parts.slice(i, i + 100))) });
     }
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
     expect(ada.board.content.notes).toBe("x".repeat(2400));
     expect(ada.board.editNotes("")).toBeNull();
     settle();
-    expect(ada.sent.length).toBeGreaterThan(1);
+    expect(ada.sent).toHaveLength(1);
     for (const { update } of ada.sent) expect(fromBase64(update)!.byteLength).toBeLessThanOrEqual(MAX_BOARD_UPDATE_BYTES);
     expect(r.errors).toEqual([]);
     expect(ada.board.content.notes).toBe("");
@@ -291,16 +295,18 @@ describe("Board sync", () => {
     const r = room(() => serverTime);
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
-    for (let seq = 100; seq < 100 + BOARD_BURST; seq++) {
-      r.rooms.board(ada.conn, { t: "board", seq, update: "AAA=" });
+    for (let i = 0; i < 30; i++) {
+      ada.board.editNotes("x".repeat(i + 1));
+      vi.advanceTimersByTime(BOARD_FLUSH_MS);
     }
+    ada.sent.length = 0;
 
     ada.board.editNotes("First");
     vi.advanceTimersByTime(BOARD_FLUSH_MS);
     expect(r.errors).toEqual([{ t: "board-reply", seq: ada.sent[0]?.seq, code: "board_slow_down" }]);
     expect(ada.board.pending).toBe(true);
     ada.board.editNotes("First, then second");
-    expect(bo.board.content.notes).toBe("");
+    expect(bo.board.content.notes).toBe("x".repeat(30));
     expect(ada.sent).toHaveLength(1);
 
     serverTime += 200;
@@ -312,13 +318,14 @@ describe("Board sync", () => {
     expect(ada.board.pending).toBe(false);
   });
 
-  it("resyncs after a full-board refusal and keeps a later independent removal", () => {
+  it("keeps checklist edits made while a notes refusal is in flight", () => {
     const r = room();
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
     const seed = "x".repeat(MAX_NOTES - 1000);
     ada.board.editNotes(seed);
     ada.board.addItem("Already shared");
+    ada.board.addItem("To tick");
     settle();
     const id = ada.board.content.items[0]!.id;
 
@@ -331,19 +338,168 @@ describe("Board sync", () => {
     r.rejoin(ada);
     expect(ada.heldReplies).toEqual([expect.objectContaining({ code: "board_full" })]);
     ada.board.remove(id);
-    ada.board.addItem("Depends on the refused range");
+    ada.board.setDone(ada.board.content.items[0]!.id, true);
+    ada.board.addItem("Added during refusal");
     const reply = ada.heldReplies[0]!;
     ada.heldReplies = null;
     ada.board.reply(reply);
     settle();
 
-    expect(ada.board.content).toEqual({ notes: authoritative, items: [] });
+    expect(ada.board.content.notes).toBe(authoritative);
+    expect(ada.board.content.items.map(({ text, done }) => [text, done])).toEqual([["To tick", true], ["Added during refusal", false]]);
+    expect(ada.board.refusedNotes).toBe(seed + "a".repeat(1000));
     expect(bo.board.content).toEqual(ada.board.content);
-    expect(ada.notices).toEqual(["Couldn't share your notes edit and 1 other board change. Notes hold up to 20,000 characters."]);
+    expect(ada.notices).toEqual(["Couldn't share your notes edit. Notes hold up to 20,000 characters."]);
     ada.board.addItem("Works after resync");
     settle();
-    expect(texts(bo.board)).toEqual(["Works after resync"]);
+    expect(texts(bo.board)).toEqual(["To tick", "Added during refusal", "Works after resync"]);
     expect(r.arrive("Server snapshot").board.content).toEqual(ada.board.content);
+  });
+
+  it("resends the same batch after a lost reply on a live socket", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldReplies = [];
+    ada.board.editNotes("first");
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(bo.board.content.notes).toBe("first");
+    expect(ada.board.pending).toBe(false);
+    ada.board.editNotes("first, then second");
+    vi.advanceTimersByTime(BOARD_SAVING_MS);
+    expect(ada.board.pending).toBe(true);
+    expect(bo.board.content.notes).toBe("first");
+    ada.heldReplies = null;
+    vi.advanceTimersByTime(BOARD_ACK_MS);
+    expect(ada.sent[1]).toEqual(ada.sent[0]);
+    expect(ada.sent).toHaveLength(3);
+    expect(bo.board.content.notes).toBe("first, then second");
+    expect(bo.remoteChanges).toBe(2);
+    expect(ada.board.pending).toBe(false);
+  });
+
+  it("replaces a full note atomically after editing it offline", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const original = "A".repeat(MAX_NOTES);
+    const replacement = "漢".repeat(MAX_NOTES);
+    ada.board.editNotes(original);
+    settle();
+    let partial = false;
+    bo.board.onRemoteNotes(({ after }) => { partial ||= after !== original && after !== replacement; });
+    r.drop(ada);
+    expect(ada.board.editNotes(replacement)).toBeNull();
+    r.rejoin(ada);
+    settle();
+    expect(partial).toBe(false);
+    expect(ada.board.content.notes).toBe(replacement);
+    expect(bo.board.content.notes).toBe(replacement);
+    expect(r.arrive("Late arrival").board.content.notes).toBe(replacement);
+  });
+
+  it("admits a small encoded deletion with more than half of the offline queue free", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    r.arrive("Bo");
+    r.drop(ada);
+    for (let i = 0; i < 36; i++) {
+      expect(ada.board.editNotes((i % 2 ? "字" : "音").repeat(4000))).toBeNull();
+    }
+    const full = ada.board.content.notes + "学".repeat(16_000);
+    expect(ada.board.editNotes(full)).toBeNull();
+    // About 480 kB of inserts are queued. Clearing the note only adds a delete set.
+    expect(ada.board.editNotes("")).toBeNull();
+    expect(ada.board.content.notes).toBe("");
+  });
+
+  it("compacts notes history at full visible size while two tabs have in-flight edits", () => {
+    const r = room();
+    const seeder = r.arrive("Seed");
+    const seed = new Y.Doc();
+    const notes = seed.getText("notes");
+    let seq = 0;
+    seed.on("update", (bytes: Uint8Array) => {
+      vi.advanceTimersByTime(BOARD_FLUSH_MS * 10);
+      r.deliverUpdate(seeder, { t: "board", generation: 0, seq: ++seq, update: toBase64(bytes) });
+    });
+    seed.transact(() => {
+      notes.insert(0, "字".repeat(MAX_NOTES - 2));
+      seed.getArray("items").push(Array.from({ length: MAX_BOARD_ITEMS }, (_, i) => {
+        const row = new Y.Map();
+        for (const [key, value] of Object.entries({
+          id: String(i), text: `${i}`.padEnd(MAX_ITEM_TEXT, "行"), by: "Seed", done: false, doneBy: null, pos: "V",
+        })) row.set(key, value);
+        return row;
+      }));
+    });
+    let changes = 0;
+    while (Y.encodeStateAsUpdate(seed).byteLength < 188 * 1024) {
+      seed.transact(() => {
+        for (let i = 0; i < 50; i++) {
+          const index = changes++ * 2;
+          notes.delete(index, 1);
+          notes.insert(index, "音");
+        }
+      });
+      if (changes >= 5000) throw new Error("could not seed near the compaction threshold");
+    }
+    const host = r.arrive("Host");
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+
+    // Ada's batch was applied but she missed the reply. Bo's went out before compaction
+    // and reaches the server after it. Only Bo's changes should be replayed.
+    ada.heldReplies = [];
+    ada.board.editNotes(`A${ada.board.content.notes}`);
+    settle();
+    expect(ada.heldReplies).toMatchObject([{ code: "ok" }]);
+    bo.heldUpdates = [];
+    bo.board.editNotes(`${bo.board.content.notes}B`);
+    settle();
+    const [old] = bo.heldUpdates;
+    expect(old).toBeDefined();
+    const first = old!.generation;
+    for (let i = 0; i < 350 && bo.heldUpdates.length < 2; i++) {
+      const current = host.board.content.notes;
+      const at = (changes + i) * 2 + 1;
+      expect(host.board.editNotes(current.slice(0, at) + "音" + current.slice(at + 1))).toBeNull();
+      vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    }
+    const rebased = bo.heldUpdates[1];
+    expect(rebased?.generation).toBeGreaterThan(first);
+    bo.heldUpdates = null;
+    r.deliverUpdate(bo, old!);
+    r.deliverUpdate(bo, rebased!);
+    settle();
+    const fresh = r.arrive("Server snapshot");
+    for (const board of [ada.board, bo.board, fresh.board]) expect(board.content).toEqual(host.board.content);
+    expect(fresh.board.content.notes).toMatch(/^A[音字]+B$/);
+    expect(fresh.board.content.notes).toHaveLength(MAX_NOTES);
+    expect(ada.notices).toEqual([]);
+    expect(bo.notices).toEqual([]);
+    expect(r.errors).toEqual([]);
+  });
+
+  it("keeps ordering keys short under repeated moves in one gap", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    for (const text of ["anchor", "one", "two", "three"]) ada.board.addItem(text);
+    settle();
+    for (let i = 0; i < 2000; i++) {
+      const [, moving] = ada.board.content.items;
+      expect(ada.board.move(moving!.id, 1)).toBeNull();
+      vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    }
+    const result = r.rooms.join("inspect", ROOM, "Inspect", state, null);
+    const joined = result.effects.find((e) => e.kind === "send" && e.msg.t === "joined");
+    if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("could not load board");
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, fromBase64(joined.msg.board)!);
+    const keys = doc.getArray<Y.Map<unknown>>("items").toArray().map((row) => String(row.get("pos")));
+    expect(Math.max(...keys.map((key) => key.length))).toBeLessThan(BOARD_COMPACT_POSITION);
+    expect(joined.msg.boardGeneration).toBeGreaterThan(0);
+    expect(texts(ada.board)).toEqual(["anchor", "one", "two", "three"]);
   });
 
   it("does not resend acknowledged deletions, and replays a deletion whose reply was lost", () => {

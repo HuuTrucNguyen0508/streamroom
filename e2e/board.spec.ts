@@ -242,6 +242,42 @@ test("the mobile Board shows pending work and explains a refused notes edit", as
   await expect(notes(observer)).toHaveValue("Shared again");
 });
 
+test("a refused offline paste leaves the full shared note intact", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  const original = "A".repeat(20_000);
+  const authoritative = `${original.slice(0, -1)}B`;
+  const paste = "漢".repeat(20_000);
+  await notes(ben).fill(original);
+  await expect(notes(ada)).toHaveValue(original);
+  await hold(ada);
+  await expect(ada.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+  await notes(ada).fill(paste);
+  await expect(notes(ada)).toHaveValue(paste);
+  await notes(ben).fill(authoritative);
+
+  const observer = await friend(browser, "Observer");
+  await join(observer, url, "Observer");
+  await observer.getByTestId("board-toggle").click();
+  await expect(notes(observer)).toHaveValue(authoritative);
+  await release(ada);
+
+  const panel = ada.getByTestId("board-panel");
+  await expect(panel.getByText("Couldn't share your notes edit. Notes hold up to 20,000 characters.")).toBeVisible();
+  for (const page of [ada, ben, observer]) {
+    await expect.poll(() => notes(page).evaluate((el: HTMLTextAreaElement, expected) => ({
+      intact: el.value === expected, length: el.value.length,
+    }), authoritative)).toEqual({ intact: true, length: 20_000 });
+  }
+  await ada.getByText("Unshared notes draft").click();
+  await expect(ada.getByRole("textbox", { name: "Unshared notes draft" })).toHaveValue(paste);
+});
+
 test("board screenshots", async ({ browser, baseURL }) => {
   const dir = process.env.BOARD_SHOTS;
   test.skip(!dir, "Set BOARD_SHOTS to a folder to take screenshots of the board.");

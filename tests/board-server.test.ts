@@ -2,7 +2,7 @@ import * as Y from "yjs";
 import { describe, expect, it } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { SignalingSession } from "../src/server/signaling.ts";
-import { MAX_BOARD_ITEMS, MAX_BOARD_STATE_BYTES, MAX_BOARD_UPDATE_BYTES, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { MAX_BOARD_ITEMS, MAX_BOARD_STATE_BYTES, MAX_BOARD_UPDATE_BYTES, BOARD_TOKEN_BYTES, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { parseClientMessage, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
@@ -19,8 +19,14 @@ function sent(effects: Effect[], to: string): ServerMessage[] {
   return effects.flatMap((e) => (e.kind === "send" && e.to === to ? [e.msg] : []));
 }
 
-function sendBoard(rooms: Rooms, conn: string, update: string, seq = 1): Effect[] {
-  return rooms.board(conn, { t: "board", seq, update });
+const sequences = new WeakMap<Rooms, Map<string, number>>();
+
+function sendBoard(rooms: Rooms, conn: string, update: string, seq?: number, generation = 0): Effect[] {
+  const members = sequences.get(rooms) ?? new Map<string, number>();
+  sequences.set(rooms, members);
+  const next = seq ?? (members.get(conn) ?? 0) + 1;
+  members.set(conn, next);
+  return rooms.board(conn, { t: "board", seq: next, generation, update });
 }
 
 function join(rooms: Rooms, conn: string, resume: string | null = null) {
@@ -52,18 +58,33 @@ function row(id: string, fields: Record<string, unknown> = {}) {
 describe("board messages", () => {
   it("accepts a base64 update up to the size limit", () => {
     const update = toBase64(new Uint8Array(MAX_BOARD_UPDATE_BYTES).fill(7));
-    expect(parseClientMessage(JSON.stringify({ t: "board", seq: 7, update }))).toEqual({ t: "board", seq: 7, update });
+    expect(parseClientMessage(JSON.stringify({ t: "board", seq: 7, generation: 0, update }))).toEqual({ t: "board", seq: 7, generation: 0, update });
   });
 
   it("rejects updates that are empty, too big, or not base64", () => {
     for (const update of ["", "not base64!", "AAA", 42, null, toBase64(new Uint8Array(MAX_BOARD_UPDATE_BYTES + 1))]) {
-      expect(parseClientMessage(JSON.stringify({ t: "board", seq: 1, update }))).toBeNull();
+      expect(parseClientMessage(JSON.stringify({ t: "board", seq: 1, generation: 0, update }))).toBeNull();
     }
+  });
+
+  it("requires a non-negative safe integer generation", () => {
+    for (const generation of [undefined, -1, 0.1, "1", Number.MAX_SAFE_INTEGER + 1]) {
+      expect(parseClientMessage(JSON.stringify({ t: "board", seq: 1, generation, update: "AAA=" }))).toBeNull();
+    }
+  });
+
+  it("keeps the previous frame limit for non-board messages", () => {
+    const oversizedPing = JSON.stringify({ t: "ping", pad: "x".repeat(64 * 1024) });
+    expect(parseClientMessage(oversizedPing)).toBeNull();
+    const { rooms } = setup();
+    expect(new SignalingSession(rooms, "a").receive(oversizedPing)).toEqual([
+      { kind: "close", to: "a", reason: "message too large" },
+    ]);
   });
 
   it("requires a positive safe integer sequence number for the reply", () => {
     for (const seq of [undefined, 0, -1, 0.1, "1", Number.MAX_SAFE_INTEGER + 1]) {
-      expect(parseClientMessage(JSON.stringify({ t: "board", seq, update: "AAA=" }))).toBeNull();
+      expect(parseClientMessage(JSON.stringify({ t: "board", seq, generation: 0, update: "AAA=" }))).toBeNull();
     }
   });
 });
@@ -90,6 +111,34 @@ describe("Rooms board", () => {
     expect(boardText(join(rooms, "c").board)).toBe("bring snacks");
   });
 
+  it("acknowledges a retried sequence without applying or relaying it again", () => {
+    const { rooms } = setup();
+    const a = join(rooms, "a");
+    join(rooms, "b");
+    const ada = client(a.board);
+    const notes = ada.doc.getText("notes");
+    notes.insert(0, "accepted");
+    sendBoard(rooms, "a", ada.updates[0]!, 1);
+    notes.insert(notes.length, " rejected duplicate");
+    const retry = sendBoard(rooms, "a", ada.updates[1]!, 1);
+    expect(sent(retry, "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    expect(sent(retry, "b")).toEqual([]);
+    expect(boardText(join(rooms, "c").board)).toBe("accepted");
+  });
+
+  it("returns the current generation and receipt for an already accepted old-generation packet", () => {
+    const { rooms } = setup();
+    join(rooms, "a");
+    const tab = client();
+    tab.doc.getArray("items").push([row("one", { pos: "V".repeat(200) })]);
+    const update = tab.updates[0]!;
+    sendBoard(rooms, "a", update, 1);
+    const stale = sent(sendBoard(rooms, "a", update, 1), "a");
+    expect(stale).toMatchObject([{
+      t: "board-reply", code: "board_stale", seq: 1, generation: 1, settled: { code: "ok", seq: 1 },
+    }]);
+  });
+
   it("merges edits two people made at once", () => {
     const { rooms } = setup();
     const a = join(rooms, "a");
@@ -113,29 +162,27 @@ describe("Rooms board", () => {
     ada.doc.getText("notes").insert(0, "kept");
     sendBoard(rooms, "a", ada.updates[0]!);
     const effects = sendBoard(rooms, "a", toBase64(new TextEncoder().encode("definitely not a yjs update")));
-    expect(sent(effects, "a")).toEqual([{ t: "board-reply", seq: 1, code: "board_invalid", message: expect.any(String), board: expect.any(String) }]);
+    expect(sent(effects, "a")).toMatchObject([{ t: "board-reply", code: "board_invalid", message: expect.any(String), board: expect.any(String) }]);
     expect(sent(effects, "b")).toEqual([]);
     expect(boardText(join(rooms, "c").board)).toBe("kept");
   });
 
-  it("keeps the existing board when a valid checklist would exceed the encoded state cap", () => {
-    const { rooms, now } = setup();
-    join(rooms, "a");
+  it("compacts long keys and preserves the order and content of existing rows", () => {
+    const { rooms } = setup();
+    const first = join(rooms, "a");
     const ada = client();
-    const pos = "V".repeat(MAX_BOARD_UPDATE_BYTES - 2000);
-    let refused: ServerMessage[] = [];
-    let accepted = 0;
-    for (let i = 0; i < 40 && refused.length === 0; i++) {
-      now.t += 1000;
-      ada.doc.getArray("items").push([row(`item-${i}`, { pos })]);
-      refused = sent(sendBoard(rooms, "a", ada.updates.at(-1)!), "a").filter((m) => m.t === "board-reply" && m.code !== "ok");
-      if (refused.length === 0) accepted++;
-    }
-    expect(refused).toEqual([{ t: "board-reply", seq: 1, code: "board_full", message: expect.any(String), board: expect.any(String) }]);
-    expect(accepted).toBe(Math.floor(MAX_BOARD_STATE_BYTES / (pos.length + 100)));
-    const board = join(rooms, "b").board;
-    expect(client(board).doc.getArray("items").length).toBe(accepted);
-    expect(fromBase64(board)!.byteLength).toBeLessThanOrEqual(MAX_BOARD_STATE_BYTES);
+    ada.doc.getArray("items").push([row("two", { pos: "V".repeat(200) }), row("one", { pos: "A" })]);
+    expect(sent(sendBoard(rooms, "a", ada.updates[0]!), "a")).toMatchObject([
+      { t: "board-snapshot", generation: 1, settled: { seq: 1, code: "ok" } },
+    ]);
+    const next = join(rooms, "b");
+    expect(next.boardEpoch).toBe(first.boardEpoch);
+    expect(next.boardGeneration).toBe(1);
+    expect(client(next.board).doc.getArray("items").toJSON()).toEqual([
+      { id: "one", text: "one", done: false, doneBy: null, by: "Ada", pos: "00w" },
+      { id: "two", text: "two", done: false, doneBy: null, by: "Ada", pos: "01s" },
+    ]);
+    expect(fromBase64(next.board)!.byteLength).toBeLessThan(MAX_BOARD_STATE_BYTES);
   });
 
   it.each(["items", "notes"] as const)("rejects a concurrent addition that exceeds the %s limit", (kind) => {
@@ -157,7 +204,7 @@ describe("Rooms board", () => {
     }
     sendBoard(rooms, "a", ada.updates[0]!);
     const rejected = sendBoard(rooms, "b", bo.updates[0]!);
-    expect(sent(rejected, "b")).toEqual([{ t: "board-reply", seq: 1, code: "board_full", message: expect.any(String), board: expect.any(String) }]);
+    expect(sent(rejected, "b")).toMatchObject([{ t: "board-reply", code: "board_full", message: expect.any(String), board: expect.any(String) }]);
     expect(sent(rejected, "a")).toEqual([]);
     rooms.leave("seed");
     const board = client(join(rooms, "c").board);
@@ -183,7 +230,7 @@ describe("Rooms board", () => {
     const ada = client();
     edit(ada.doc);
     const rejected = sendBoard(rooms, "a", ada.updates[0]!);
-    expect(sent(rejected, "a")).toEqual([{ t: "board-reply", seq: 1, code: "board_invalid", message: expect.any(String), board: expect.any(String) }]);
+    expect(sent(rejected, "a")).toMatchObject([{ t: "board-reply", code: "board_invalid", message: expect.any(String), board: expect.any(String) }]);
     expect(sent(rejected, "b")).toEqual([]);
     expect(join(rooms, "c").board).toBe(a.board);
   });
@@ -193,7 +240,7 @@ describe("Rooms board", () => {
     join(rooms, "a");
     const ada = client();
     ada.doc.getArray("items").push([row("one", { text: "x".repeat(201) })]);
-    expect(sent(sendBoard(rooms, "a", ada.updates[0]!), "a")).toEqual([{ t: "board-reply", seq: 1, code: "board_full", message: expect.any(String), board: expect.any(String) }]);
+    expect(sent(sendBoard(rooms, "a", ada.updates[0]!), "a")).toMatchObject([{ t: "board-reply", code: "board_full", message: expect.any(String), board: expect.any(String) }]);
   });
 
   it.each(["insert", "delete"])("refuses an update with an unintegrated %s dependency", (kind) => {
@@ -206,7 +253,7 @@ describe("Rooms board", () => {
     if (kind === "insert") notes.insert(notes.length, " later");
     else notes.delete(0, notes.length);
     const rejected = sendBoard(rooms, "a", ada.updates[1]!);
-    expect(sent(rejected, "a")).toEqual([{ t: "board-reply", seq: 1, code: "board_invalid", message: expect.any(String), board: expect.any(String) }]);
+    expect(sent(rejected, "a")).toMatchObject([{ t: "board-reply", code: "board_invalid", message: expect.any(String), board: expect.any(String) }]);
     expect(sent(rejected, "b")).toEqual([]);
     expect(join(rooms, "c").board).toBe(a.board);
   });
@@ -222,10 +269,30 @@ describe("Rooms board", () => {
     };
     for (let i = 0; i < 30; i++) expect(sent(send(), "b")).toHaveLength(1);
     const refused = send();
-    expect(sent(refused, "a")).toEqual([{ t: "board-reply", seq: 1, code: "board_slow_down" }]);
+    expect(sent(refused, "a")).toEqual([{ t: "board-reply", seq: 31, code: "board_slow_down" }]);
     expect(sent(refused, "b")).toEqual([]);
     now.t += 100;
     expect(sent(sendBoard(rooms, "a", ada.updates.at(-1)!), "b")).toHaveLength(1);
+  });
+
+  it("charges a token for each started 16 KiB", () => {
+    const { rooms, now } = setup();
+    join(rooms, "a");
+    const ada = client();
+    const note = ada.doc.getText("notes");
+    const send = () => sendBoard(rooms, "a", toBase64(Y.mergeUpdates(ada.updates.splice(0).map((update) => fromBase64(update)!))));
+    for (let i = 0; i < 7; i++) {
+      if (note.length) note.delete(0, note.length);
+      note.insert(0, "字".repeat(MAX_NOTES));
+      expect(fromBase64(ada.updates.at(-1)!)!.byteLength).toBeGreaterThan(3 * BOARD_TOKEN_BYTES);
+      expect(sent(send(), "a")).toMatchObject([{ code: "ok" }]);
+    }
+    note.delete(0, note.length);
+    note.insert(0, "音".repeat(MAX_NOTES));
+    const update = toBase64(Y.mergeUpdates(ada.updates.map((update) => fromBase64(update)!)));
+    expect(sent(sendBoard(rooms, "a", update, 8), "a")).toMatchObject([{ code: "board_slow_down" }]);
+    now.t += 200;
+    expect(sent(sendBoard(rooms, "a", update, 8), "a")).toMatchObject([{ code: "ok" }]);
   });
 
   it("keeps a dropped member's rate limit when they come back", () => {
@@ -240,7 +307,7 @@ describe("Rooms board", () => {
     rooms.leave("a");
     join(rooms, "a2", a.resume);
     ada.doc.getText("notes").insert(0, "a");
-    expect(sent(sendBoard(rooms, "a2", ada.updates.at(-1)!), "a2")).toEqual([{ t: "board-reply", seq: 1, code: "board_slow_down" }]);
+    expect(sent(sendBoard(rooms, "a2", ada.updates.at(-1)!, 31), "a2")).toEqual([{ t: "board-reply", seq: 31, code: "board_slow_down" }]);
   });
 
   it("wipes the board when the room empties, and gives the next room at the invite a new epoch", () => {
@@ -278,8 +345,8 @@ describe("Rooms board", () => {
     join(rooms, "a");
     join(rooms, "b");
     const ada = client();
-    ada.doc.getText("notes").insert(0, "via the wire");
-    const effects = new SignalingSession(rooms, "a", ROOM).receive(JSON.stringify({ t: "board", seq: 42, update: ada.updates[0] }));
+    ada.doc.getText("notes").insert(0, "字".repeat(MAX_NOTES));
+    const effects = new SignalingSession(rooms, "a", ROOM).receive(JSON.stringify({ t: "board", seq: 42, generation: 0, update: ada.updates[0] }));
     expect(sent(effects, "b")).toEqual([{ t: "board", update: ada.updates[0] }]);
     expect(sent(effects, "a")).toEqual([{ t: "board-reply", seq: 42, code: "ok" }]);
   });

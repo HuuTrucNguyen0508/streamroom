@@ -1,7 +1,7 @@
 // Signaling protocol shared by the server and the browser.
 // Everything that crosses the wire is parsed here; the rest of the code trusts these types.
 
-import { isBoardUpdate } from "./board.ts";
+import { BOARD_MAX_UPDATE_BASE64, isBoardUpdate } from "./board.ts";
 
 /** Seats per room: the host picks a number when creating it. Mesh calls get heavy past ~10. */
 export const DEFAULT_SEATS = 3;
@@ -13,7 +13,8 @@ export function parseSeats(v: unknown): number | null {
   const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v;
   return typeof n === "number" && Number.isInteger(n) && n >= MIN_SEATS && n <= MAX_SEATS ? n : null;
 }
-export const MAX_MESSAGE_BYTES = 64 * 1024;
+export const MAX_NON_BOARD_MESSAGE_BYTES = 64 * 1024;
+export const MAX_MESSAGE_BYTES = BOARD_MAX_UPDATE_BASE64 + 128;
 /** Clients ping this often. */
 export const PING_INTERVAL_MS = 20_000;
 /**
@@ -157,19 +158,24 @@ export type JoinError = "full" | "locked";
 export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | "slow_down";
 
 /** One base64 Yjs update with a sequence number local to the tab. */
-export type BoardUpdate = { t: "board"; seq: number; update: string };
+export type BoardUpdate = { t: "board"; seq: number; generation: number; update: string };
 export type BoardRejection = { code: "board_full" | "board_invalid"; message: string };
+/** The highest sequence this tab has accepted or permanently refused. */
+export type BoardSettlement = { seq: number } & ({ code: "ok" } | BoardRejection);
+/** The current Yjs history and the receiving tab's last settled batch. */
+export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null };
 export type BoardReply =
   | { t: "board-reply"; seq: number; code: "ok" }
   | { t: "board-reply"; seq: number; code: "board_slow_down" }
-  | ({ t: "board-reply"; seq: number; board: string } & BoardRejection);
+  | ({ t: "board-reply"; seq: number; code: "board_stale" } & BoardSnapshot)
+  | ({ t: "board-reply"; seq: number } & BoardRejection & BoardSnapshot);
 
 export type ServerMessage =
   /**
    * `board`: the room's whole board as one update. `boardEpoch` names this room's lifetime: a room
    * that emptied and started again at the same invite has a new one, and a board of its own.
    */
-  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string }
+  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
   /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
@@ -180,6 +186,7 @@ export type ServerMessage =
   | { t: "chat"; entry: ChatEntry }
   /** A friend's board update, relayed as they sent it. */
   | { t: "board"; update: string }
+  | ({ t: "board-snapshot" } & BoardSnapshot)
   | BoardReply
   | { t: "pong" };
 
@@ -310,7 +317,7 @@ export function parseClientMessage(raw: string): ClientMessage | null {
   } catch {
     return null;
   }
-  if (!isObject(v)) return null;
+  if (!isObject(v) || (v.t !== "board" && raw.length > MAX_NON_BOARD_MESSAGE_BYTES)) return null;
   switch (v.t) {
     case "join": {
       const name = cleanName(v.name);
@@ -335,8 +342,10 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       return body === null ? null : { t: "chat", body };
     }
     case "board":
-      return typeof v.seq === "number" && Number.isSafeInteger(v.seq) && v.seq > 0 && isBoardUpdate(v.update)
-        ? { t: "board", seq: v.seq, update: v.update }
+      return typeof v.seq === "number" && Number.isSafeInteger(v.seq) && v.seq > 0
+          && typeof v.generation === "number" && Number.isSafeInteger(v.generation) && v.generation >= 0
+          && isBoardUpdate(v.update)
+        ? { t: "board", seq: v.seq, generation: v.generation, update: v.update }
         : null;
     case "ping":
       return { t: "ping" };

@@ -1,28 +1,35 @@
 // The room's shared board: a checklist and free-form notes, kept as one Yjs document.
 
-/** One update on the wire, decoded. Big local edits are split into transactions that fit. */
-export const MAX_BOARD_UPDATE_BYTES = 16 * 1024;
-/**
- * The whole board, encoded. Room for every item and the notes at their limits in three-byte
- * characters (about 120 KB), plus the document's own bookkeeping.
- */
+/** One atomic update and the whole live board share the same decoded size limit. */
 export const MAX_BOARD_STATE_BYTES = 256 * 1024;
+export const MAX_BOARD_UPDATE_BYTES = MAX_BOARD_STATE_BYTES;
+export const BOARD_COMPACT_BYTES = MAX_BOARD_STATE_BYTES * 0.75;
+export const BOARD_TOKEN_BYTES = 16 * 1024;
+export const BOARD_MAX_UPDATE_BASE64 = Math.ceil(MAX_BOARD_UPDATE_BYTES / 3) * 4;
 export const MAX_BOARD_ITEMS = 100;
 export const MAX_ITEM_TEXT = 200;
 export const MAX_NOTES = 20_000;
-/** Leave room for the rest of the item and its Yjs update header. */
-export const MAX_BOARD_POSITION = MAX_BOARD_UPDATE_BYTES - 1024;
+export const MAX_BOARD_POSITION = 15 * 1024;
+export const BOARD_COMPACT_POSITION = 96;
 export const BOARD_POSITION_RE = /^[0-9A-Za-z]+$/;
 /** Board updates per member: a burst of this many, refilled at one per BOARD_REFILL_MS. */
 export const BOARD_BURST = 30;
 export const BOARD_REFILL_MS = 100;
 
-const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const MAX_UPDATE_BASE64 = Math.ceil(MAX_BOARD_UPDATE_BYTES / 3) * 4;
+const NON_BASE64 = /[^A-Za-z0-9+/]/;
 
-/** A board update as it travels: base64, non-empty, no bigger than MAX_BOARD_UPDATE_BYTES decoded. */
+function isBase64(value: string): boolean {
+  const end = value.length - (value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0);
+  return value.length % 4 === 0 && !NON_BASE64.test(value.slice(0, end));
+}
+
+/** A board update as it travels: base64, non-empty, within the decoded byte limit. */
 export function isBoardUpdate(v: unknown): v is string {
-  return typeof v === "string" && v.length > 0 && v.length <= MAX_UPDATE_BASE64 && BASE64_RE.test(v) && decodedLength(v) <= MAX_BOARD_UPDATE_BYTES;
+  return typeof v === "string" && v.length > 0 && v.length <= BOARD_MAX_UPDATE_BASE64 && isBase64(v) && decodedLength(v) <= MAX_BOARD_UPDATE_BYTES;
+}
+
+export function boardUpdateCost(update: string): number {
+  return Math.max(1, Math.ceil(decodedLength(update) / BOARD_TOKEN_BYTES));
 }
 
 function decodedLength(b64: string): number {
@@ -37,9 +44,27 @@ export function toBase64(bytes: Uint8Array): string {
 
 /** Null when the text isn't base64. */
 export function fromBase64(b64: string): Uint8Array | null {
-  if (!BASE64_RE.test(b64)) return null;
+  if (!isBase64(b64)) return null;
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+/** Include the row ID in the key so even concurrent moves into the same gap leave room. */
+export function orderKey(pos: unknown, id: string): string {
+  let suffix = "";
+  for (let i = 0; i < id.length; i++) suffix += id.charCodeAt(i).toString(16).padStart(4, "0");
+  suffix = suffix.replace(/[0-9a-f]/g, (digit) => "abcdefghijklmnop".charAt(parseInt(digit, 16)));
+  return `${typeof pos === "string" ? pos : legacyPosition(pos)}0${suffix}1`;
+}
+
+/** Map old numeric positions to strings that sort in the same order, including negative positions. */
+function legacyPosition(pos: unknown): string {
+  const bits = new DataView(new ArrayBuffer(8));
+  bits.setFloat64(0, typeof pos === "number" && Number.isFinite(pos) ? pos || 0 : 0);
+  const value = bits.getBigUint64(0);
+  const sign = 1n << 63n;
+  const sortable = value & sign ? BigInt.asUintN(64, ~value) : value ^ sign;
+  return `V${sortable.toString(16).padStart(16, "0")}`;
 }
