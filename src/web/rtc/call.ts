@@ -748,8 +748,9 @@ export class Call {
     remote.away = false;
     if (info.state.share) remote.shareStreams.add(info.state.share.streamId);
     this.applyVolumes(remote);
-    if (remote.link) remote.link.resendOffer();
-    else this.connect(remote);
+    // A link that isn't carrying data may be one the friend already gave up on: start over.
+    if (remote.link?.alive) remote.link.resendOffer();
+    else this.replaceLink(remote);
   }
 
   private onRemoteTrack(remote: Remote, track: MediaStreamTrack, streams: readonly MediaStream[]): void {

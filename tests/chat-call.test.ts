@@ -1492,6 +1492,31 @@ describe("links that outlive a signaling drop", () => {
     expect(signals().at(-1)).toMatchObject({ to: dana.id, data: { description: { type: "answer" } } });
   });
 
+  it("starts over with a friend whose link stopped carrying data, instead of resending into it", () => {
+    const call = start(dana, eli);
+    const [danaPc, eliPc] = pcs();
+    for (const pc of [danaPc!, eliPc!]) {
+      pc.signalingState = "have-local-offer";
+      pc.localDescription = { type: "offer", sdp: "offer-sdp" };
+    }
+    // Our blip: the link to Dana failed meanwhile, and she may have built a new one.
+    signal.events!.drop();
+    danaPc!.connectionState = "failed";
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], room: { hostId: member, locked: false, members: [me, dana, eli] } });
+    expect(danaPc!.closed).toBe(true);
+    expect(eliPc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(3);
+    expect(signals().map((s) => [s.to, s.data.description?.sdp])).toEqual([[eli.id, "offer-sdp"]]);
+    // Dana's blip: her link was carrying data when she left, and stopped before she was back.
+    signal.events!.message({ t: "member-left", id: dana.id });
+    expect(seat(call, dana.id)).toMatchObject({ away: true });
+    pcs()[2]!.connectionState = "failed";
+    signal.events!.message({ t: "member-joined", member: dana });
+    expect(pcs()[2]!.closed).toBe(true);
+    expect(pcs()).toHaveLength(4);
+    expect(seat(call, dana.id)).toMatchObject({ away: false });
+  });
+
   it("closes links it kept when the room turns it away on return", () => {
     const call = start(dana);
     signal.events!.drop();
