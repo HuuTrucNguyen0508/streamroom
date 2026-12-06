@@ -9,6 +9,8 @@ import {
   BOARD_ROOM_BURST,
   BOARD_TOKEN_BYTES,
   MAX_BOARD_ITEMS,
+  MAX_BOARD_NEW_CLIENTS,
+  MAX_BOARD_OWNERS,
   MAX_BOARD_STATE_BYTES,
   MAX_BOARD_UPDATE_BYTES,
   MAX_NOTES,
@@ -68,6 +70,44 @@ function rawStructUpdate(clientId: number, clock: number, info: 0 | 10, length: 
   writeVarUint(bytes, length);
   writeVarUint(bytes, 0); // empty delete set
   return toBase64(new Uint8Array(bytes));
+}
+
+/**
+ * Hand-built Yjs v1 update that gives each clientId one valid Item section followed by an empty
+ * section for the same clientId. Y.decodeUpdate sees every Item, while Y.applyUpdate keeps only
+ * the trailing empty section and advances no clocks.
+ */
+function duplicateSectionUpdate(clientIds: number[]): string {
+  const bytes: number[] = [];
+  writeVarUint(bytes, clientIds.length * 2);
+  for (const clientId of clientIds) {
+    const doc = new Y.Doc();
+    doc.clientID = clientId;
+    let raw: Uint8Array = Uint8Array.of();
+    doc.on("update", (u: Uint8Array) => { raw = u; });
+    doc.getText("notes").insert(0, "a");
+    doc.destroy();
+    // Strip leading numClients (1 byte for 1) and trailing delete set (1 byte for 0).
+    for (let i = 1; i < raw.length - 1; i++) bytes.push(raw[i]!);
+    // Trailing empty section for the same clientId: 0 structs, clientId, clock 0.
+    writeVarUint(bytes, 0);
+    writeVarUint(bytes, clientId);
+    writeVarUint(bytes, 0);
+  }
+  writeVarUint(bytes, 0); // empty delete set
+  return toBase64(new Uint8Array(bytes));
+}
+
+function multiClientUpdate(clientIds: number[]): string {
+  const parts: Uint8Array[] = [];
+  for (const clientId of clientIds) {
+    const doc = new Y.Doc();
+    doc.clientID = clientId;
+    doc.on("update", (u: Uint8Array) => parts.push(u));
+    doc.getText("notes").insert(0, "x");
+    doc.destroy();
+  }
+  return toBase64(Y.mergeUpdates(parts));
 }
 
 /** A client document, and the updates its edits produce, base64 as they'd travel. */
@@ -529,5 +569,62 @@ describe("Rooms board", () => {
     boGen1.getText("notes").insert(0, "gen1 ");
     expect(sent(sendBoard(rooms, "b", boGen1Update, 3, 1), "b")).toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
     boGen1.destroy();
+  });
+
+  it("ignores phantom clientIDs in duplicate-section updates, caps new clientIDs per update, and compacts at the owner cap", () => {
+    const { rooms, now } = setup();
+    const adaWriter = "AAAAAAAAAAAAAAAAAAAA05";
+    const boWriter = "AAAAAAAAAAAAAAAAAAAA06";
+    join(rooms, "a", null, adaWriter);
+    join(rooms, "b", null, boWriter);
+
+    // 1. A duplicate-section flood naming many clientIDs is refused with board_invalid.
+    const floodIds = Array.from({ length: 50 }, (_, i) => 10_000 + i);
+    expect(sent(sendBoard(rooms, "a", duplicateSectionUpdate(floodIds), 1), "a")).toMatchObject([
+      { t: "board-reply", seq: 1, code: "board_invalid" },
+    ]);
+
+    // 2. Even a small duplicate-section update (<= MAX_BOARD_NEW_CLIENTS) must not claim ownership
+    //    because no client clock grew in the doc's state vector: Bo can still claim those IDs.
+    sendBoard(rooms, "a", duplicateSectionUpdate([20_001, 20_002]), 2);
+    expect(sent(sendBoard(rooms, "b", multiClientUpdate([20_001, 20_002]), 1), "b")).toEqual([
+      { t: "board-reply", seq: 1, code: "ok" },
+    ]);
+
+    // 3. A legitimate writer spanning up to MAX_BOARD_NEW_CLIENTS (e.g. old + new staging IDs after rebase)
+    //    is accepted, while exceeding MAX_BOARD_NEW_CLIENTS in one update is refused.
+    const rebaseIds = Array.from({ length: MAX_BOARD_NEW_CLIENTS }, (_, i) => 30_000 + i);
+    expect(sent(sendBoard(rooms, "a", multiClientUpdate(rebaseIds), 3), "a")).toEqual([
+      { t: "board-reply", seq: 3, code: "ok" },
+    ]);
+    const tooManyIds = Array.from({ length: MAX_BOARD_NEW_CLIENTS + 1 }, (_, i) => 31_000 + i);
+    expect(sent(sendBoard(rooms, "a", multiClientUpdate(tooManyIds), 4), "a")).toMatchObject([
+      { t: "board-reply", seq: 4, code: "board_invalid" },
+    ]);
+
+    // 4. Hard cap at MAX_BOARD_OWNERS: filling to the cap stays on generation 0, and the next new
+    //    clientID triggers compaction (generation 1) and resets owners.
+    const existingOwners = 2 + MAX_BOARD_NEW_CLIENTS;
+    let nextClient = 40_000;
+    let seq = 5;
+    let remaining = MAX_BOARD_OWNERS - existingOwners;
+    while (remaining > 0) {
+      const batchSize = Math.min(MAX_BOARD_NEW_CLIENTS, remaining);
+      const ids = Array.from({ length: batchSize }, () => nextClient++);
+      now.t += 1_000;
+      const reply = sent(sendBoard(rooms, "a", multiClientUpdate(ids), seq++), "a");
+      expect(reply).toEqual([{ t: "board-reply", seq: seq - 1, code: "ok" }]);
+      remaining -= batchSize;
+    }
+
+    // One more new clientID pushes past MAX_BOARD_OWNERS -> triggers compaction to generation 1.
+    now.t += 1_000;
+    const compacted = sent(sendBoard(rooms, "a", multiClientUpdate([nextClient++]), seq++), "a");
+    expect(compacted).toMatchObject([{ t: "board-snapshot", generation: 1 }]);
+
+    // After compaction reset owners, Bo can claim a clientID that Ada previously owned in generation 0.
+    expect(sent(sendBoard(rooms, "b", multiClientUpdate([30_000]), 2, 1), "b")).toEqual([
+      { t: "board-reply", seq: 2, code: "ok" },
+    ]);
   });
 });

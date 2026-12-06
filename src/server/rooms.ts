@@ -15,6 +15,8 @@ import {
   BOARD_ROOM_REFILL_MS,
   BOARD_TOKEN_BYTES,
   MAX_BOARD_ITEMS,
+  MAX_BOARD_NEW_CLIENTS,
+  MAX_BOARD_OWNERS,
   MAX_BOARD_POSITION,
   MAX_BOARD_STATE_BYTES,
   MAX_BOARD_WRITERS,
@@ -480,18 +482,28 @@ export class Rooms {
       return reply({ t: "board-reply", seq, ...problem, ...snapshot() });
     };
     const bytes = fromBase64(update);
-    const introduced = bytes ? updateClients(bytes, board.owners, writer) : null;
-    if (!bytes || !introduced) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
-    const next = applied(board.encoded, bytes);
-    if (next === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+    if (!bytes || !updateAllowed(bytes, board.owners, writer)) {
+      return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+    }
+    const candidate = applied(board.encoded, bytes);
+    if (candidate === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+    const { doc: next, grown } = candidate;
     try {
+      const introduced: number[] = [];
+      for (const client of grown) {
+        const owner = board.owners.get(client);
+        if (owner !== undefined && owner !== writer) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+        if (owner === undefined) introduced.push(client);
+      }
+      if (introduced.length > MAX_BOARD_NEW_CLIENTS) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
       const problem = boardProblem(next);
       if (problem) return refuse(problem);
       let encoded = Y.encodeStateAsUpdate(next);
       let compactClient: number | null = null;
       const items = next.getArray<Y.Map<unknown>>("items");
       const compact = encoded.byteLength >= BOARD_COMPACT_BYTES
-        || items.toArray().some((item) => String(item.get("pos")).length >= BOARD_COMPACT_POSITION);
+        || items.toArray().some((item) => String(item.get("pos")).length >= BOARD_COMPACT_POSITION)
+        || board.owners.size + introduced.length > MAX_BOARD_OWNERS;
       if (compact) {
         if (!take(board.compactBucket, ROOM_COMPACT_LIMIT, now)) {
           return reply({ t: "board-reply", seq, code: "board_slow_down" });
@@ -573,35 +585,44 @@ function boardProblem(doc: Y.Doc): BoardRejection | null {
   return null;
 }
 
-/** Reject GC/Skip structs and structs under another writer's Yjs clientID. Returns newly claimed clientIDs. */
-function updateClients(bytes: Uint8Array, owners: Map<number, string>, writer: string): Set<number> | null {
+/** Reject GC/Skip structs, structs under another writer's Yjs clientID, or too many new clientIDs. */
+function updateAllowed(bytes: Uint8Array, owners: Map<number, string>, writer: string): boolean {
   let decoded: ReturnType<typeof Y.decodeUpdate>;
   try {
     decoded = Y.decodeUpdate(bytes);
   } catch {
-    return null;
+    return false;
   }
-  const introduced = new Set<number>();
+  const unowned = new Set<number>();
   for (const struct of decoded.structs) {
-    if (!(struct instanceof Y.Item)) return null;
+    if (!(struct instanceof Y.Item)) return false;
     const owner = owners.get(struct.id.client);
-    if (owner !== undefined && owner !== writer) return null;
-    if (owner === undefined) introduced.add(struct.id.client);
+    if (owner !== undefined && owner !== writer) return false;
+    if (owner === undefined) {
+      unowned.add(struct.id.client);
+      if (unowned.size > MAX_BOARD_NEW_CLIENTS) return false;
+    }
   }
-  return introduced;
+  return true;
 }
 
-/** A copy of the board with the update applied, or null when the update is malformed. The board itself is untouched. */
-function applied(board: Uint8Array, bytes: Uint8Array): Y.Doc | null {
+/** A copy of the board with the update applied and the clientIDs whose clock grew, or null when malformed. */
+function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: number[] } | null {
   const next = new Y.Doc();
   try {
     Y.applyUpdate(next, board);
+    const before = Y.decodeStateVector(Y.encodeStateVector(next));
     Y.applyUpdate(next, bytes);
+    const after = Y.decodeStateVector(Y.encodeStateVector(next));
+    const grown: number[] = [];
+    for (const [client, clock] of after) {
+      if (clock > (before.get(client) ?? 0)) grown.push(client);
+    }
+    return { doc: next, grown };
   } catch {
     next.destroy();
     return null;
   }
-  return next;
 }
 
 /** Drop deleted structs and rebalance the live rows in their existing order. */
