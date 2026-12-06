@@ -1546,6 +1546,66 @@ describe("links that outlive a signaling drop", () => {
     expect(signals().map((s) => s.to)).toEqual([dana.id]);
   });
 
+  describe("a friend whose page died and who came back as someone new", () => {
+    const dana2 = { ...dana, id: "zdana00002" as MemberId, session: "dana2-s1" };
+
+    it("drops the old seat at once when its link is down, with no tones", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      signal.events!.message({ t: "member-left", id: dana.id });
+      old!.connectionState = "disconnected";
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      expect(old!.closed).toBe(true);
+      expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana2.id, false]]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("drops the old seat once its link stops working, with no tones", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      signal.events!.message({ t: "member-left", id: dana.id });
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      // Still connected: it may be a different Dana mid-blip.
+      expect(call.view.members.map((m) => [m.id, m.away])).toEqual([[dana.id, true], [dana2.id, false]]);
+      old!.become("disconnected");
+      expect(old!.closed).toBe(true);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("drops the old seat without a tone when its other end closes after the new arrival", async () => {
+      const call = start(dana);
+      signal.events!.message({ t: "member-left", id: dana.id });
+      signal.events!.message({ t: "member-joined", member: dana2 });
+      pcs()[0]!.ctl().lose();
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cues).toEqual([]);
+    });
+
+    it("drops the old seat when we come back from our own blip to find them there", () => {
+      const call = start(dana);
+      signal.events!.drop();
+      pcs()[0]!.connectionState = "disconnected";
+      rejoin(member, [dana2]);
+      expect(pcs()[0]!.closed).toBe(true);
+      expect(call.view.members.map((m) => m.id)).toEqual([dana2.id]);
+    });
+
+    it("leaves an away friend alone when someone with another name arrives, or nobody does", async () => {
+      const call = start(dana);
+      const [old] = pcs();
+      signal.events!.message({ t: "member-left", id: dana.id });
+      old!.become("disconnected");
+      signal.events!.message({ t: "member-joined", member: eli });
+      expect(old!.closed).toBe(false);
+      expect(call.view.members.map((m) => [m.name, m.away])).toEqual([["Dana", true], ["Eli", false]]);
+      expect(cues).toEqual(["join"]);
+    });
+  });
+
   it("keeps a link whose other end opens a second control channel", () => {
     start(dana);
     const [pc] = pcs();

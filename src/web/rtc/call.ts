@@ -492,7 +492,10 @@ export class Call {
           for (const m of members) {
             const remote = this.remotes.get(m.id);
             if (remote) this.returned(remote, m);
-            else this.addRemote(m);
+            else {
+              this.addRemote(m);
+              this.dropGhost(m.name);
+            }
           }
         } else {
           // A new id: friends know us as someone new, so every connection starts over.
@@ -533,10 +536,11 @@ export class Call {
         if (known) this.returned(known, msg.member);
         else {
           this.addRemote(msg.member);
-          // Back within moments after a blip: neither chime.
+          // Back within moments after a blip, or after their page died: neither chime.
+          const ghost = this.dropGhost(msg.member.name);
           const back = this.leaving.get(msg.member.name);
           if (back) { clearTimeout(back); this.leaving.delete(msg.member.name); }
-          else this.cue("join");
+          else if (!ghost) this.cue("join");
         }
         this.emit();
         return;
@@ -656,7 +660,10 @@ export class Call {
         signal: (data) => this.sendSignal(id, link, data),
         track: (track, streams) => this.onRemoteTrack(remote, track, streams),
         channel: (dc) => (dc.label === DRAW_LABEL ? this.draw.channel(id, dc) : this.transfers.channel(id, dc)),
-        change: () => this.emit(),
+        change: () => {
+          if (remote.away) this.dropGhost(remote.info.name);
+          this.emit();
+        },
         lost: () => this.linkLost(remote),
       },
     );
@@ -724,9 +731,12 @@ export class Call {
   /** The other end closed or replaced its connection. Only an open link reports it, and every replaced link is closed. */
   private linkLost(remote: Remote): void {
     if (remote.away) {
-      // Gone for real; their downloads keep the rest of the grace (the gone timer).
-      this.dropRemote(remote.info.id);
-      this.leaveCue(remote.info.name);
+      // Gone for real; their downloads keep the rest of the grace (the gone timer). No tone if
+      // they're already back under a new id.
+      if (!this.dropGhost(remote.info.name)) {
+        this.dropRemote(remote.info.id);
+        this.leaveCue(remote.info.name);
+      }
     } else if (this.online) this.replaceLink(remote);
     // Offline: our `joined` builds the new link.
     else this.closeLink(remote);
@@ -736,6 +746,21 @@ export class Call {
   private markAway(remote: Remote): void {
     remote.away = true;
     if (!this.goneTimers.has(remote.info.id)) this.startGoneTimer(remote.info.id);
+  }
+
+  /**
+   * A friend whose page died and who came back as someone new (a fresh browser has no token, so the
+   * server can't say the old id is gone) leaves an away seat with their name behind. Once its link
+   * stops working, it's them: drop it silently. Names aren't unique, so this only ever drops away
+   * seats, and only beside a present one with the same name. True when there is such an away seat,
+   * dropped or not yet: that's their return, so neither a join nor a leave tone.
+   */
+  private dropGhost(name: string): boolean {
+    const seats = [...this.remotes.values()].filter((r) => r.info.name === name);
+    const away = seats.filter((r) => r.away);
+    if (away.length === 0 || away.length === seats.length) return false;
+    for (const r of away) if (!(r.link?.alive && r.link.state === "connected")) this.dropRemote(r.info.id);
+    return true;
   }
 
   /** A friend we still hold is in the room again, by their `member-joined` or our own `joined`. */
