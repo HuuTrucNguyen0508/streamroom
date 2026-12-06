@@ -1,7 +1,7 @@
 import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
 
@@ -264,23 +264,27 @@ describe("Board sync", () => {
   });
 
   it("clears fragmented notes in one update that fits on the wire", () => {
-    const r = room();
+    let serverTime = 0;
+    const r = room(() => serverTime);
     const host = r.arrive("Host");
     const seed = new Y.Doc();
     const notes = seed.getText("notes");
     const parts: Uint8Array[] = [];
     seed.on("update", (update: Uint8Array) => parts.push(update));
-    for (let i = 0; i < 2400; i++) {
-      // Each character has a different author, so the clear needs thousands of delete ranges.
+    const count = MAX_BOARD_OWNERS;
+    for (let i = 0; i < count; i++) {
+      // Each character has a different author, so the clear needs many delete ranges.
       seed.clientID = 0xf0000000 + i;
       notes.insert(i, "x");
     }
-    for (let i = 0; i < parts.length; i += 100) {
-      r.rooms.board(host.conn, { t: "board", generation: 0, seq: i + 1, update: toBase64(Y.mergeUpdates(parts.slice(i, i + 100))) });
+    let seq = 1;
+    for (let i = 0; i < parts.length; i += MAX_BOARD_NEW_CLIENTS) {
+      serverTime += 1000;
+      r.rooms.board(host.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(Y.mergeUpdates(parts.slice(i, i + MAX_BOARD_NEW_CLIENTS))) });
     }
     const ada = r.arrive("Ada");
     const bo = r.arrive("Bo");
-    expect(ada.board.content.notes).toBe("x".repeat(2400));
+    expect(ada.board.content.notes).toBe("x".repeat(count));
     expect(ada.board.editNotes("")).toBeNull();
     settle();
     expect(ada.sent).toHaveLength(1);
