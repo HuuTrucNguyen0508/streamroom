@@ -1266,6 +1266,7 @@ describe("links that outlive a signaling drop", () => {
     createDataChannel(label: string) { const c = new FakeChannel(label); this.channels.push(c); return c; }
     close() { this.closed = true; }
     getTransceivers() { return []; }
+    addTransceiver(track: unknown) { return { sender: { track, getParameters: () => ({ encodings: [] }) }, currentDirection: null, stop() {} }; }
     getConfiguration() { return {}; }
     setConfiguration() {}
     async setRemoteDescription(d: { type: string; sdp: string }) { await this.hold; this.remoteDescription = d; this.signalingState = d.type === "offer" ? "have-remote-offer" : "stable"; }
@@ -1533,11 +1534,32 @@ describe("links that outlive a signaling drop", () => {
     expect(pcs()).toHaveLength(2);
   });
 
-  it("closes links it kept when the room turns it away on return", () => {
-    const call = start(dana);
+  it.each(["full", "locked"] as const)("lets go of the whole call when the room turns it away on return (%s)", async (code) => {
+    vi.useFakeTimers();
+    FakePC.all = [];
+    vi.stubGlobal("RTCPeerConnection", FakePC);
+    const call = joinWithMic();
+    const video = { kind: "video", stop: vi.fn(), addEventListener() {}, getSettings: () => ({}) };
+    const sharing = call.startShare("text");
+    await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
+    capture.resolve!({ id: "screen", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video] } as unknown as MediaStream);
+    await sharing;
+    capture.resolve = null;
+    signal.events!.message({ t: "member-joined", member: dana });
+    const voice = (call as unknown as { voice: { disposed: boolean } }).voice;
     signal.events!.drop();
-    signal.events!.message({ t: "error", code: "full", message: "full" });
+    const sent = call.sendChat("are you there?");
+    signal.events!.message({ t: "error", code, message: code });
+    expect(await sent).toBe(false);
+    expect(call.view.phase).toBe(code);
     expect(pcs()[0]!.closed).toBe(true);
     expect(call.view.members).toEqual([]);
+    expect(voice.disposed).toBe(true);
+    expect(video.stop).toHaveBeenCalled();
+    expect(call.view.localScreen).toBeNull();
+    // Nothing goes out any more, not even what a timer would have sent.
+    signal.sent = [];
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(signal.sent).toEqual([]);
   });
 });

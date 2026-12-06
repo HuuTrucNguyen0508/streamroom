@@ -383,6 +383,7 @@ export class Call {
 
   leave(): void {
     this.closed = true;
+    this.online = false;
     if (this.iceTimer) clearTimeout(this.iceTimer);
     this.iceTimer = null;
     // A clean leave gives the seat up, so a reload shouldn't claim one.
@@ -613,12 +614,9 @@ export class Call {
         if (msg.code === "full" || msg.code === "locked") {
           // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
           // the old page), so drop the token and don't let the lobby promise a held seat. The server
-          // still keeps the departure for its grace, for a client that retries in place.
-          clearResume(this.roomId);
-          this.sig.close();
-          this.online = false;
-          // Links kept from before the drop would go on carrying media into a call we're not in.
-          for (const id of [...this.remotes.keys()]) this.dropRemote(id);
+          // still keeps the departure for its grace, for a client that retries in place. Links kept
+          // from before the drop, the mic and any share all stop: we're not in this call any more.
+          this.leave();
           this.setPhase(msg.code);
         } else if (msg.code === "slow_down") {
           this.notice = "You're sending messages too fast. Wait a moment and try again.";
