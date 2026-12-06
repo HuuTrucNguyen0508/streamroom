@@ -195,6 +195,7 @@ test("the mobile Board traps keyboard focus and returns it on close", async ({ b
   const dialog = page.getByRole("dialog", { name: "Board" });
   const close = dialog.getByRole("button", { name: "Close board" });
   const download = dialog.getByTestId("board-download");
+  await expect(dialog.getByTestId("board-add")).toBeFocused();
   await download.focus();
   await page.keyboard.press("Tab");
   await expect(close).toBeFocused();
