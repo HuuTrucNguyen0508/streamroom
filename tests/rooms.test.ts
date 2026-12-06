@@ -420,6 +420,21 @@ describe("keeping a member id across a drop", () => {
     expect(rooms.info(ROOM)!.hostId).toBe(a.memberId);
   });
 
+  it("gives host back to the first of two hosts who drop in turn, whichever returns first", () => {
+    for (const order of [["a", "b"], ["b", "a"]] as const) {
+      const { rooms } = setup();
+      const a = joinOk(rooms, "a");
+      const b = joinOk(rooms, "b");
+      const c = joinOk(rooms, "c");
+      rooms.leave("a"); // b is host
+      rooms.leave("b"); // c is host
+      expect(rooms.info(ROOM)!.hostId).toBe(c.memberId);
+      const tokens = { a: a.joined.resume, b: b.joined.resume };
+      for (const who of order) expect(rooms.join(`${who}2`, ROOM, who.toUpperCase(), state, tokens[who], true)).toMatchObject({ ok: true });
+      expect(rooms.info(ROOM)!.hostId).toBe(a.memberId);
+    }
+  });
+
   it("leaves host where it went for a host back under a new id, or a friend who wasn't host", () => {
     const { rooms } = setup();
     const a = joinOk(rooms, "a");

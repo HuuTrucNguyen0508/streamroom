@@ -235,7 +235,9 @@ export class Rooms {
     const wasHost = room.hostId === member.id;
     // A client whose `joined` was lost still holds the previous token, so it resumes this departure too.
     const tokens = member.previousResume ? [member.resume, member.previousResume] : [member.resume];
-    const record: Departed = { tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
+    // When hosts drop one after another, host goes back to the first of them, whoever returns first.
+    const claimed = [...this.departed.values()].some((d) => d.wasHost && d.roomId === room.id && d.instance === room.instance && d.expiresAt > this.now());
+    const record: Departed = { tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate && !claimed, chatTokens: member.chatTokens, chatRefilledAt: member.chatRefilledAt, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
     for (const token of tokens) this.departed.set(token, record);
 
     if (room.members.length === 0) {
