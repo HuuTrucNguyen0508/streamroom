@@ -6,6 +6,7 @@ import {
   MAX_PINGS,
   MAX_STROKES,
   MAX_STROKE_POINTS,
+  PING_EVERY_MS,
   PING_MS,
   POINTER_IDLE_MS,
   STROKE_FADE_MS,
@@ -285,6 +286,36 @@ describe("Draw", () => {
     draw.send({ t: "ping", s: host, x: 0.1, y: 0.1 });
     expect(a).toEqual([`${bob}:ping`]);
     expect(b).toEqual([`${bob}:ping`, `${alice}:ping`]);
+  });
+
+  it("takes in one ping per friend per PING_EVERY_MS, however fast they come", () => {
+    const { draw, toHost, toBob, tick } = setup();
+    const heard: string[] = [];
+    draw.onEvent((e) => { if (e.k === "mark") heard.push(e.author); });
+    toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.1, y: 0.1 }));
+    for (let i = 0; i < 50; i++) toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.2, y: 0.2 }));
+    // Another friend isn't held back by Bob's flood.
+    toHost.receive(encodeDraw({ t: "ping", s: host, x: 0.3, y: 0.3 }));
+    tick(PING_EVERY_MS);
+    toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.4, y: 0.4 }));
+    expect(heard).toEqual([bob, host, bob]);
+    expect(draw.board.visible(host, 0).find((m) => m.author === bob)?.pings.map((p) => p.x)).toEqual([0.1, 0.4]);
+  });
+
+  it("keeps telling the other listeners when one of them throws", () => {
+    const { draw, toBob, changes } = setup();
+    const heard: string[] = [];
+    const error = console.error;
+    console.error = () => {};
+    try {
+      draw.onEvent(() => { throw new Error("broken listener"); });
+      draw.onEvent((e) => heard.push(e.k));
+      toBob.receive(encodeDraw({ t: "move", s: host, x: 0.5, y: 0.5 }));
+    } finally {
+      console.error = error;
+    }
+    expect(heard).toEqual(["mark"]);
+    expect(changes()).toBe(1);
   });
 
   it("refuses a second channel from the same member", () => {

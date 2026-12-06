@@ -124,11 +124,11 @@ describe("Glass", () => {
   });
 
   it("draws a ping on our share as a round stroke, leaving the friend's pointer in the middle", () => {
-    const { glass, toBob, last } = setup();
+    const { glass, draw, toBob, last } = setup();
     glass.update(screen("s1"), me);
     last().accept();
     last().sent.length = 0;
-    toBob.receive(encodeDraw({ t: "ping", s: other, x: 0.5, y: 0.5 }));
+    draw.send({ t: "ping", s: other, x: 0.5, y: 0.5 });
     expect(last().sent).toEqual([]);
     toBob.receive(encodeDraw({ t: "ping", s: me, x: 0.5, y: 0.5 }));
     const marks = last().sent.map((m) => m.m as { t: string; x?: number; y?: number });

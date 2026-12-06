@@ -1,15 +1,20 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { MemberId } from "../../shared/protocol.ts";
-import { PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type VisibleMarks } from "../rtc/draw.ts";
+import { PING_EVERY_MS, PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type VisibleMarks } from "../rtc/draw.ts";
 
 /** Pointer moves go out at most this often; pen points go out as they come. */
 const MOVE_EVERY_MS = 33;
 /** Pen points closer than this (fraction of the picture) to the last one are skipped. */
 const MIN_STEP = 0.0015;
-/** Clicks closer together than this make one ping, so a double-click doesn't stack two. */
-const PING_EVERY_MS = 400;
 /** A ping's ring grows to full size over this long. */
 const PING_GROW_MS = 450;
+/** A fainter echo rolls out from the ring this often until the ping starts to fade. */
+const PING_ECHO_MS = 900;
+/** A click this soon after the window comes to the front was to bring it there, not to ping. */
+const FOCUS_CLICK_MS = 300;
+/** A press that moves further than this (CSS pixels) before letting go is a drag, not a ping. */
+const PING_SLOP_PX = 6;
+const NAME_FONT = '600 12px "Bricolage Grotesque Variable", system-ui, sans-serif';
 
 interface Props {
   draw: Draw;
@@ -172,9 +177,23 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
     const frame = canvas?.parentElement;
     if (!canvas || !frame || active) return;
     let lastAt = -Infinity;
+    let focusedAt = -Infinity;
+    /** Where the press began, or null when it began somewhere a click shouldn't ping. */
+    let press: { x: number; y: number } | null = null;
+    const focused = () => { focusedAt = performance.now(); };
+    const visible = () => { if (!document.hidden) focused(); };
+    const onDown = (ev: PointerEvent) => {
+      // A click that brings the window forward, or that only takes focus away from a text field
+      // (to type M again, say), isn't meant for everyone.
+      const typing = document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement;
+      press = performance.now() - focusedAt < FOCUS_CLICK_MS || typing ? null : { x: ev.clientX, y: ev.clientY };
+    };
     const onClick = (ev: MouseEvent) => {
+      const start = press;
+      press = null;
       // The picture only: not the caption, its buttons, or a note over the share.
-      if (ev.button !== 0 || !(ev.target instanceof HTMLVideoElement || ev.target === canvas)) return;
+      if (ev.button !== 0 || !start || !(ev.target instanceof HTMLVideoElement || ev.target === canvas)) return;
+      if (Math.hypot(ev.clientX - start.x, ev.clientY - start.y) > PING_SLOP_PX) return;
       const p = locateOn(canvas, video.current, ev, false);
       const now = performance.now();
       if (!p || now - lastAt < PING_EVERY_MS) return;
@@ -182,8 +201,16 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       draw.send({ t: "ping", s: share, ...p });
       onPingRef.current();
     };
+    window.addEventListener("focus", focused);
+    document.addEventListener("visibilitychange", visible);
+    frame.addEventListener("pointerdown", onDown);
     frame.addEventListener("click", onClick);
-    return () => frame.removeEventListener("click", onClick);
+    return () => {
+      window.removeEventListener("focus", focused);
+      document.removeEventListener("visibilitychange", visible);
+      frame.removeEventListener("pointerdown", onDown);
+      frame.removeEventListener("click", onClick);
+    };
   }, [draw, share, video, active]);
 
   return <canvas ref={canvasRef} class={active ? "draw-layer is-active" : "draw-layer"} data-testid="draw-layer" aria-hidden="true" />;
@@ -200,7 +227,7 @@ function locateOn(canvas: HTMLCanvasElement, v: HTMLVideoElement | null, ev: Mou
   return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
 }
 
-const still = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+const reducedMotion = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
 
 /**
  * Everyone's marks on one share. `at` turns picture fractions into canvas pixels, and `scale` is
@@ -214,7 +241,7 @@ export function paintMarks(
   names: ReadonlyMap<MemberId, string>,
   selfId: MemberId | null,
 ): void {
-  const reduce = still();
+  const reduce = reducedMotion?.matches ?? false;
   for (const m of marks) {
     const color = colorFor(m.author);
     const name = names.get(m.author) ?? "";
@@ -287,7 +314,7 @@ function paintPointer(ctx: CanvasRenderingContext2D, x: number, y: number, color
 
 /** A name pill with its top-left corner at (x, y), in CSS pixels. */
 function paintName(ctx: CanvasRenderingContext2D, name: string, color: string, x: number, y: number): void {
-  ctx.font = '600 12px "Bricolage Grotesque Variable", system-ui, sans-serif';
+  ctx.font = NAME_FONT;
   const tw = ctx.measureText(name).width;
   ctx.fillStyle = color;
   ctx.beginPath();
@@ -299,8 +326,8 @@ function paintName(ctx: CanvasRenderingContext2D, name: string, color: string, x
 }
 
 /**
- * A ping: a ring that springs open around a dot, with a fainter echo rolling outward, then the
- * whole mark fades. Under reduced motion the ring is drawn at full size from the start, with no echo.
+ * A ping: a ring that springs open around a dot, with fainter echoes rolling outward until the whole
+ * mark fades. Under reduced motion the ring is drawn at full size from the start, with no echoes.
  */
 function paintPing(ctx: CanvasRenderingContext2D, x: number, y: number, age: number, color: string, name: string, scale: number, reduce: boolean): void {
   const t = Math.min(1, age / PING_GROW_MS);
@@ -322,8 +349,8 @@ function paintPing(ctx: CanvasRenderingContext2D, x: number, y: number, age: num
     ctx.lineWidth = width;
     ctx.stroke();
   };
-  if (!reduce && age < PING_GROW_MS * 2) {
-    const echo = age / (PING_GROW_MS * 2);
+  if (!reduce && age < PING_MS - PING_FADE_MS) {
+    const echo = (age % PING_ECHO_MS) / PING_ECHO_MS;
     ctx.globalAlpha = alpha * (1 - echo) * 0.7;
     ring(r + 22 * echo, 2);
     ctx.globalAlpha = alpha;
@@ -336,6 +363,12 @@ function paintPing(ctx: CanvasRenderingContext2D, x: number, y: number, age: num
   ctx.strokeStyle = "rgb(10 9 20 / 0.85)";
   ctx.lineWidth = 1.5;
   ctx.stroke();
-  if (name) paintName(ctx, name, color, 24, -10);
+  if (name) {
+    // The name goes on the left where the right edge would cut it off.
+    ctx.font = NAME_FONT;
+    const pill = ctx.measureText(name).width + 14;
+    const left = x + (24 + pill) * scale > ctx.canvas.width;
+    paintName(ctx, name, color, left ? -24 - pill : 24, -10);
+  }
   ctx.restore();
 }

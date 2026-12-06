@@ -60,8 +60,19 @@ test("a click on a friend's screen pings that spot for both of you, then fades",
     await picture(ben!);
     await expect(ben!.getByTestId("draw-layer")).toHaveCSS("pointer-events", "none");
 
+    // A drag across the picture isn't a ping.
+    const box = (await ben!.locator(".stage-frame video").boundingBox())!;
+    await ben!.mouse.move(box.x + 100, box.y + 100);
+    await ben!.mouse.down();
+    await ben!.mouse.move(box.x + 160, box.y + 140, { steps: 5 });
+    await ben!.mouse.up();
+    await ben!.waitForTimeout(300);
+    expect(await painted(ada!)).toBe(0);
+
     await ping(ben!);
     await expect.poll(() => painted(ada!), { message: "Ada sees Ben's ping on her preview" }).toBeGreaterThan(200);
+    // Ada is watching the screen Ben pinged: her screen reader hears who did.
+    await expect(ada!.getByTestId("ping-announcer")).toHaveText("Ben pinged this screen");
     await expect.poll(() => painted(ben!), { message: "Ben sees his own ping" }).toBeGreaterThan(200);
     await ada!.screenshot({ path: "test-results/ping-sharer.png" });
     // Pinging doesn't pick up the pen.
@@ -118,6 +129,20 @@ test("a snapshot posts the screen and its marks to the chat as a picture", async
     await expect(card).toContainText(/Ada's screen \d\d-\d\d-\d\d\.png/);
     const img = ada!.locator('[data-testid="file-preview"] img');
     await expect.poll(() => img.evaluate((el) => (el as HTMLImageElement).naturalWidth), { message: "Ada's chat shows the snapshot" }).toBeGreaterThan(0);
+    // Ben's ring and name are in the picture: the fake screen is all greens, every mark color isn't.
+    const marked = await img.evaluate((el) => {
+      const pic = el as HTMLImageElement;
+      const c = document.createElement("canvas");
+      c.width = pic.naturalWidth;
+      c.height = pic.naturalHeight;
+      const ctx = c.getContext("2d")!;
+      ctx.drawImage(pic, 0, 0);
+      const data = ctx.getImageData(c.width * 0.4, c.height * 0.4, c.width * 0.2, c.height * 0.2).data;
+      let n = 0;
+      for (let i = 0; i < data.length; i += 4) if (data[i]! > 150 || data[i + 2]! > 150) n++;
+      return n;
+    });
+    expect(marked, "the snapshot carries Ben's ping").toBeGreaterThan(30);
   } finally {
     for (const c of contexts) await c.close();
   }

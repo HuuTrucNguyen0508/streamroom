@@ -38,8 +38,10 @@ import { StatsPanel } from "./StatsPanel.tsx";
 let nextStagedKey = 1;
 /** A share back within this long after its friend's connection blipped is the same share. */
 const SHARE_RETURN_MS = 30_000;
-/** Snapshots wider than this are scaled down, which keeps most under the chat's picture-preview size. */
-const SNAPSHOT_MAX_WIDTH = 1920;
+/** Snapshots longer than this on either side are scaled down, which keeps most under the chat's picture-preview size. */
+const SNAPSHOT_MAX_SIDE = 1920;
+/** How long "Ada pinged this screen" stays in the screen reader's status region. */
+const PING_SAID_MS = 4000;
 
 interface Share {
   id: MemberId | "self";
@@ -199,7 +201,13 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     prevKey.current = shareKey;
   }, [shareKey]);
   // A friend's ping on a screen you aren't watching lights its tab and says who pinged it. It never
-  // moves your stage.
+  // moves your stage. One on the screen you're watching is read out, since the ring can't be.
+  const [pingSaid, setPingSaid] = useState<{ text: string; n: number } | null>(null);
+  useEffect(() => {
+    if (!pingSaid) return;
+    const t = setTimeout(() => setPingSaid(null), PING_SAID_MS);
+    return () => clearTimeout(t);
+  }, [pingSaid]);
   const pingSeen = useRef({ stageId: stage?.id, shares, selfId: view.selfId, members: view.members });
   pingSeen.current = { stageId: stage?.id, shares, selfId: view.selfId, members: view.members };
   useEffect(
@@ -209,8 +217,12 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         if (e.k !== "mark" || e.msg.t !== "ping" || e.author === selfId) return;
         const id: Share["id"] = e.msg.s === selfId ? "self" : e.msg.s;
         const target = live.find((s) => s.id === id);
-        if (!target || id === onStage) return;
+        if (!target) return;
         const who = members.find((m) => m.id === e.author)?.name ?? "A friend";
+        if (id === onStage) {
+          setPingSaid((was) => ({ text: `${who} pinged this screen`, n: (was?.n ?? 0) + 1 }));
+          return;
+        }
         setUnseen((now) => (now.has(id) ? now : new Set([...now, id])));
         setToast(`${who} pinged ${id === "self" ? "your screen" : `${target.name}'s screen`}`);
       }),
@@ -370,6 +382,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           goes unread). One region per message, so one coming or going doesn't re-read the other. */}
       <div class="announcer sr-only" data-testid="announcer">
         <div role="status">{toast}</div>
+        {/* Keyed, so the same friend pinging again is read out again. */}
+        <div role="status" data-testid="ping-announcer">{pingSaid && <span key={pingSaid.n}>{pingSaid.text}</span>}</div>
         <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!document.fullscreenElement) : null}</div>
         <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, view.self.share.preset) : null}</div>
         {/* Keyed by the raise, so the same problem raised again is new content and is read out again. */}
@@ -706,13 +720,26 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     setDrawing(false);
   }, [share.id]);
   const owner = share.id === "self" ? view.selfId : share.id;
-  const names = useMemo(() => new Map(view.members.map((m) => [m.id, m.name])), [view.members]);
+  const names = useMemo(
+    () => new Map([...view.members.map((m) => [m.id, m.name] as const), ...(view.selfId ? [[view.selfId, view.name] as const] : [])]),
+    [view.members, view.selfId, view.name],
+  );
   const ping = useCallback(() => onPick(share.id), [onPick, share.id]);
+  const snapping = useRef(false);
   const snapshot = async () => {
     const video = videoRef.current;
-    if (!video || !owner || video.videoWidth === 0 || video.videoHeight === 0) return;
+    // The video element is reused across screens: right after a switch it can still show the last one.
+    if (snapping.current || !video || !owner || video.srcObject !== share.stream || video.videoWidth === 0 || video.videoHeight === 0) return;
+    snapping.current = true;
+    try {
+      await capture(video, owner);
+    } finally {
+      snapping.current = false;
+    }
+  };
+  const capture = async (video: HTMLVideoElement, owner: MemberId) => {
     onPick(share.id);
-    const shrink = Math.min(1, SNAPSHOT_MAX_WIDTH / video.videoWidth);
+    const shrink = Math.min(1, SNAPSHOT_MAX_SIDE / video.videoWidth, SNAPSHOT_MAX_SIDE / video.videoHeight);
     const w = Math.round(video.videoWidth * shrink);
     const h = Math.round(video.videoHeight * shrink);
     const canvas = document.createElement("canvas");
@@ -760,15 +787,15 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
               <PenIcon width={16} height={16} />
             </button>
           )}
-          {share.stream && owner && (
-            <button class="btn btn-ghost btn-sm" data-testid="snapshot" onClick={() => void snapshot()} aria-label="Post a snapshot of this screen to the chat" title="Snapshot to chat">
-              <CameraIcon width={16} height={16} />
-            </button>
-          )}
           {share.id === "self" && share.stream && <GlassToggle glass={glass} />}
           {drawing && owner && (
             <button class="btn btn-ghost btn-sm" data-testid="draw-clear" onClick={() => draw.send({ t: "clear", s: owner })} aria-label="Clear your drawing" title="Clear your drawing">
               <EraserIcon width={16} height={16} />
+            </button>
+          )}
+          {share.stream && owner && (
+            <button class="btn btn-ghost btn-sm" data-testid="snapshot" onClick={() => void snapshot()} aria-label="Post a snapshot of this screen to the chat" title="Snapshot to chat">
+              <CameraIcon width={16} height={16} />
             </button>
           )}
           {share.id !== "self" && share.hasAudio && share.stream && (
@@ -789,7 +816,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
           {shares.map((s) => (
             <button key={s.id} role="tab" aria-selected={s.id === share.id} class={`switcher-tab${unseen.has(s.id) ? " is-unseen" : ""}`} onClick={() => onPick(s.id)}>
               {s.id === "self" ? "Your screen" : `${s.name}'s screen`}
-              {unseen.has(s.id) && <span class="sr-only"> (new)</span>}
+              {unseen.has(s.id) && <span class="sr-only"> (new activity)</span>}
             </button>
           ))}
         </div>
@@ -962,7 +989,7 @@ function AudioMenu({ open, onToggle, hasMic, mic, speaker, noiseFilter, onNoiseF
           <div role="group" aria-label="Room" class="menu-group">
             <button role="menuitemcheckbox" aria-checked={roomSounds} class="menu-item menu-toggle" data-testid="room-sounds" onClick={() => onRoomSounds(!roomSounds)}>
               <span class="menu-item-title">Room sounds</span>
-              <span class="menu-item-hint">A soft tone when a friend arrives or leaves, and for chat you haven't seen</span>
+              <span class="menu-item-hint">A soft tone when a friend arrives, leaves or pings your screen, and for chat you haven't seen</span>
               <span class="menu-lamp" aria-hidden="true" />
             </button>
           </div>

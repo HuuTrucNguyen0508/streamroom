@@ -31,6 +31,8 @@ export const PING_MS = 3000;
 export const PING_FADE_MS = 600;
 /** Live pings per author on one share; a new one past this pushes out the oldest. */
 export const MAX_PINGS = 3;
+/** One ping per author this often, sent or received: a double-click is one ping, and a flood is ignored. */
+export const PING_EVERY_MS = 500;
 export const MAX_STROKES = 64;
 /** Rooms hold at most 10 members; anything past this is junk from a misbehaving peer. */
 const MAX_SHARES = 16;
@@ -227,6 +229,8 @@ export class Draw {
   private readonly channels = new Map<MemberId, Channel>();
   private readonly listeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: DrawEvent) => void>();
+  /** When each friend's last ping was taken in. */
+  private readonly lastPing = new Map<MemberId, number>();
 
   constructor(
     private readonly selfId: () => MemberId | null,
@@ -243,6 +247,13 @@ export class Draw {
       if (this.channels.get(member) !== dc) return;
       const msg = parseDraw(ev.data);
       if (!msg) return;
+      // Each ping reaches the toast, the tone and Streamroom Glass (as a whole ring of strokes), so a
+      // peer sending them faster than anyone clicks is cut down here.
+      if (msg.t === "ping") {
+        const at = this.now();
+        if (at - (this.lastPing.get(member) ?? -Infinity) < PING_EVERY_MS) return;
+        this.lastPing.set(member, at);
+      }
       this.board.apply(member, msg, this.now());
       this.event({ k: "mark", author: member, msg });
       this.changed();
@@ -259,6 +270,7 @@ export class Draw {
       dc.onclose = null;
     }
     this.channels.delete(member);
+    this.lastPing.delete(member);
     this.board.forget(member);
     this.event({ k: "forget", member });
     this.changed();
@@ -295,7 +307,14 @@ export class Draw {
   }
 
   private event(event: DrawEvent): void {
-    for (const fn of this.eventListeners) fn(event);
+    for (const fn of this.eventListeners) {
+      try {
+        fn(event);
+      } catch (err) {
+        // One listener failing mustn't keep the others, or the repaint, from hearing about it.
+        console.error(err);
+      }
+    }
   }
 
   close(): void {
