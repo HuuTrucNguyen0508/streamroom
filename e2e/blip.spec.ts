@@ -34,6 +34,65 @@ const memberIds = (page: Page) => page.evaluate(() => (window as unknown as { __
 /** Drop this tab's signaling socket the way a network blip would. */
 const blip = (page: Page) => page.evaluate(() => (window as unknown as { __streamroom: { sig: { ws: WebSocket | null } } }).__streamroom.sig.ws?.close());
 
+type Internals = {
+  remotes: Map<string, { info: { name: string }; link: { pc: RTCPeerConnection } | null }>;
+  sig: { ws: WebSocket | null; connect(): void };
+  replaceLink(remote: unknown): void;
+};
+type Win = { __streamroom: Internals; __pcs: Map<string, RTCPeerConnection | undefined>; __retry: boolean };
+
+/** Remember this page's RTCPeerConnection to each friend, by name. */
+const keepPcs = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as Win;
+  w.__pcs = new Map([...w.__streamroom.remotes.values()].map((r) => [r.info.name, r.link?.pc]));
+});
+/** The page still talks to `name` over the RTCPeerConnection it had at keepPcs. */
+const samePc = (page: Page, name: string) => page.evaluate((name) => {
+  const w = window as unknown as Win;
+  const pc = [...w.__streamroom.remotes.values()].find((r) => r.info.name === name)?.link?.pc;
+  return pc !== undefined && pc === w.__pcs.get(name);
+}, name);
+/** Audio packets received and video frames decoded from `name` on this page, and the link's state. */
+const inbound = (page: Page, name: string) => page.evaluate(async (name) => {
+  const w = window as unknown as Win;
+  const pc = [...w.__streamroom.remotes.values()].find((r) => r.info.name === name)?.link?.pc;
+  let packets = 0, frames = 0;
+  (await pc?.getStats())?.forEach((s: { type: string; kind?: string; packetsReceived?: number; framesDecoded?: number }) => {
+    if (s.type !== "inbound-rtp") return;
+    if (s.kind === "audio") packets += s.packetsReceived ?? 0;
+    else frames += s.framesDecoded ?? 0;
+  });
+  return { packets, frames, state: pc?.connectionState ?? "none" };
+}, name);
+/** Drop signaling and keep it down until `release`. */
+const hold = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as Win;
+  w.__retry = false;
+  w.__streamroom.sig.connect = () => { w.__retry = true; };
+  w.__streamroom.sig.ws?.close();
+});
+const release = (page: Page) => page.evaluate(() => {
+  const w = window as unknown as Win;
+  delete (w.__streamroom.sig as Partial<Internals["sig"]>).connect;
+  // The retry already came and went while held: make it now. Otherwise its timer still will.
+  if (w.__retry) w.__streamroom.sig.connect();
+});
+const seatOf = (page: Page, name: string) => page.getByTestId("seat").filter({ hasText: name });
+/** Wait until `read` gives a bigger number than it does now. */
+async function grows(label: string, read: () => Promise<number>, timeout = 8_000): Promise<void> {
+  const start = await read();
+  await expect.poll(read, { message: label, timeout, intervals: [250] }).toBeGreaterThan(start);
+}
+
+async function room(browser: Browser, baseURL: string, names: string[]): Promise<Page[]> {
+  const pages = await Promise.all(names.map((n) => friend(browser, n)));
+  const host = pages[0]!.context().request;
+  await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL }, data: { passphrase } });
+  const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL } })).json()) as { id: string };
+  for (const [i, n] of names.entries()) await join(pages[i]!, `${baseURL}/r/${id}`, n);
+  return pages;
+}
+
 test("a friend who blips keeps their id, their posted file and the viewer's chosen screen", async ({ browser, baseURL }) => {
   const ada = await friend(browser, "Ada"), ben = await friend(browser, "Ben"), cy = await friend(browser, "Cy"), dee = await friend(browser, "Dee");
   try {
@@ -143,10 +202,91 @@ test("a download running when the sender's connection blips picks up again and f
     const card = ben.locator('[data-testid="file-card"][data-name="film.bin"]');
     await card.getByRole("button", { name: "Download" }).click();
     await expect(card).toHaveAttribute("data-state", "receiving");
+    // Every phase the download goes through on Ben's side.
+    await ben.evaluate(() => {
+      const w = window as unknown as { __streamroom: { subscribe(fn: (v: { transfers: { incoming: Map<string, { phase: string }> } }) => void): void }; __phases: Set<string> };
+      w.__phases = new Set();
+      w.__streamroom.subscribe((v) => { for (const t of v.transfers.incoming.values()) w.__phases.add(t.phase); });
+    });
     await blip(ada);
     await expect(ada.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
     await expect(card).toHaveAttribute("data-state", "done", { timeout: 60_000 });
+    // The link carried on through the blip, so the download never paused to start again.
+    expect(await ben.evaluate(() => [...(window as unknown as { __phases: Set<string> }).__phases])).not.toContain("paused");
   } finally {
     for (const p of [ada, ben]) await p.context().close();
+  }
+});
+
+test("a blip keeps the call itself running: sound, picture, marks and the same connection", async ({ browser, baseURL }) => {
+  const [ada, ben] = await room(browser, baseURL!, ["Ada", "Ben"]);
+  try {
+    await share(ada!);
+    await expect.poll(() => ben!.locator(".stage-frame video").evaluate((v: HTMLVideoElement) => v.videoWidth)).toBeGreaterThan(0);
+    await grows("Ben hears Ada", async () => (await inbound(ben!, "Ada")).packets);
+    for (const p of [ada!, ben!]) await keepPcs(p);
+
+    // Ada's signaling goes down and stays down a while.
+    await hold(ada!);
+    await expect(ada!.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+    await expect(seatOf(ben!, "Ada")).toContainText("Reconnecting");
+    await grows("Ben still hears Ada while she's off the room", async () => (await inbound(ben!, "Ada")).packets);
+    await grows("Ben still sees Ada's screen while she's off the room", async () => (await inbound(ben!, "Ada")).frames);
+    await expect(ada!.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+
+    await release(ada!);
+    await expect(ada!.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
+    await expect(seatOf(ben!, "Ada")).not.toContainText("Reconnecting");
+    expect(await samePc(ada!, "Ben")).toBe(true);
+    expect(await samePc(ben!, "Ada")).toBe(true);
+
+    // A ping on Ada's screen crosses the kept link.
+    const box = (await ben!.locator(".stage-frame video").boundingBox())!;
+    await ben!.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(ada!.getByTestId("ping-announcer")).toHaveText("Ben pinged this screen");
+
+    // A share started after the rejoin negotiates over the same link and reaches Ada.
+    await share(ben!);
+    await expect.poll(async () => (await inbound(ada!, "Ben")).frames, { message: "Ada decodes Ben's new share" }).toBeGreaterThan(0);
+    expect(await samePc(ada!, "Ben")).toBe(true);
+    expect(await samePc(ben!, "Ada")).toBe(true);
+  } finally {
+    for (const p of [ada!, ben!]) await p.context().close();
+  }
+});
+
+test("a link rebuilt during a blip recovers, and the other friends' links stay as they were", async ({ browser, baseURL }) => {
+  const [ada, ben, cy] = await room(browser, baseURL!, ["Ada", "Ben", "Cy"]);
+  try {
+    await grows("Ben hears Ada", async () => (await inbound(ben!, "Ada")).packets);
+    await grows("Cy hears Ada", async () => (await inbound(cy!, "Ada")).packets);
+    for (const p of [ada!, ben!, cy!]) await keepPcs(p);
+
+    await hold(ada!);
+    await expect(seatOf(ben!, "Ada")).toContainText("Reconnecting");
+    // While offline, Ada's side gives up its link to Ben and builds a new one.
+    await ada!.evaluate(() => {
+      const call = (window as unknown as Win).__streamroom;
+      call.replaceLink([...call.remotes.values()].find((r) => r.info.name === "Ben"));
+    });
+    await release(ada!);
+    await expect(ada!.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible({ timeout: 15_000 });
+
+    // Ada and Ben are on new connections, and hear each other again.
+    await expect.poll(async () => (await inbound(ada!, "Ben")).state, { timeout: 20_000 }).toBe("connected");
+    await expect.poll(async () => (await inbound(ben!, "Ada")).state, { timeout: 20_000 }).toBe("connected");
+    expect(await samePc(ada!, "Ben")).toBe(false);
+    expect(await samePc(ben!, "Ada")).toBe(false);
+    await grows("Ben hears Ada again", async () => (await inbound(ben!, "Ada")).packets);
+    await grows("Ada hears Ben again", async () => (await inbound(ada!, "Ben")).packets);
+    await expect(seatOf(ben!, "Ada")).not.toContainText("Reconnecting");
+
+    // Cy's links never changed.
+    expect(await samePc(ada!, "Cy")).toBe(true);
+    expect(await samePc(cy!, "Ada")).toBe(true);
+    expect(await samePc(ben!, "Cy")).toBe(true);
+    await grows("Cy still hears Ada", async () => (await inbound(cy!, "Ada")).packets);
+  } finally {
+    for (const p of [ada!, ben!, cy!]) await p.context().close();
   }
 });
