@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import type { Draw } from "../rtc/draw.ts";
@@ -291,7 +291,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     document.addEventListener("visibilitychange", seen);
     return () => document.removeEventListener("visibilitychange", seen);
   }, [call, boardOpen]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const media = matchMedia("(max-width: 900px)");
     const update = () => {
       for (const child of callRef.current?.children ?? []) {
