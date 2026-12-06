@@ -147,6 +147,7 @@ export class Rooms {
     let keptId: MemberId | undefined;
     let replacedResume: string | null = null;
     let spendOnJoin: string | null = null;
+    let departedId: MemberId | undefined;
 
     if (resume !== null && room) {
       const stale = room.members.find((m) => m.resume === resume || m.previousResume === resume);
@@ -158,7 +159,8 @@ export class Rooms {
         if (keep) keptId = stale.id;
         replacedResume = resume;
         effects.push({ kind: "close", to: stale.conn, reason: "replaced" });
-        effects.push(...this.leave(stale.conn));
+        // Without keep the old id never comes back: friends drop its seat now, not after their grace.
+        effects.push(...this.leave(stale.conn, !keep));
         // The token is spent: leaving filed it as departed, but it mustn't let anyone in again.
         this.spend(resume);
         // Leaving may have emptied and deleted the room, but this client is coming straight back.
@@ -173,6 +175,7 @@ export class Rooms {
         const sameRoom = room !== undefined && room.instance === gone.instance;
         mayPassLock = sameRoom;
         bucket = gone;
+        departedId = gone.id;
         if (keep && sameRoom) keptId = gone.id;
         // If the `joined` for this rejoin is lost, the client retries with the same token.
         replacedResume = resume;
@@ -191,6 +194,10 @@ export class Rooms {
     if (spendOnJoin !== null) this.spend(spendOnJoin);
 
     const id = keptId !== undefined && !room.members.some((m) => m.id === keptId) ? keptId : (this.makeId(9) as MemberId);
+    if (departedId !== undefined && departedId !== id && !room.members.some((m) => m.id === departedId)) {
+      // Friends were told it only dropped; it rejoined under a new id, so the old one is gone for good.
+      for (const other of room.members) effects.push({ kind: "send", to: other.conn, msg: { t: "member-left", id: departedId, gone: true } });
+    }
     const member: Member = {
       id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, chatTokens: bucket?.chatTokens ?? CHAT_BURST, chatRefilledAt: bucket?.chatRefilledAt ?? this.now(),
     };
