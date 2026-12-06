@@ -441,6 +441,29 @@ describe("Board sync", () => {
     expect(ada.board.pending).toBe(false);
   });
 
+  it("shares a tick when an offline add is refused at capacity", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    for (let i = 0; i < MAX_BOARD_ITEMS - 1; i++) bo.board.addItem(`row ${i}`);
+    settle();
+    const id = ada.board.content.items[0]!.id;
+
+    r.drop(ada);
+    expect(ada.board.addItem("Ada's row")).toBeNull();
+    expect(ada.board.setDone(id, true)).toBeNull();
+    expect(bo.board.addItem("Bo's row")).toBeNull();
+    settle();
+    r.rejoin(ada);
+    settle();
+
+    expect(r.errors).toMatchObject([{ code: "board_full" }]);
+    expect(texts(bo.board)).toContain("Bo's row");
+    expect(texts(bo.board)).not.toContain("Ada's row");
+    expect(bo.board.content.items.find((item) => item.id === id)).toMatchObject({ done: true, doneBy: "Ada" });
+    expect(ada.board.content).toEqual(bo.board.content);
+  });
+
   it("replaces a full note atomically after editing it offline", () => {
     const r = room();
     const ada = r.arrive("Ada");

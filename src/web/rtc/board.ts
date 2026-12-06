@@ -79,6 +79,11 @@ interface QueuedUpdate {
   bytes: Uint8Array;
 }
 
+function batchKind(action: Action): "add" | "notes" | "grow-notes" | "checklist" {
+  if (action.kind === "notes") return action.splice.inserted.length > action.splice.removed ? "grow-notes" : "notes";
+  return action.kind === "add" ? "add" : "checklist";
+}
+
 export interface BoardOptions {
   /** Sends one update to the room. */
   send(update: BoardUpdate): void;
@@ -318,10 +323,10 @@ export class Board {
     if (!this.online || !first) return;
     if (!this.batch) {
       const parts: Uint8Array[] = [];
+      const kind = batchKind(first.action);
       let size = 0;
       for (const { bytes, action } of this.queue) {
-        // A notes rejection cannot take a checklist edit with it.
-        if ((action.kind === "notes") !== (first.action.kind === "notes") || size + bytes.byteLength > MAX_BOARD_UPDATE_BYTES) break;
+        if (batchKind(action) !== kind || size + bytes.byteLength > MAX_BOARD_UPDATE_BYTES) break;
         size += bytes.byteLength;
         parts.push(bytes);
       }
