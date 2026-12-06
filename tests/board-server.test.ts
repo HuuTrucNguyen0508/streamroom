@@ -41,11 +41,33 @@ function sendBoard(rooms: Rooms, conn: string, update: string, seq?: number, gen
   return rooms.board(conn, { t: "board", seq: next, generation, update });
 }
 
-function join(rooms: Rooms, conn: string, resume: string | null = null) {
-  const r = rooms.join(conn, ROOM, conn.toUpperCase(), state, resume, resume !== null);
+function join(rooms: Rooms, conn: string, resume: string | null = null, boardWriter?: string) {
+  const r = rooms.join(conn, ROOM, conn.toUpperCase(), state, resume, resume !== null, boardWriter);
   const joined = sent(r.effects, conn).find((m) => m.t === "joined");
   if (!r.ok || joined?.t !== "joined") throw new Error("join failed");
   return joined;
+}
+
+function writeVarUint(out: number[], value: number): void {
+  let n = value;
+  while (n > 127) {
+    out.push(0x80 | (n & 0x7f));
+    n = Math.floor(n / 128);
+  }
+  out.push(n & 0x7f);
+}
+
+/** Hand-built Yjs v1 update containing a single GC (info 0) or Skip (info 10) struct. */
+function rawStructUpdate(clientId: number, clock: number, info: 0 | 10, length: number): string {
+  const bytes: number[] = [];
+  writeVarUint(bytes, 1); // 1 client
+  writeVarUint(bytes, 1); // 1 struct
+  writeVarUint(bytes, clientId);
+  writeVarUint(bytes, clock);
+  bytes.push(info);
+  writeVarUint(bytes, length);
+  writeVarUint(bytes, 0); // empty delete set
+  return toBase64(new Uint8Array(bytes));
 }
 
 /** A client document, and the updates its edits produce, base64 as they'd travel. */
@@ -426,5 +448,86 @@ describe("Rooms board", () => {
     const effects = new SignalingSession(rooms, "a", ROOM).receive(JSON.stringify({ t: "board", seq: 42, generation: 0, update: ada.updates[0] }));
     expect(sent(effects, "b")).toEqual([{ t: "board", update: ada.updates[0] }]);
     expect(sent(effects, "a")).toEqual([{ t: "board-reply", seq: 42, code: "ok" }]);
+  });
+
+  it("refuses GC and Skip structs and protects each writer's Yjs clientID", () => {
+    const { rooms } = setup();
+    const adaWriter = "AAAAAAAAAAAAAAAAAAAA01";
+    const boWriter = "AAAAAAAAAAAAAAAAAAAA02";
+    join(rooms, "a", null, adaWriter);
+    join(rooms, "b", null, boWriter);
+    const ada = client();
+    ada.doc.getText("notes").insert(0, "hello");
+    expect(sent(sendBoard(rooms, "a", ada.updates[0]!, 1), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Bo crafts a GC struct of length 1,000,000 at Ada's clientID and next clock.
+    const gcAttack = rawStructUpdate(ada.doc.clientID, 5, 0, 1_000_000);
+    const gcReply = sendBoard(rooms, "b", gcAttack, 1);
+    expect(sent(gcReply, "b")).toMatchObject([{ t: "board-reply", seq: 1, code: "board_invalid" }]);
+    expect(sent(gcReply, "a")).toEqual([]);
+
+    // Bo also can't send a normal Item struct under Ada's clientID.
+    const spoof = new Y.Doc();
+    Y.applyUpdate(spoof, fromBase64(ada.updates[0]!)!);
+    spoof.clientID = ada.doc.clientID;
+    let spoofUpdate = "";
+    spoof.on("update", (u: Uint8Array) => { spoofUpdate = toBase64(u); });
+    spoof.getText("notes").insert(5, " spoofed");
+    expect(sent(sendBoard(rooms, "b", spoofUpdate, 2), "b")).toMatchObject([{ t: "board-reply", seq: 2, code: "board_invalid" }]);
+    spoof.destroy();
+
+    // GC and Skip structs are refused even under an unowned clientID.
+    expect(sent(sendBoard(rooms, "b", rawStructUpdate(999_991, 0, 0, 10), 3), "b")).toMatchObject([{ t: "board-reply", seq: 3, code: "board_invalid" }]);
+    expect(sent(sendBoard(rooms, "b", rawStructUpdate(999_992, 0, 10, 10), 4), "b")).toMatchObject([{ t: "board-reply", seq: 4, code: "board_invalid" }]);
+
+    // Ada's next edit still succeeds and reaches Bo.
+    ada.doc.getText("notes").insert(5, " world");
+    const adaNext = sendBoard(rooms, "a", ada.updates[1]!, 2);
+    expect(sent(adaNext, "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    expect(sent(adaNext, "b")).toEqual([{ t: "board", update: ada.updates[1] }]);
+    expect(boardText(join(rooms, "c").board)).toBe("hello world");
+  });
+
+  it("allows deleting another writer's items and keeps ownership across reconnects and compaction", () => {
+    const { rooms } = setup();
+    const adaWriter = "AAAAAAAAAAAAAAAAAAAA03";
+    const boWriter = "AAAAAAAAAAAAAAAAAAAA04";
+    const aJoin = join(rooms, "a", null, adaWriter);
+    const bJoin = join(rooms, "b", null, boWriter);
+    const ada = client(aJoin.board);
+    ada.doc.getArray("items").push([row("one", { text: "Ada's item" })]);
+    expect(sent(sendBoard(rooms, "a", ada.updates[0]!, 1), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Bo can delete Ada's item (DeleteSet only, no structs under Ada's clientID).
+    const bo = client(bJoin.board);
+    Y.applyUpdate(bo.doc, fromBase64(ada.updates[0]!)!);
+    bo.updates.length = 0;
+    bo.doc.getArray("items").delete(0, 1);
+    expect(sent(sendBoard(rooms, "b", bo.updates[0]!, 1), "b")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    expect(client(join(rooms, "c").board).doc.getArray("items").length).toBe(0);
+
+    // Ada reconnects on a new socket with the same writerId and still owns her clientID.
+    rooms.leave("a");
+    join(rooms, "a2", null, adaWriter);
+    ada.doc.getText("notes").insert(0, "still ada");
+    expect(sent(sendBoard(rooms, "a2", ada.updates[1]!, 2), "a2")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+
+    // Compaction resets clientID ownership (and reserves the server's compacted clientID).
+    const oldClient = ada.doc.clientID;
+    const compactor = client();
+    compactor.doc.getArray("items").push([row("two", { pos: "V".repeat(BOARD_COMPACT_POSITION) })]);
+    const compacted = sent(sendBoard(rooms, "b", compactor.updates[0]!, 2), "b")[0];
+    expect(compacted).toMatchObject({ t: "board-snapshot", generation: 1 });
+    if (compacted?.t !== "board-snapshot") throw new Error("expected snapshot");
+
+    // In generation 1, Bo can claim a fresh doc even if its random clientID matches Ada's old one.
+    const boGen1 = new Y.Doc();
+    boGen1.clientID = oldClient;
+    Y.applyUpdate(boGen1, fromBase64(compacted.board)!);
+    let boGen1Update = "";
+    boGen1.on("update", (u: Uint8Array) => { boGen1Update = toBase64(u); });
+    boGen1.getText("notes").insert(0, "gen1 ");
+    expect(sent(sendBoard(rooms, "b", boGen1Update, 3, 1), "b")).toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+    boGen1.destroy();
   });
 });

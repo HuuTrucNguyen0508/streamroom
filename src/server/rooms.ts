@@ -137,7 +137,7 @@ interface Room {
   /** Tells this room apart from a later one at the same invite after it empties. */
   instance: string;
   /** The shared checklist and notes. Like chat, it lives only as long as the room has members. */
-  board: { encoded: Uint8Array; generation: number; receipts: Map<string, BoardSettlement>; bucket: Bucket; compactBucket: Bucket };
+  board: { encoded: Uint8Array; generation: number; receipts: Map<string, BoardSettlement>; owners: Map<number, string>; bucket: Bucket; compactBucket: Bucket };
 }
 
 interface Departed {
@@ -276,7 +276,7 @@ export class Rooms {
       room = {
         id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
-          encoded: Uint8Array.of(0, 0), generation: 0, receipts: new Map(),
+          encoded: Uint8Array.of(0, 0), generation: 0, receipts: new Map(), owners: new Map(),
           bucket: { tokens: ROOM_BOARD_LIMIT.burst, refilledAt: now },
           compactBucket: { tokens: ROOM_COMPACT_LIMIT.burst, refilledAt: now },
         },
@@ -463,12 +463,16 @@ export class Rooms {
       remember({ seq, generation, ...problem });
       return reply({ t: "board-reply", seq, ...problem, ...snapshot() });
     };
-    const next = applied(board.encoded, update);
+    const bytes = fromBase64(update);
+    const introduced = bytes ? updateClients(bytes, board.owners, writer) : null;
+    if (!bytes || !introduced) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+    const next = applied(board.encoded, bytes);
     if (next === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
     try {
       const problem = boardProblem(next);
       if (problem) return refuse(problem);
       let encoded = Y.encodeStateAsUpdate(next);
+      let compactClient: number | null = null;
       const items = next.getArray<Y.Map<unknown>>("items");
       const compact = encoded.byteLength >= BOARD_COMPACT_BYTES
         || items.toArray().some((item) => String(item.get("pos")).length >= BOARD_COMPACT_POSITION);
@@ -476,10 +480,12 @@ export class Rooms {
         if (!take(board.compactBucket, ROOM_COMPACT_LIMIT, now)) {
           return reply({ t: "board-reply", seq, code: "board_slow_down" });
         }
-        encoded = compactBoard(next);
+        ({ encoded, client: compactClient } = compactBoard(next));
       }
       if (encoded.byteLength > MAX_BOARD_STATE_BYTES) return refuse({ code: "board_full", message: "The board has reached its storage limit." });
       board.encoded = encoded;
+      if (compactClient !== null) board.owners = new Map([[compactClient, ""]]);
+      else for (const client of introduced) board.owners.set(client, writer);
       remember({ seq, generation, code: "ok" });
       if (compact) {
         const generation = ++board.generation;
@@ -551,10 +557,26 @@ function boardProblem(doc: Y.Doc): BoardRejection | null {
   return null;
 }
 
+/** Reject GC/Skip structs and structs under another writer's Yjs clientID. Returns newly claimed clientIDs. */
+function updateClients(bytes: Uint8Array, owners: Map<number, string>, writer: string): Set<number> | null {
+  let decoded: ReturnType<typeof Y.decodeUpdate>;
+  try {
+    decoded = Y.decodeUpdate(bytes);
+  } catch {
+    return null;
+  }
+  const introduced = new Set<number>();
+  for (const struct of decoded.structs) {
+    if (!(struct instanceof Y.Item)) return null;
+    const owner = owners.get(struct.id.client);
+    if (owner !== undefined && owner !== writer) return null;
+    if (owner === undefined) introduced.add(struct.id.client);
+  }
+  return introduced;
+}
+
 /** A copy of the board with the update applied, or null when the update is malformed. The board itself is untouched. */
-function applied(board: Uint8Array, update: string): Y.Doc | null {
-  const bytes = fromBase64(update);
-  if (bytes === null) return null;
+function applied(board: Uint8Array, bytes: Uint8Array): Y.Doc | null {
   const next = new Y.Doc();
   try {
     Y.applyUpdate(next, board);
@@ -567,11 +589,12 @@ function applied(board: Uint8Array, update: string): Y.Doc | null {
 }
 
 /** Drop deleted structs and rebalance the live rows in their existing order. */
-function compactBoard(doc: Y.Doc): Uint8Array {
+function compactBoard(doc: Y.Doc): { encoded: Uint8Array; client: number } {
   const items = doc.getArray<Y.Map<unknown>>("items").toArray()
     .map((item) => ({ item, key: orderKey(item.get("pos"), String(item.get("id"))) }))
     .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
   const compact = new Y.Doc();
+  const client = compact.clientID;
   compact.getArray("items").push(items.map(({ item }, index) => {
     const row = new Y.Map<unknown>();
     for (const [field, value] of item.entries()) row.set(field, value);
@@ -582,7 +605,7 @@ function compactBoard(doc: Y.Doc): Uint8Array {
   compact.getText("notes").insert(0, doc.getText("notes").toString());
   const encoded = Y.encodeStateAsUpdate(compact);
   compact.destroy();
-  return encoded;
+  return { encoded, client };
 }
 
 function publicInfo(m: Member): MemberInfo {
