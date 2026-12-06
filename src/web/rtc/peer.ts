@@ -3,7 +3,7 @@
 // just add/stop + renegotiate, and simultaneous changes on both ends resolve via politeness.
 
 import type { MemberId, SignalData } from "../../shared/protocol.ts";
-import { mungeOpus } from "../../shared/sdp.ts";
+import { mungeOpus, sdpFingerprint } from "../../shared/sdp.ts";
 import { setVideoCodecPreferences } from "./media.ts";
 import type { DegradationPreference } from "./presets.ts";
 
@@ -19,6 +19,8 @@ export interface PeerEvents {
   /** A data channel this side created at startup ("ctl") or the remote side opened. */
   channel(channel: RTCDataChannel): void;
   change(): void;
+  /** The "ctl" channel closed while this link is open: the other end closed or replaced its connection. */
+  lost(): void;
 }
 
 interface Outgoing {
@@ -36,6 +38,7 @@ export class PeerLink {
   private readonly outgoing = new Set<Outgoing>();
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
+  private ctl: RTCDataChannel | null = null;
   iceRestarts = 0;
 
   constructor(
@@ -87,10 +90,41 @@ export class PeerLink {
       }
       this.events.change();
     };
-    pc.ondatachannel = ({ channel }) => this.events.channel(channel);
+    pc.ondatachannel = ({ channel }) => {
+      if (channel.label === "ctl") this.watchCtl(channel);
+      this.events.channel(channel);
+    };
     // Only the impolite side creates the control channel, so it offers first even when neither
     // side has media, and the polite side's bounded wait for that first offer is normally met.
-    if (!polite) this.events.channel(pc.createDataChannel("ctl", { ordered: true }));
+    if (!polite) {
+      const ctl = pc.createDataChannel("ctl", { ordered: true });
+      this.watchCtl(ctl);
+      this.events.channel(ctl);
+    }
+  }
+
+  private watchCtl(ctl: RTCDataChannel): void {
+    this.ctl = ctl;
+    ctl.addEventListener("close", () => { if (!this.closed && this.ctl === ctl) this.events.lost(); });
+  }
+
+  /** Connected end to end and still carrying data: the other end's connection is the one we know. */
+  get alive(): boolean {
+    return !this.closed && this.ctl?.readyState === "open" && this.state !== "failed" && this.state !== "closed";
+  }
+
+  /** An offer from another DTLS certificate than the connected one: the other end built a new connection. */
+  fromNewConnection(data: SignalData): boolean {
+    const offer = data.description?.type === "offer" ? data.description.sdp : undefined;
+    const current = this.pc.remoteDescription?.sdp;
+    if (!offer || !current) return false;
+    const next = sdpFingerprint(offer);
+    return next !== null && next !== sdpFingerprint(current);
+  }
+
+  /** Send our pending offer again: one sent while signaling was down never arrived. */
+  resendOffer(): void {
+    if (!this.closed && this.pc.signalingState === "have-local-offer") this.sendDescription();
   }
 
   /** A new reliable channel on the existing connection. No renegotiation once the first one exists. */

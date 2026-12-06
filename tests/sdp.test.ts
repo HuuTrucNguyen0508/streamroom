@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mungeOpus, sortVideoCodecs } from "../src/shared/sdp.ts";
+import { mungeOpus, sdpFingerprint, sortVideoCodecs } from "../src/shared/sdp.ts";
 
 const AUDIO = [
   "v=0",
@@ -57,5 +57,14 @@ describe("sortVideoCodecs", () => {
     expect(sortVideoCodecs(codecs).map((c) => `${c.mimeType}#${c.i}`)).toEqual([
       "video/AV1#5", "video/VP9#3", "video/H264#2", "video/H264#4", "video/VP8#0", "video/H265#7", "video/rtx#1", "video/red#6",
     ]);
+  });
+});
+
+describe("sdpFingerprint", () => {
+  it("reads the first fingerprint, and tells connections apart by it", () => {
+    const sdp = (fp: string) => ["v=0", "m=audio 9 UDP/TLS/RTP/SAVPF 111", `a=fingerprint:sha-256 ${fp}`, "a=setup:actpass", ""].join("\r\n");
+    expect(sdpFingerprint(sdp("AB:CD"))).toBe("sha-256 ab:cd");
+    expect(sdpFingerprint(sdp("AB:CD"))).not.toBe(sdpFingerprint(sdp("EF:01")));
+    expect(sdpFingerprint("v=0\r\n")).toBeNull();
   });
 });

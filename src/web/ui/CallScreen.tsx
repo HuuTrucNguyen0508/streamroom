@@ -471,6 +471,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               deafened={m.state.deafened === true}
               sharing={m.state.share !== null}
               connection={m.connection}
+              away={m.away}
               level={() => call.levelOf(m.id)}
               volume={m.volume}
               onVolume={(v) => call.setVolume(m.id, v)}
@@ -894,14 +895,15 @@ interface SeatProps {
   deafened: boolean;
   sharing: boolean;
   connection?: RTCPeerConnectionState | "new";
+  away?: boolean;
   level: () => number;
   volume?: number;
   onVolume?: (v: number) => void;
 }
 
-function Seat({ name, you, host, muted, deafened, sharing, connection, level, volume, onVolume }: SeatProps) {
+function Seat({ name, you, host, muted, deafened, sharing, connection, away = false, level, volume, onVolume }: SeatProps) {
   const ref = useLevel<HTMLLIElement>(level);
-  const pending = connection !== undefined && connection !== "connected";
+  const pending = away || (connection !== undefined && connection !== "connected");
   return (
     <li class={`seat${muted ? " is-muted" : ""}${pending ? " is-pending" : ""}`} ref={ref} data-testid="seat">
       <div class="seat-face" aria-hidden="true">
@@ -918,7 +920,7 @@ function Seat({ name, you, host, muted, deafened, sharing, connection, level, vo
           {you && <span class="seat-you"> (you)</span>}
         </div>
         <div class="seat-meta">
-          {[host && "Host", sharing && "Sharing", deafened ? "Deafened" : muted && "Muted", pending && (connection === "failed" ? "Reconnecting" : "Connecting")]
+          {[host && "Host", sharing && "Sharing", deafened ? "Deafened" : muted && "Muted", pending && (away || connection === "failed" ? "Reconnecting" : "Connecting")]
             .filter(Boolean)
             .join(", ") || "\u00a0"}
         </div>

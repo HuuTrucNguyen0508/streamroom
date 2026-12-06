@@ -17,6 +17,7 @@ import {
   type PresetId,
   type RoomId,
   type ServerMessage,
+  type SignalData,
 } from "../../shared/protocol.ts";
 import { AudioEngine, type Meter } from "./audio.ts";
 import { Voice } from "./denoise.ts";
@@ -41,6 +42,8 @@ export interface RemoteView {
   name: string;
   state: MemberState;
   connection: RTCPeerConnectionState | "new";
+  /** Their signaling dropped; the call to them carries on while they reconnect. */
+  away: boolean;
   /** Their voice. */
   volume: number;
   /** Their shared screen's sound. */
@@ -103,7 +106,10 @@ export interface ShareStrainView {
 
 interface Remote {
   info: MemberInfo;
+  /** Null: in the room, but the link closed while we were offline; `joined` builds a new one. */
   link: PeerLink | null;
+  /** Left signaling without pressing Leave. Their link stays up until they're back or the grace runs out. */
+  away: boolean;
   streams: Map<string, MediaStream>;
   volume: number;
   shareVolume: number;
@@ -165,8 +171,8 @@ export class Call {
   private hadTurn = false;
   /** When the relay credentials in `iceServers` expire (0: unknown or none). */
   private iceExpiresAt = 0;
-  /** Bumped on every drop. Links from before it only learn they're stale at `joined`; until then their signals stay home. */
-  private linkEpoch = 0;
+  /** In the room on signaling: from `joined` until the socket drops. Signals sent while offline would be lost. */
+  private online = false;
   private resume: string | null;
   private voice: Voice | null = null;
   /** The voice as sent (`voice.stream`). */
@@ -279,7 +285,7 @@ export class Call {
       message: (msg) => this.onMessage(msg),
       drop: () => {
         if (this.phase === "in-call") this.setPhase("reconnecting");
-        this.linkEpoch++;
+        this.online = false;
         if (++this.drops >= DROPS_BEFORE_PROBE) void this.probeRoom();
       },
     });
@@ -350,6 +356,7 @@ export class Call {
         name: r.info.name,
         state: r.info.state,
         connection: r.link?.state ?? "new",
+        away: r.away,
         volume: r.volume,
         shareVolume: r.shareVolume,
         screen: r.info.state.share ? (r.streams.get(r.info.state.share.streamId) ?? null) : null,
@@ -458,9 +465,10 @@ export class Call {
     switch (msg.t) {
       case "joined": {
         const rejoining = this.selfId !== null;
+        const sameId = rejoining && msg.you === this.selfId;
         // A rejoin under a new member id: nobody can request the old file cards any more. With the
         // same id (kept across a drop), friends' cards still point here, so keep offering them.
-        if (rejoining && msg.you !== this.selfId) this.transfers.unshareAll();
+        if (rejoining && !sameId) this.transfers.unshareAll();
         this.ownIds.add(msg.you);
         this.selfId = msg.you;
         this.resume = msg.resume;
@@ -469,9 +477,29 @@ export class Call {
         this.locked = msg.room.locked;
         // Anyone who blipped while we were away is in the member list or not; no tones either way.
         this.clearLeaving();
-        // Fresh session: rebuild every connection so both ends agree on state.
-        for (const id of [...this.remotes.keys()]) this.dropRemote(id);
-        for (const m of msg.room.members) if (m.id !== msg.you) this.addRemote(m);
+        this.online = true;
+        const members = msg.room.members.filter((m) => m.id !== msg.you);
+        if (sameId) {
+          // Friends' links to our id carried on through the drop: keep them, and build only what's missing.
+          const here = new Set(members.map((m) => m.id));
+          for (const remote of [...this.remotes.values()]) {
+            if (here.has(remote.info.id)) continue;
+            // Not in the room right now: they may be mid-blip themselves.
+            if (remote.link?.alive) this.markAway(remote);
+            else this.dropRemote(remote.info.id);
+          }
+          for (const m of members) {
+            const remote = this.remotes.get(m.id);
+            if (remote) this.returned(remote, m);
+            else this.addRemote(m);
+          }
+        } else {
+          // A new id: friends know us as someone new, so every connection starts over.
+          for (const id of [...this.remotes.keys()]) this.dropRemote(id);
+          for (const m of members) this.addRemote(m);
+        }
+        // A mute or share changed while the join was on its way isn't in the state it carried.
+        if (rejoining) this.sig.send({ t: "state", state: this.state });
         // A sender missing from the room we came back to may be mid-blip themselves: give them the
         // same grace as any friend who drops, keeping a deadline that's already running.
         for (const id of this.transfers.absentSenders(new Set(this.remotes.keys()))) if (!this.goneTimers.has(id)) this.startGoneTimer(id);
@@ -499,17 +527,28 @@ export class Call {
         return;
       }
       case "member-joined": {
-        this.dropRemote(msg.member.id);
-        this.addRemote(msg.member);
-        // Back within moments after a blip: neither chime.
-        const back = this.leaving.get(msg.member.name);
-        if (back) { clearTimeout(back); this.leaving.delete(msg.member.name); }
-        else this.cue("join");
+        const known = this.remotes.get(msg.member.id);
+        // Back from a blip under the same id, usually with the link still up: no chime.
+        if (known) this.returned(known, msg.member);
+        else {
+          this.addRemote(msg.member);
+          // Back within moments after a blip: neither chime.
+          const back = this.leaving.get(msg.member.name);
+          if (back) { clearTimeout(back); this.leaving.delete(msg.member.name); }
+          else this.cue("join");
+        }
         this.emit();
         return;
       }
       case "member-left": {
-        const name = this.remotes.get(msg.id)?.info.name;
+        const remote = this.remotes.get(msg.id);
+        if (!msg.gone && remote?.link?.alive) {
+          // Their signaling dropped, but the link still carries their voice, screen, marks and files.
+          this.markAway(remote);
+          this.emit();
+          return;
+        }
+        const name = remote?.info.name;
         this.dropRemote(msg.id);
         // Downloads from them pause (dropRemote). They fail at once if the friend pressed Leave, and
         // otherwise only if they stay away.
@@ -518,10 +557,7 @@ export class Call {
         this.goneTimers.delete(id);
         if (msg.gone) this.transfers.memberGone(id);
         else this.startGoneTimer(id);
-        if (name !== undefined) {
-          clearTimeout(this.leaving.get(name));
-          this.leaving.set(name, setTimeout(() => { this.leaving.delete(name); this.cue("leave"); }, LEAVE_CUE_DELAY_MS));
-        }
+        if (name !== undefined) this.leaveCue(name);
         this.emit();
         return;
       }
@@ -541,9 +577,13 @@ export class Call {
         this.locked = msg.locked;
         this.emit();
         return;
-      case "signal":
-        this.remotes.get(msg.from)?.link?.receive(msg.data);
+      case "signal": {
+        const remote = this.remotes.get(msg.from);
+        // The friend built a new connection, so ours to their old one is dead: start over with this offer.
+        if (remote?.link?.fromNewConnection(msg.data)) this.replaceLink(remote);
+        remote?.link?.receive(msg.data);
         return;
+      }
       case "chat": {
         const entry = validEntry(msg.entry);
         if (!entry) return;
@@ -571,6 +611,9 @@ export class Call {
           // still keeps the departure for its grace, for a client that retries in place.
           clearResume(this.roomId);
           this.sig.close();
+          this.online = false;
+          // Links kept from before the drop would go on carrying media into a call we're not in.
+          for (const id of [...this.remotes.keys()]) this.dropRemote(id);
           this.setPhase(msg.code);
         } else if (msg.code === "slow_down") {
           this.notice = "You're sending messages too fast. Wait a moment and try again.";
@@ -594,27 +637,31 @@ export class Call {
     clearTimeout(this.goneTimers.get(info.id));
     this.goneTimers.delete(info.id);
     const saved = savedVolumes(info.name);
-    const remote: Remote = { info, link: null, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
+    const remote: Remote = { info, link: null, away: false, streams: new Map(), volume: saved.voice, shareVolume: saved.share, shareStreams: new Set(info.state.share ? [info.state.share.streamId] : []), meter: null };
     this.remotes.set(info.id, remote);
-    const selfId = this.selfId!;
-    // With member ids kept across a drop, a link from before it must not reach the friend's new link.
-    const epoch = this.linkEpoch;
-    const link = new PeerLink(
-      info.id,
-      selfId > info.id,
+    this.connect(remote);
+  }
+
+  /** A new link to a friend we hold, with our media attached. */
+  private connect(remote: Remote): void {
+    const id = remote.info.id;
+    const link: PeerLink = new PeerLink(
+      id,
+      this.selfId! > id,
       { iceServers: this.iceServers, iceTransportPolicy: this.options.relayOnly ? "relay" : "all", bundlePolicy: "max-bundle" },
       {
-        signal: (data) => { if (epoch === this.linkEpoch) this.sig.send({ t: "signal", to: info.id, data, ...(info.session ? { session: info.session } : {}) }); },
+        signal: (data) => this.sendSignal(id, link, data),
         track: (track, streams) => this.onRemoteTrack(remote, track, streams),
-        channel: (dc) => (dc.label === DRAW_LABEL ? this.draw.channel(info.id, dc) : this.transfers.channel(info.id, dc)),
+        channel: (dc) => (dc.label === DRAW_LABEL ? this.draw.channel(id, dc) : this.transfers.channel(id, dc)),
         change: () => this.emit(),
+        lost: () => this.linkLost(remote),
       },
     );
     remote.link = link;
     // Like "ctl", the impolite side opens it; the other side gets it through `channel`.
     if (!link.polite) {
       const dc = link.openChannel(DRAW_LABEL);
-      if (dc) this.draw.channel(info.id, dc);
+      if (dc) this.draw.channel(id, dc);
     }
     const senders: LinkSenders = { mic: null, screen: [], screenAudio: null };
     this.senders.set(link, senders);
@@ -634,15 +681,70 @@ export class Call {
   private dropRemote(id: MemberId): void {
     const remote = this.remotes.get(id);
     if (!remote) return;
+    this.closeLink(remote);
+    this.remotes.delete(id);
+  }
+
+  /** Close a friend's link and everything that came over it. */
+  private closeLink(remote: Remote): void {
+    const id = remote.info.id;
     if (remote.link) {
       this.senders.delete(remote.link);
       remote.link.close();
+      remote.link = null;
       this.transfers.linkClosed(id);
       this.draw.linkClosed(id);
     }
     remote.meter?.meter.dispose();
+    remote.meter = null;
+    remote.streams.clear();
     this.audio.stop(`${id}/`);
-    this.remotes.delete(id);
+  }
+
+  private replaceLink(remote: Remote): void {
+    this.closeLink(remote);
+    this.connect(remote);
+  }
+
+  /**
+   * Only the current link to a friend in the room, while we're in it: a signal sent while either end
+   * is off signaling is lost, and one from a replaced link must not reach the friend's current one.
+   * The session is read now, so one refreshed by the friend's return is used.
+   */
+  private sendSignal(id: MemberId, link: PeerLink, data: SignalData): void {
+    const remote = this.remotes.get(id);
+    if (!this.online || !remote || remote.away || remote.link !== link) return;
+    const session = remote.info.session;
+    this.sig.send({ t: "signal", to: id, data, ...(session ? { session } : {}) });
+  }
+
+  /** The other end closed or replaced its connection. Only an open link reports it, and every replaced link is closed. */
+  private linkLost(remote: Remote): void {
+    if (remote.away) {
+      // Gone for real; their downloads keep the rest of the grace (the gone timer).
+      this.dropRemote(remote.info.id);
+      this.leaveCue(remote.info.name);
+    } else if (this.online) this.replaceLink(remote);
+    // Offline: our `joined` builds the new link.
+    else this.closeLink(remote);
+    this.emit();
+  }
+
+  private markAway(remote: Remote): void {
+    remote.away = true;
+    if (!this.goneTimers.has(remote.info.id)) this.startGoneTimer(remote.info.id);
+  }
+
+  /** A friend we still hold is in the room again, by their `member-joined` or our own `joined`. */
+  private returned(remote: Remote, info: MemberInfo): void {
+    clearTimeout(this.goneTimers.get(info.id));
+    this.goneTimers.delete(info.id);
+    remote.info = info;
+    remote.away = false;
+    if (info.state.share) remote.shareStreams.add(info.state.share.streamId);
+    this.applyVolumes(remote);
+    if (remote.link) remote.link.resendOffer();
+    else this.connect(remote);
   }
 
   private onRemoteTrack(remote: Remote, track: MediaStreamTrack, streams: readonly MediaStream[]): void {
@@ -650,6 +752,8 @@ export class Call {
     remote.streams.set(stream.id, stream);
     if (track.kind === "audio") this.audio.play(`${remote.info.id}/${stream.id}`, stream, this.volumeFor(remote, stream.id));
     const cleanup = () => {
+      // A link closed since: its streams went with it.
+      if (remote.streams.get(stream.id) !== stream) return;
       if (stream.getTracks().some((t) => t.readyState === "live")) return this.emit();
       remote.streams.delete(stream.id);
       remote.shareStreams.delete(stream.id);
@@ -1335,7 +1439,22 @@ export class Call {
   }
 
   private startGoneTimer(id: MemberId): void {
-    this.goneTimers.set(id, setTimeout(() => { this.goneTimers.delete(id); this.transfers.memberGone(id); }, MEMBER_GONE_MS));
+    this.goneTimers.set(id, setTimeout(() => {
+      this.goneTimers.delete(id);
+      const remote = this.remotes.get(id);
+      if (remote?.away) {
+        this.dropRemote(id);
+        this.leaveCue(remote.info.name);
+        this.emit();
+      }
+      this.transfers.memberGone(id);
+    }, MEMBER_GONE_MS));
+  }
+
+  /** Chime "left" unless they're back within moments (see member-joined). */
+  private leaveCue(name: string): void {
+    clearTimeout(this.leaving.get(name));
+    this.leaving.set(name, setTimeout(() => { this.leaving.delete(name); this.cue("leave"); }, LEAVE_CUE_DELAY_MS));
   }
 
   private clearLeaving(): void {
