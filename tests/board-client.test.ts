@@ -251,6 +251,33 @@ describe("Board sync", () => {
     expect(bo.board.content.notes).toBe(paste);
   });
 
+  it("clears fragmented notes in updates that fit on the wire", () => {
+    const r = room();
+    const host = r.arrive("Host");
+    const seed = new Y.Doc();
+    const notes = seed.getText("notes");
+    const parts: Uint8Array[] = [];
+    seed.on("update", (update: Uint8Array) => parts.push(update));
+    for (let i = 0; i < 2400; i++) {
+      // Each character has a different author, so the clear needs thousands of delete ranges.
+      seed.clientID = 0xf0000000 + i;
+      notes.insert(i, "x");
+    }
+    for (let i = 0; i < parts.length; i += 100) {
+      r.rooms.board(host.conn, toBase64(Y.mergeUpdates(parts.slice(i, i + 100))));
+    }
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    expect(ada.board.content.notes).toBe("x".repeat(2400));
+    expect(ada.board.editNotes("")).toBeNull();
+    settle();
+    expect(ada.sent.length).toBeGreaterThan(1);
+    for (const u of ada.sent) expect(fromBase64(u)!.byteLength).toBeLessThanOrEqual(MAX_BOARD_UPDATE_BYTES);
+    expect(r.errors).toEqual([]);
+    expect(ada.board.content.notes).toBe("");
+    expect(bo.board.content.notes).toBe("");
+  });
+
   it("holds updates back instead of going over the server's rate limit", () => {
     const r = room();
     const ada = r.arrive("Ada");

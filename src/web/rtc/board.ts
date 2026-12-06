@@ -61,6 +61,8 @@ const BASELINE = Symbol("baseline");
 export const BOARD_FLUSH_MS = 100;
 /** Pasted notes are inserted this many characters at a time, so every update fits the wire. */
 const NOTES_CHUNK = 4000;
+/** A fragmented note can require a separate encoded delete range for each character. */
+const NOTES_DELETE_CHUNK = 512;
 /** The log is merged down once it holds this many updates. */
 const LOG_COMPACT_AT = 64;
 
@@ -318,7 +320,12 @@ export class Board {
     if (end > 0 && isLowSurrogate(current.charCodeAt(current.length - end))) end--;
     const removed = current.length - start - end;
     const inserted = next.slice(start, next.length - end);
-    if (removed > 0) text.delete(start, removed);
+    for (let at = 0; at < removed; ) {
+      let size = Math.min(NOTES_DELETE_CHUNK, removed - at);
+      if (at + size < removed && isHighSurrogate(current.charCodeAt(start + at + size - 1))) size--;
+      text.delete(start, size);
+      at += size;
+    }
     for (let at = 0; at < inserted.length; ) {
       let size = Math.min(NOTES_CHUNK, inserted.length - at);
       if (at + size < inserted.length && isHighSurrogate(inserted.charCodeAt(at + size - 1))) size--;
