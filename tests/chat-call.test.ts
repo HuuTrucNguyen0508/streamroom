@@ -638,7 +638,10 @@ describe("a drop that keeps the member id", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(gone).not.toHaveBeenCalled();
     signal.events!.message({t:"member-left",id:dana.id});
-    await vi.advanceTimersByTimeAsync(30_500);
+    // Past the server's 30 s resume grace, with a margin for a rejoin that only just made it.
+    await vi.advanceTimersByTimeAsync(34_500);
+    expect(gone).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(gone).toHaveBeenCalledWith(dana.id);
     gone.mockClear();
     // We drop too, and find Dana back in our own `joined`: no member-joined, but she's here.
@@ -1312,7 +1315,7 @@ describe("links that outlive a signaling drop", () => {
     signal.events!.message({ t: "member-left", id: dana.id });
     expect(pc!.closed).toBe(false);
     expect(seat(call, dana.id)).toMatchObject({ away: true });
-    await vi.advanceTimersByTimeAsync(29_000);
+    await vi.advanceTimersByTimeAsync(34_000);
     expect(pc!.closed).toBe(false);
     expect(cues).toEqual([]);
     await vi.advanceTimersByTimeAsync(1_000);
@@ -1372,7 +1375,7 @@ describe("links that outlive a signaling drop", () => {
     expect(signals().at(-1)).toMatchObject({ to: dana.id, session: "dana-s2" });
     // Friends hear about anything that changed while the join was on its way.
     expect(signal.sent.some((m) => m.t === "state")).toBe(true);
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(35_000);
     expect(eliPc!.closed).toBe(true);
     expect(seat(call, eli.id)).toBeUndefined();
   });
