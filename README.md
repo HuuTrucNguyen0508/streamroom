@@ -103,7 +103,7 @@ If you talk for a moment while muted, a note above Mute says so, once per mute (
 
 Open **Chat** in the call controls to message the room. Web links (http and https) in messages open in a new tab. If friends' messages arrive while you're scrolled up reading older ones, a button at the bottom of the chat says how many and takes you to the first one you missed. Messages travel over the signaling connection. People who join later see the recent history: the newest 100 messages, up to 256 KiB. Each person can send 10 messages in a burst, then one per second. History lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts.
 
-Attach files with the paperclip, or drop them anywhere on the call. A file never touches the server. The chat shows its name and size, and each friend who chooses **Download** receives it directly from the sender's browser over the call's peer connection. The receiver checks the whole file against the sender's SHA-256 before offering **Save**. If the receiver's connection to the room drops, the download pauses and continues from where it stopped once the call reconnects.
+Attach files with the paperclip, or drop them anywhere on the call. A file never touches the server. The chat shows its name and size, and each friend who chooses **Download** receives it directly from the sender's browser over the call's peer connection. The receiver checks the whole file against the sender's SHA-256 before offering **Save**. A short drop of either side's connection to the room doesn't interrupt a download. If the call link itself breaks, the download pauses and continues from where it stopped once the link is back.
 
 Limits:
 
