@@ -920,7 +920,7 @@ function Seat({ name, you, host, muted, deafened, sharing, connection, away = fa
           {you && <span class="seat-you"> (you)</span>}
         </div>
         <div class="seat-meta">
-          {[host && "Host", sharing && "Sharing", deafened ? "Deafened" : muted && "Muted", pending && (away || connection === "failed" ? "Reconnecting" : "Connecting")]
+          {[host && "Host", sharing && "Sharing", deafened ? "Deafened" : muted && "Muted", pending && (away || connection === "failed" || connection === "disconnected" ? "Reconnecting" : "Connecting")]
             .filter(Boolean)
             .join(", ") || "\u00a0"}
         </div>
