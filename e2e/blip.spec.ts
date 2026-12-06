@@ -2,7 +2,7 @@
 // id, so the file they posted still downloads, and a viewer who chose their screen keeps it on stage
 // with no "started sharing" note.
 
-import { expect, test, type Browser, type Page } from "@playwright/test";
+import { expect, request, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 
@@ -84,11 +84,21 @@ async function grows(label: string, read: () => Promise<number>, timeout = 8_000
   await expect.poll(read, { message: label, timeout, intervals: [250] }).toBeGreaterThan(start);
 }
 
+let host: Promise<APIRequestContext> | null = null;
+/** A new room. The host signs in once per run: sign-ins are rate limited. */
+async function newRoom(baseURL: string, seats?: number): Promise<string> {
+  host ??= (async () => {
+    const context = await request.newContext();
+    await context.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL }, data: { passphrase } });
+    return context;
+  })();
+  const res = await (await host).post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL }, ...(seats ? { data: { seats } } : {}) });
+  return ((await res.json()) as { id: string }).id;
+}
+
 async function room(browser: Browser, baseURL: string, names: string[], mic = true): Promise<Page[]> {
   const pages = await Promise.all(names.map((n) => friend(browser, n)));
-  const host = pages[0]!.context().request;
-  await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL }, data: { passphrase } });
-  const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL } })).json()) as { id: string };
+  const id = await newRoom(baseURL);
   for (const [i, n] of names.entries()) await join(pages[i]!, `${baseURL}/r/${id}`, n, mic);
   return pages;
 }
@@ -143,9 +153,7 @@ async function recovered(polite: Page, impolite: Page, politeName: string, impol
 test("a friend who blips keeps their id, their posted file and the viewer's chosen screen", async ({ browser, baseURL }) => {
   const ada = await friend(browser, "Ada"), ben = await friend(browser, "Ben"), cy = await friend(browser, "Cy"), dee = await friend(browser, "Dee");
   try {
-    const host = ada.context().request;
-    await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
-    const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! }, data: { seats: 4 } })).json()) as { id: string };
+    const id = await newRoom(baseURL!, 4);
     for (const [p, n] of [[ada, "Ada"], [ben, "Ben"], [cy, "Cy"], [dee, "Dee"]] as const) await join(p, `${baseURL}/r/${id}`, n);
 
     // Ada and Cy share; Ben chooses Cy's screen. Ada posts a file.
@@ -213,9 +221,7 @@ test("TURN credentials refresh before they expire, and live links take the new o
       fetched++;
       return route.fulfill({ json: { iceServers: [{ urls: ["stun:127.0.0.1:3478"] }, { urls: ["turn:127.0.0.1:3478"], username: `user${fetched}`, credential: "secret" }], ttlSeconds: 15 } });
     });
-    const host = ada.context().request;
-    await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
-    const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! } })).json()) as { id: string };
+    const id = await newRoom(baseURL!);
     await join(ada, `${baseURL}/r/${id}`, "Ada");
     await join(ben, `${baseURL}/r/${id}`, "Ben");
     const username = () => ada.evaluate(() => {
@@ -235,9 +241,7 @@ test("TURN credentials refresh before they expire, and live links take the new o
 test("a download running when the sender's connection blips picks up again and finishes", async ({ browser, baseURL }, testInfo) => {
   const ada = await friend(browser, "Ada"), ben = await friend(browser, "Ben");
   try {
-    const host = ada.context().request;
-    await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
-    const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! } })).json()) as { id: string };
+    const id = await newRoom(baseURL!);
     await join(ada, `${baseURL}/r/${id}`, "Ada");
     await join(ben, `${baseURL}/r/${id}`, "Ben");
     await ada.getByTestId("chat-toggle").click();
@@ -402,9 +406,7 @@ test("a link that never connected is built again when the friend is back, even w
         }
       };
     });
-    const host = ada.context().request;
-    await host.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
-    const { id } = (await (await host.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! } })).json()) as { id: string };
+    const id = await newRoom(baseURL!);
     await join(ada, `${baseURL}/r/${id}`, "Ada", false);
     await join(ben, `${baseURL}/r/${id}`, "Ben", false);
     const { polite, impolite, politeName, impoliteName } = await sides(ada, ben);
