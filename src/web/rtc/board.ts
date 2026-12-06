@@ -521,7 +521,14 @@ export function boardMarkdown(title: string, content: BoardContent): string {
 }
 
 function markdownText(text: string): string {
-  return oneLine(text).replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
+  const plain = oneLine(text);
+  // A code span prevents GFM extended autolinks in plain-text fields. Pad it so
+  // a backtick at a field boundary stays part of the text.
+  if (/https?:\/\/|www\.|[^\s@]+@[^\s@]+\./i.test(plain)) {
+    const fence = "`".repeat(1 + Math.max(0, ...[...plain.matchAll(/`+/g)].map(([run]) => run.length)));
+    return `${fence} ${plain} ${fence}`;
+  }
+  return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
 }
 
 function readItem(map: Y.Map<unknown>): BoardItem | null {

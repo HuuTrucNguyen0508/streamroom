@@ -634,6 +634,14 @@ describe("boardMarkdown", () => {
     expect(boardMarkdown("Board", { items: [], notes })).toBe(`# Board\n\n## Notes\n\n${notes}`);
   });
 
+  it("keeps the title, item, and tick attribution in code spans when they contain GFM autolinks", () => {
+    const md = boardMarkdown("https://example.com", {
+      items: [{ id: "1", text: "www.example.com", done: true, doneBy: "ada@example.com", by: "Bo" }],
+      notes: "https://notes.example.com",
+    });
+    expect(md).toBe("# ` https://example.com `\n\n- [x] ` www.example.com ` (ticked by ` ada@example.com `)\n\n## Notes\n\nhttps://notes.example.com\n");
+  });
+
   it("exports checklist fields as plain text and keeps Markdown in notes", () => {
     expect(boardMarkdown("Board for #games", {
       items: [{ id: "1", text: "*Bring* [cards](url)\n<script>", done: true, doneBy: "_Ada_", by: "Bo" }],
