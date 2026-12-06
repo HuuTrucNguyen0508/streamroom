@@ -136,4 +136,84 @@ describe("effect delivery backpressure", () => {
     expect(sockets.has("d")).toBe(false);
     expect(rooms.memberOf("d")).toBeNull();
   });
+
+  it("finishes delivering the current batch before applying leaves from dropped sockets", () => {
+    // Repro 1: X's send drops while J joins. J must receive `joined` before `member-left(X)`.
+    const rooms1 = new Rooms();
+    const x = new SignalingSession(rooms1, "x", room);
+    const j = new SignalingSession(rooms1, "j", room);
+    let xFails = false;
+    const jLog: { t: string; id?: string; hostId?: string }[] = [];
+    const sockets1 = new Map<string, EffectSocket>([
+      ["x", { readyState: 1, send: (d) => (xFails ? 0 : d.length), close() {} }],
+      ["j", { readyState: 1, send: (d) => { jLog.push(JSON.parse(d)); return d.length; }, close() {} }],
+    ]);
+    applyEffects(x.receive(join()), sockets1, rooms1);
+    const xId = rooms1.memberOf("x")!;
+    xFails = true;
+    applyEffects(j.receive(join()), sockets1, rooms1);
+    expect(jLog.map((m) => m.t)).toEqual(["joined", "member-left", "room"]);
+    expect(jLog[1]?.id).toBe(xId);
+    expect(jLog[2]?.hostId).toBe(rooms1.memberOf("j"));
+
+    // Repro 2: Host X's send drops during a broadcast. A and B must get stale room(hostId=X)
+    // before member-left(X) and the handoff room(hostId=A), so A ends up as host.
+    const rooms2 = new Rooms();
+    const hx = new SignalingSession(rooms2, "hx", room);
+    const ma = new SignalingSession(rooms2, "ma", room);
+    const mb = new SignalingSession(rooms2, "mb", room);
+    let hxFails = false;
+    let hxSends = 0;
+    const aLog: { t: string; id?: string; hostId?: string }[] = [];
+    const bLog: { t: string; id?: string; hostId?: string }[] = [];
+    const sockets2 = new Map<string, EffectSocket>([
+      ["hx", { readyState: 1, send: (d) => { hxSends++; return hxFails ? 0 : d.length; }, close() {} }],
+      ["ma", { readyState: 1, send: (d) => { aLog.push(JSON.parse(d)); return d.length; }, close() {} }],
+      ["mb", { readyState: 1, send: (d) => { bLog.push(JSON.parse(d)); return d.length; }, close() {} }],
+    ]);
+    applyEffects(hx.receive(join()), sockets2, rooms2);
+    applyEffects(ma.receive(join()), sockets2, rooms2);
+    applyEffects(mb.receive(join()), sockets2, rooms2);
+    const hxId = rooms2.memberOf("hx")!;
+    const aId = rooms2.memberOf("ma")!;
+    aLog.length = 0;
+    bLog.length = 0;
+    hxFails = true;
+    hxSends = 0;
+    // Also verify a dropped socket is skipped for subsequent sends in the same batch.
+    applyEffects(
+      [...hx.receive('{"t":"lock","locked":true}'), { kind: "send", to: "hx", msg: { t: "pong" } }],
+      sockets2,
+      rooms2,
+    );
+    expect(hxSends).toBe(1);
+    for (const log of [aLog, bLog]) {
+      expect(log.map((m) => m.t)).toEqual(["room", "member-left", "room"]);
+      expect(log[0]?.hostId).toBe(hxId);
+      expect(log[1]?.id).toBe(hxId);
+      expect(log[2]?.hostId).toBe(aId);
+    }
+
+    // Cascading drops still leave in order, and recursion depth is bounded even if onDrop re-adds a failing socket.
+    const rooms3 = new Rooms({ maxMembers: 10 });
+    const sockets3 = new Map<string, EffectSocket>();
+    const s0 = new SignalingSession(rooms3, "s0", room);
+    sockets3.set("s0", { readyState: 1, send: (d) => d.length, close() {} });
+    applyEffects(s0.receive(join()), sockets3, rooms3);
+    let seq = 0;
+    const addFailing = () => {
+      const id = `f${++seq}`;
+      sockets3.set(id, { readyState: 1, send: () => 0, close() {} });
+      rooms3.join(id, room, id, state, null);
+      return id;
+    };
+    const first = addFailing();
+    expect(() => applyEffects(
+      [{ kind: "send", to: first, msg: { t: "pong" } }],
+      sockets3,
+      rooms3,
+      () => { addFailing(); },
+    )).not.toThrow();
+    expect(seq).toBeLessThanOrEqual(40);
+  });
 });

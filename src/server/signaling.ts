@@ -64,6 +64,8 @@ export interface EffectSocket {
   close(code?: number, reason?: string): void;
 }
 
+const MAX_EFFECT_DEPTH = 32;
+
 /**
  * Deliver room effects over Bun or Workers WebSockets. If a send is dropped (Bun returns 0 on
  * backpressure) or throws, close the socket so the client reconnects and resyncs via `joined`.
@@ -73,23 +75,33 @@ export function applyEffects<S extends EffectSocket>(
   sockets: Map<ConnId, S>,
   rooms: Rooms,
   onDrop?: (conn: ConnId) => void,
+  depth = 0,
 ): void {
-  const drop = (conn: ConnId, socket: S, reason: string) => {
+  const dropped: { conn: ConnId; socket: S; reason: string }[] = [];
+  const queueDrop = (conn: ConnId, socket: S, reason: string) => {
     sockets.delete(conn);
-    onDrop?.(conn);
-    // A half-open socket may refuse to close; the join that replaced it must still go out.
-    try { socket.close(closeCode(reason), reason); } catch { /* Already dead. */ }
-    applyEffects(rooms.leave(conn), sockets, rooms, onDrop);
+    dropped.push({ conn, socket, reason });
   };
   for (const effect of effects) {
     const socket = sockets.get(effect.to);
     if (!socket) continue;
     if (effect.kind === "close") {
-      drop(effect.to, socket, effect.reason);
+      queueDrop(effect.to, socket, effect.reason);
     } else if (socket.readyState === 1) {
       let sent: number | void = 0;
       try { sent = socket.send(JSON.stringify(effect.msg)); } catch { sent = 0; }
-      if (sent === 0) drop(effect.to, socket, "backpressure");
+      if (sent === 0) queueDrop(effect.to, socket, "backpressure");
     }
+  }
+  if (dropped.length === 0) return;
+  const next: Effect[] = [];
+  for (const { conn, socket, reason } of dropped) {
+    onDrop?.(conn);
+    // A half-open socket may refuse to close; the join that replaced it must still go out.
+    try { socket.close(closeCode(reason), reason); } catch { /* Already dead. */ }
+    next.push(...rooms.leave(conn));
+  }
+  if (next.length > 0 && depth < MAX_EFFECT_DEPTH) {
+    applyEffects(next, sockets, rooms, onDrop, depth + 1);
   }
 }
