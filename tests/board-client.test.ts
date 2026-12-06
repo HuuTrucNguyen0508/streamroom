@@ -465,11 +465,17 @@ describe("boardMarkdown", () => {
       "Meet at 8.",
       "Bring cards.",
       "",
+      "",
     ].join("\n"));
   });
 
   it("keeps the notes heading when the board is empty", () => {
     expect(boardMarkdown("Board", { items: [], notes: "" })).toBe("# Board\n\n## Notes\n");
+  });
+
+  it("preserves trailing Markdown whitespace in the notes", () => {
+    const notes = "Hard break  \n\n";
+    expect(boardMarkdown("Board", { items: [], notes })).toBe(`# Board\n\n## Notes\n\n${notes}`);
   });
 
   it("exports checklist fields as plain text and keeps Markdown in notes", () => {

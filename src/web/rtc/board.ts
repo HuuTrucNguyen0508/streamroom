@@ -456,8 +456,9 @@ export function boardMarkdown(title: string, content: BoardContent): string {
   }
   if (content.items.length > 0) lines.push("");
   lines.push("## Notes", "");
-  if (content.notes.trim() !== "") lines.push(content.notes.replace(/\s+$/, ""), "");
-  return lines.join("\n");
+  const header = lines.join("\n");
+  if (!content.notes) return header;
+  return `${header}\n${content.notes}${content.notes.endsWith("\n") ? "" : "\n"}`;
 }
 
 function markdownText(text: string): string {
