@@ -278,6 +278,25 @@ test("a refused offline paste leaves the full shared note intact", async ({ brow
   await expect(ada.getByRole("textbox", { name: "Unshared notes draft" })).toHaveValue(paste);
 });
 
+test("focus follows the surviving rows when a peer removes the focused item", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+  for (const text of ["First", "Middle", "Last"]) await add(ada, text);
+  await expect.poll(() => values(ben)).toEqual(["First", "Middle", "Last"]);
+
+  await (await item(ada, "Middle")).getByTestId("board-item-text").focus();
+  for (const [remove, focus] of [["Middle", "Last"], ["Last", "First"]] as const) {
+    await (await item(ben, remove)).getByRole("button", { name: `Remove “${remove}”` }).click();
+    await expect(ada.getByRole("checkbox", { name: `Done: ${focus}`, exact: true })).toBeFocused();
+  }
+  await (await item(ben, "First")).getByRole("button", { name: "Remove “First”" }).click();
+  await expect(ada.getByTestId("board-add")).toBeFocused();
+});
+
 test("board screenshots", async ({ browser, baseURL }) => {
   const dir = process.env.BOARD_SHOTS;
   test.skip(!dir, "Set BOARD_SHOTS to a folder to take screenshots of the board.");

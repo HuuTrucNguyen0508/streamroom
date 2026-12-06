@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { MAX_ITEM_TEXT, MAX_NOTES } from "../../shared/board.ts";
 import { REFUSALS, boardMarkdown, mapIndex, type BoardItem, type BoardRefusal } from "../rtc/board.ts";
 import type { Call, CallView } from "../rtc/call.ts";
@@ -38,6 +38,22 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
     if (matchMedia("(pointer: coarse)").matches) closeRef.current?.focus();
     else addRef.current?.focus();
   }, []);
+
+  // Read focus while the previous rows are still in the DOM. Repair it after a removal.
+  const previousItems = useRef(items);
+  const focusedRow = panelRef.current?.contains(document.activeElement)
+    ? document.activeElement?.closest<HTMLElement>("[data-item]")?.dataset.item
+    : undefined;
+  useLayoutEffect(() => {
+    const previous = previousItems.current;
+    previousItems.current = items;
+    if (!focusedRow || items.some((item) => item.id === focusedRow) || document.activeElement !== document.body) return;
+    const index = previous.findIndex((item) => item.id === focusedRow);
+    const survives = (item: BoardItem) => items.some(({ id }) => id === item.id);
+    const neighbour = previous.slice(index + 1).find(survives) ?? previous.slice(0, index).findLast(survives);
+    const checkbox = neighbour && panelRef.current?.querySelector<HTMLInputElement>(`[data-item="${CSS.escape(neighbour.id)}"] .board-check`);
+    (checkbox || addRef.current)?.focus();
+  }, [items, focusedRow]);
 
   // Effects run after paint, so a listener closed over props would miss a menu that just closed.
   const latest = useRef({ onClose, menuOpen, mobile });
