@@ -31,8 +31,13 @@ export const PING_MS = 3000;
 export const PING_FADE_MS = 600;
 /** Live pings per author on one share; a new one past this pushes out the oldest. */
 export const MAX_PINGS = 3;
-/** One ping per author this often, sent or received: a double-click is one ping, and a flood is ignored. */
+/** We send at most one ping this often, on any screen: a double-click is one ping. */
 export const PING_EVERY_MS = 500;
+/**
+ * We take in at most one ping per friend this often. Half the sending gap, so two honest pings that
+ * network jitter brings closer together both arrive, while a flood is still cut down.
+ */
+export const PING_RECEIVE_GAP_MS = PING_EVERY_MS / 2;
 export const MAX_STROKES = 64;
 /** Rooms hold at most 10 members; anything past this is junk from a misbehaving peer. */
 const MAX_SHARES = 16;
@@ -231,6 +236,7 @@ export class Draw {
   private readonly eventListeners = new Set<(event: DrawEvent) => void>();
   /** When each friend's last ping was taken in. */
   private readonly lastPing = new Map<MemberId, number>();
+  private lastOwnPing = -Infinity;
 
   constructor(
     private readonly selfId: () => MemberId | null,
@@ -251,7 +257,7 @@ export class Draw {
       // peer sending them faster than anyone clicks is cut down here.
       if (msg.t === "ping") {
         const at = this.now();
-        if (at - (this.lastPing.get(member) ?? -Infinity) < PING_EVERY_MS) return;
+        if (at - (this.lastPing.get(member) ?? -Infinity) < PING_RECEIVE_GAP_MS) return;
         this.lastPing.set(member, at);
       }
       this.board.apply(member, msg, this.now());
@@ -280,6 +286,13 @@ export class Draw {
   send(msg: DrawMessage): void {
     const self = this.selfId();
     if (self === null) return;
+    if (msg.t === "ping") {
+      // One gap across every screen, so switching tabs between two quick pings can't make one that
+      // only we would see.
+      const at = this.now();
+      if (at - this.lastOwnPing < PING_EVERY_MS) return;
+      this.lastOwnPing = at;
+    }
     this.board.apply(self, msg, this.now());
     this.event({ k: "mark", author: self, msg });
     this.changed();

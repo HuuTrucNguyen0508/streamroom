@@ -729,7 +729,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
   const snapshot = async () => {
     const video = videoRef.current;
     // The video element is reused across screens: right after a switch it can still show the last one.
-    if (snapping.current || !video || !owner || video.srcObject !== share.stream || video.videoWidth === 0 || video.videoHeight === 0) return;
+    if (snapping.current || !video || !owner || video.srcObject !== share.stream || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth === 0 || video.videoHeight === 0) return;
     snapping.current = true;
     try {
       await capture(video, owner);

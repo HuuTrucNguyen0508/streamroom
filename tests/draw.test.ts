@@ -8,6 +8,7 @@ import {
   MAX_STROKE_POINTS,
   PING_EVERY_MS,
   PING_MS,
+  PING_RECEIVE_GAP_MS,
   POINTER_IDLE_MS,
   STROKE_FADE_MS,
   STROKE_HOLD_MS,
@@ -288,7 +289,7 @@ describe("Draw", () => {
     expect(b).toEqual([`${bob}:ping`, `${alice}:ping`]);
   });
 
-  it("takes in one ping per friend per PING_EVERY_MS, however fast they come", () => {
+  it("takes in one ping per friend per PING_RECEIVE_GAP_MS, however fast they come", () => {
     const { draw, toHost, toBob, tick } = setup();
     const heard: string[] = [];
     draw.onEvent((e) => { if (e.k === "mark") heard.push(e.author); });
@@ -296,10 +297,23 @@ describe("Draw", () => {
     for (let i = 0; i < 50; i++) toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.2, y: 0.2 }));
     // Another friend isn't held back by Bob's flood.
     toHost.receive(encodeDraw({ t: "ping", s: host, x: 0.3, y: 0.3 }));
-    tick(PING_EVERY_MS);
+    // Pings sent the full gap apart can arrive closer together; they still get through.
+    tick(PING_RECEIVE_GAP_MS);
     toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.4, y: 0.4 }));
     expect(heard).toEqual([bob, host, bob]);
     expect(draw.board.visible(host, 0).find((m) => m.author === bob)?.pings.map((p) => p.x)).toEqual([0.1, 0.4]);
+  });
+
+  it("sends at most one of our own pings per PING_EVERY_MS, across every screen", () => {
+    const { draw, toBob, tick } = setup();
+    draw.send({ t: "ping", s: host, x: 0.1, y: 0.1 });
+    draw.send({ t: "ping", s: bob, x: 0.2, y: 0.2 }); // Switched tabs right away: held back.
+    tick(PING_EVERY_MS - 1);
+    draw.send({ t: "ping", s: bob, x: 0.3, y: 0.3 });
+    tick(1);
+    draw.send({ t: "ping", s: bob, x: 0.4, y: 0.4 });
+    expect(toBob.sent.map((d) => JSON.parse(d).x)).toEqual([0.1, 0.4]);
+    expect(draw.board.visible(bob, PING_EVERY_MS)[0]?.pings.map((p) => p.x)).toEqual([0.4]);
   });
 
   it("keeps telling the other listeners when one of them throws", () => {

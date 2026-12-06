@@ -66,6 +66,11 @@ test("a click on a friend's screen pings that spot for both of you, then fades",
     await ben!.mouse.down();
     await ben!.mouse.move(box.x + 160, box.y + 140, { steps: 5 });
     await ben!.mouse.up();
+    // Nor is one that wanders off and comes back to where it began.
+    await ben!.mouse.down();
+    await ben!.mouse.move(box.x + 220, box.y + 180, { steps: 5 });
+    await ben!.mouse.move(box.x + 160, box.y + 140, { steps: 5 });
+    await ben!.mouse.up();
     await ben!.waitForTimeout(300);
     expect(await painted(ada!)).toBe(0);
 

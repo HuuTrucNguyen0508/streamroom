@@ -1216,7 +1216,7 @@ it("numbers each notice raised, so the same text raised again counts as new", as
 it("taps when a friend pings our shared screen: not for our own pings, not without a share, at most once a second", () => {
   vi.useFakeTimers();
   const call = setup();
-  const friends = ["friend0001", "friend0002", "friend0003", "friend0004"] as MemberId[];
+  const friends = ["friend0001", "friend0002", "friend0003", "friend0004", "friend0005"] as MemberId[];
   const channels = friends.map((id) => {
     const dc = { readyState: "open", bufferedAmount: 0, onmessage: null as ((ev: MessageEvent) => void) | null, onclose: null, send() {}, close() {} };
     call.draw.channel(id, dc as unknown as RTCDataChannel);
@@ -1226,13 +1226,14 @@ it("taps when a friend pings our shared screen: not for our own pings, not witho
   ping(0);
   expect(cues).toEqual([]); // Not sharing.
   (call as unknown as { screen: MediaStream }).screen = {} as MediaStream;
-  ping(1, friends[2]); // Someone else's screen.
+  ping(1, friends[4]); // Someone else's screen.
   call.draw.send({ t: "ping", s: member, x: 0.1, y: 0.1 }); // Our own.
   expect(cues).toEqual([]);
-  ping(1);
+  // Two friends, each fresh to Draw's per-friend limit, so only the tone's own gap holds the second back.
   ping(2);
+  ping(3);
   expect(cues).toEqual(["ping"]);
   vi.advanceTimersByTime(1100);
-  ping(3);
+  ping(4);
   expect(cues).toEqual(["ping", "ping"]);
 });

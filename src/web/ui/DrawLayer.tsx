@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { MemberId } from "../../shared/protocol.ts";
-import { PING_EVERY_MS, PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type VisibleMarks } from "../rtc/draw.ts";
+import { PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type VisibleMarks } from "../rtc/draw.ts";
 
 /** Pointer moves go out at most this often; pen points go out as they come. */
 const MOVE_EVERY_MS = 33;
@@ -176,39 +176,49 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
     const canvas = canvasRef.current;
     const frame = canvas?.parentElement;
     if (!canvas || !frame || active) return;
-    let lastAt = -Infinity;
     let focusedAt = -Infinity;
     /** Where the press began, or null when it began somewhere a click shouldn't ping. */
     let press: { x: number; y: number } | null = null;
-    const focused = () => { focusedAt = performance.now(); };
+    // Some systems deliver the press before the window's focus event: drop a press already under way.
+    const focused = () => { focusedAt = performance.now(); press = null; };
     const visible = () => { if (!document.hidden) focused(); };
     const onDown = (ev: PointerEvent) => {
       // A click that brings the window forward, or that only takes focus away from a text field
-      // (to type M again, say), isn't meant for everyone.
-      const typing = document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement;
+      // (to type M again, say), isn't meant for everyone. A slider keeps focus too, but isn't typing.
+      const el = document.activeElement;
+      const typing = el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !["range", "checkbox", "radio", "button", "file"].includes(el.type));
       press = performance.now() - focusedAt < FOCUS_CLICK_MS || typing ? null : { x: ev.clientX, y: ev.clientY };
     };
+    // Once a press wanders, it's a drag even if it comes back to where it began.
+    const onMove = (ev: PointerEvent) => {
+      if (press && Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > PING_SLOP_PX) press = null;
+    };
+    const onCancel = () => { press = null; };
     const onClick = (ev: MouseEvent) => {
       const start = press;
       press = null;
       // The picture only: not the caption, its buttons, or a note over the share.
       if (ev.button !== 0 || !start || !(ev.target instanceof HTMLVideoElement || ev.target === canvas)) return;
-      if (Math.hypot(ev.clientX - start.x, ev.clientY - start.y) > PING_SLOP_PX) return;
-      const p = locateOn(canvas, video.current, ev, false);
-      const now = performance.now();
-      if (!p || now - lastAt < PING_EVERY_MS) return;
-      lastAt = now;
+      // Until the first frame shows, the whole box would count as the picture.
+      const v = video.current;
+      if (!v || v.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+      const p = locateOn(canvas, v, ev, false);
+      if (!p) return;
       draw.send({ t: "ping", s: share, ...p });
       onPingRef.current();
     };
     window.addEventListener("focus", focused);
     document.addEventListener("visibilitychange", visible);
     frame.addEventListener("pointerdown", onDown);
+    frame.addEventListener("pointermove", onMove);
+    frame.addEventListener("pointercancel", onCancel);
     frame.addEventListener("click", onClick);
     return () => {
       window.removeEventListener("focus", focused);
       document.removeEventListener("visibilitychange", visible);
       frame.removeEventListener("pointerdown", onDown);
+      frame.removeEventListener("pointermove", onMove);
+      frame.removeEventListener("pointercancel", onCancel);
       frame.removeEventListener("click", onClick);
     };
   }, [draw, share, video, active]);
@@ -349,7 +359,8 @@ function paintPing(ctx: CanvasRenderingContext2D, x: number, y: number, age: num
     ctx.lineWidth = width;
     ctx.stroke();
   };
-  if (!reduce && age < PING_MS - PING_FADE_MS) {
+  // An echo starts only if it can finish before the ping is gone, so none is cut off mid-roll.
+  if (!reduce && age - (age % PING_ECHO_MS) + PING_ECHO_MS <= PING_MS) {
     const echo = (age % PING_ECHO_MS) / PING_ECHO_MS;
     ctx.globalAlpha = alpha * (1 - echo) * 0.7;
     ring(r + 22 * echo, 2);
