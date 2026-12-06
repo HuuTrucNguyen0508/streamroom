@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { MAX_ITEM_TEXT, MAX_NOTES } from "../../shared/board.ts";
-import { REFUSALS, boardMarkdown, mapIndex, textSplice, type BoardItem, type BoardRefusal, type NotesChange } from "../rtc/board.ts";
+import { REFUSALS, boardMarkdown, mapIndex, rebaseSplice, textSplice, type BoardItem, type BoardRefusal, type NotesChange } from "../rtc/board.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import { useSidePanelFit } from "./hooks.ts";
 import { ArrowDownIcon, ArrowUpIcon, CloseIcon, DownloadIcon, PlusIcon } from "./icons.tsx";
@@ -30,7 +30,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const notesComposing = useRef(false);
   const notesBase = useRef("");
   const pendingNotes = useRef<NotesChange[]>([]);
-  const composingItem = useRef<string | null>(null);
+  const composingItem = useRef<{ id: string; text: string } | null>(null);
   const addComposing = useRef(false);
   // What the panel last had to say (a refused edit, a finished export). Keyed, so saying it again reads it out again.
   const [said, setSaid] = useState<{ text: string; n: number } | null>(null);
@@ -140,6 +140,37 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
     el.scrollTop = scrollTop;
   };
 
+  const finishItemComposition = (id: string, el: HTMLInputElement) => {
+    const started = composingItem.current?.id === id ? composingItem.current.text : null;
+    composingItem.current = null;
+    const current = call.board.content.items.find((row) => row.id === id)?.text;
+    if (current === undefined) return;
+    if (started !== null && el.value === started) {
+      if (el.value !== current) el.value = current;
+      return;
+    }
+    let next = el.value;
+    let caret: number | null = null;
+    if (started !== null && current !== started) {
+      const splice = rebaseSplice(started, current, textSplice(started, el.value));
+      if (!splice) {
+        el.value = current;
+        return;
+      }
+      next = current.slice(0, splice.start) + splice.inserted + current.slice(splice.start + splice.removed);
+      caret = splice.start + splice.inserted.length;
+    }
+    if (refused(call.board.setItemText(id, next))) {
+      el.value = current;
+    } else if (el.value !== next) {
+      el.value = next;
+      if (caret !== null && document.activeElement === el) {
+        const at = Math.min(next.length, caret);
+        el.setSelectionRange(at, at);
+      }
+    }
+  };
+
   /** After a move or removal re-renders the list, put focus back where the keyboard user expects it. */
   const refocus = (selector: string, fallback: () => HTMLElement | null | undefined) => requestAnimationFrame(() => {
     const target = panelRef.current?.querySelector<HTMLElement>(selector);
@@ -213,25 +244,21 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
                 <div class="board-item-body">
                   <input
                     class="board-item-text"
-                    value={composingItem.current === item.id ? undefined : item.text}
+                    value={composingItem.current?.id === item.id ? undefined : item.text}
                     maxLength={MAX_ITEM_TEXT}
                     placeholder="Empty item"
                     aria-label={`Item ${i + 1} of ${items.length}`}
                     aria-describedby={item.done && item.doneBy ? `board-by-${item.id}` : undefined}
                     data-testid="board-item-text"
-                    onCompositionStart={() => { composingItem.current = item.id; }}
-                    onCompositionEnd={(e) => {
-                      composingItem.current = null;
-                      const el = e.currentTarget;
-                      if (refused(call.board.setItemText(item.id, el.value))) el.value = item.text;
-                    }}
+                    onCompositionStart={(e) => { composingItem.current = { id: item.id, text: e.currentTarget.value }; }}
+                    onCompositionEnd={(e) => finishItemComposition(item.id, e.currentTarget)}
                     onInput={(e) => {
-                      if (composingItem.current === item.id || e.isComposing) return;
+                      if (composingItem.current?.id === item.id || e.isComposing) return;
                       const el = e.currentTarget;
                       if (refused(call.board.setItemText(item.id, el.value))) el.value = item.text;
                     }}
                     onKeyDown={(e) => {
-                      if (composingItem.current === item.id || e.isComposing || e.keyCode === 229) return;
+                      if (composingItem.current?.id === item.id || e.isComposing || e.keyCode === 229) return;
                       if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
                         e.preventDefault();
                         move(item, e.key === "ArrowUp" ? -1 : 1, "text");

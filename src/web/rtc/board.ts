@@ -588,7 +588,7 @@ export function textSplice(current: string, next: string): TextSplice {
 }
 
 /** Move a splice past non-overlapping changes. Preserve ambiguous or overlapping edits as a draft. */
-function rebaseSplice(base: string, current: string, splice: TextSplice): TextSplice | null {
+export function rebaseSplice(base: string, current: string, splice: TextSplice): TextSplice | null {
   if (base === current) return splice;
   const remote = textSplice(base, current);
   if (remote.start + remote.removed < splice.start) {

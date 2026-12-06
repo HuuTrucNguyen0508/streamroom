@@ -415,6 +415,60 @@ test("IME composition waits until compositionend and preserves remote notes edit
   await expect.poll(() => values(ben)).toEqual(["Task你", "買い物"]);
 });
 
+test("IME on a checklist item keeps a remote rename on cancel and merges on commit", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  await add(ada, "Task");
+  await expect.poll(() => values(ben)).toEqual(["Task"]);
+
+  const cdp = await ada.context().newCDPSession(ada);
+
+  // 1. Cancel composition during a remote rename: Ben's rename survives on both tabs.
+  const firstInput = (await item(ada, "Task")).getByTestId("board-item-text");
+  await firstInput.evaluate((el: HTMLInputElement) => { el.focus(); el.setSelectionRange(el.value.length, el.value.length); });
+  await cdp.send("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+  await expect(firstInput).toHaveValue("Taskni");
+
+  await (await item(ben, "Task")).getByTestId("board-item-text").fill("Book table");
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { content: { items: { text: string }[] } } } }).__streamroom.board.content.items[0]?.text)).toBe("Book table");
+  // Composition stays undisturbed in Ada's DOM until she finishes.
+  await expect(firstInput).toHaveValue("Taskni");
+
+  // Cancel IME composition (empty commit).
+  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+  await ada.waitForTimeout(250);
+  await expect.poll(() => values(ada)).toEqual(["Book table"]);
+  await expect.poll(() => values(ben)).toEqual(["Book table"]);
+
+  // 2. Commit composition during a non-overlapping remote rename: local splice merges onto the renamed text.
+  await firstInput.evaluate((el: HTMLInputElement) => { el.focus(); el.setSelectionRange(el.value.length, el.value.length); });
+  await cdp.send("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+  await expect(firstInput).toHaveValue("Book tableni");
+
+  await (await item(ben, "Book table")).getByTestId("board-item-text").fill("Friday: Book table");
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { content: { items: { text: string }[] } } } }).__streamroom.board.content.items[0]?.text)).toBe("Friday: Book table");
+
+  await cdp.send("Input.insertText", { text: "你" });
+  await expect.poll(() => values(ada)).toEqual(["Friday: Book table你"]);
+  await expect.poll(() => values(ben)).toEqual(["Friday: Book table你"]);
+
+  // 3. Commit composition during a full remote replacement (ambiguous): keeps the remote rename.
+  await firstInput.evaluate((el: HTMLInputElement) => { el.focus(); el.setSelectionRange(el.value.length, el.value.length); });
+  await cdp.send("Input.imeSetComposition", { text: "ha", selectionStart: 2, selectionEnd: 2 });
+  await (await item(ben, "Friday: Book table你")).getByTestId("board-item-text").fill("Call the venue");
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { content: { items: { text: string }[] } } } }).__streamroom.board.content.items[0]?.text)).toBe("Call the venue");
+
+  await cdp.send("Input.insertText", { text: "好" });
+  await ada.waitForTimeout(250);
+  await expect.poll(() => values(ada)).toEqual(["Call the venue"]);
+  await expect.poll(() => values(ben)).toEqual(["Call the venue"]);
+});
+
 test("Leave and reload warn when Board has queued edits or unshared drafts", async ({ browser, baseURL }) => {
   const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
   const ada = await friend(browser, "Ada");
