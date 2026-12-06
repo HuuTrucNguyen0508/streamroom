@@ -1517,6 +1517,22 @@ describe("links that outlive a signaling drop", () => {
     expect(seat(call, dana.id)).toMatchObject({ away: false });
   });
 
+  it("keeps a link whose other end opens a second control channel", () => {
+    start(dana);
+    const [pc] = pcs();
+    const extra = new FakeChannel("ctl");
+    pc!.ondatachannel!({ channel: extra });
+    // Turned away as a duplicate; its close says nothing about the link.
+    expect(extra.readyState).toBe("closed");
+    extra.lose();
+    expect(pc!.closed).toBe(false);
+    expect(pcs()).toHaveLength(1);
+    // The first one still speaks for the link.
+    pc!.ctl().lose();
+    expect(pc!.closed).toBe(true);
+    expect(pcs()).toHaveLength(2);
+  });
+
   it("closes links it kept when the room turns it away on return", () => {
     const call = start(dana);
     signal.events!.drop();

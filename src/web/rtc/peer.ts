@@ -104,6 +104,8 @@ export class PeerLink {
   }
 
   private watchCtl(ctl: RTCDataChannel): void {
+    // A second "ctl" from the other end is closed as a duplicate (Transfers.bindCtl); its close says nothing about this link.
+    if (this.ctl) return;
     this.ctl = ctl;
     ctl.addEventListener("close", () => { if (!this.closed && this.ctl === ctl) this.events.lost(); });
   }
