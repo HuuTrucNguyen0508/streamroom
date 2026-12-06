@@ -23,9 +23,23 @@ export function downloading(view: Pick<CallView, "transfers" | "members">): { na
   return { names: view.members.filter((m) => ids.has(m.id)).map((m) => m.name), files };
 }
 
-export function leaveNote({ names, files }: { names: string[]; files: number }): string {
-  const one = names.length === 1;
-  return `${listNames(names)} ${one ? "is" : "are"} still downloading your ${files > 1 ? "files" : "file"}. Leaving now stops ${one && files <= 1 ? "the download" : "the downloads"}.`;
+export function leaveNote(
+  { names, files }: { names: string[]; files: number },
+  board: { unsent: boolean; drafts: number } = { unsent: false, drafts: 0 },
+): string {
+  const parts: string[] = [];
+  if (names.length > 0) {
+    const one = names.length === 1;
+    parts.push(`${listNames(names)} ${one ? "is" : "are"} still downloading your ${files > 1 ? "files" : "file"}. Leaving now stops ${one && files <= 1 ? "the download" : "the downloads"}.`);
+  }
+  if (board.unsent && board.drafts > 0) {
+    parts.push(`Some board changes haven't synced yet, and you have ${board.drafts === 1 ? "an unshared notes draft" : "unshared notes drafts"}. Leaving now discards them.`);
+  } else if (board.unsent) {
+    parts.push("Some board changes haven't synced yet. Leaving now discards them.");
+  } else if (board.drafts > 0) {
+    parts.push(`You have ${board.drafts === 1 ? "an unshared notes draft" : "unshared notes drafts"} on the board. Leaving now discards ${board.drafts === 1 ? "it" : "them"}.`);
+  }
+  return parts.join(" ");
 }
 
 /** The problem to show: the one raised last, or the other if that one was cleared. */

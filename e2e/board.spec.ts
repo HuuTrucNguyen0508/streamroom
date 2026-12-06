@@ -415,6 +415,67 @@ test("IME composition waits until compositionend and preserves remote notes edit
   await expect.poll(() => values(ben)).toEqual(["Task你", "買い物"]);
 });
 
+test("Leave and reload warn when Board has queued edits or unshared drafts", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  const unloadGuarded = (page: Page) => page.evaluate(() => {
+    const e = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  });
+
+  // No unsent work: beforeunload is not prevented.
+  expect(await unloadGuarded(ben)).toBe(false);
+
+  // Offline edit queues work: beforeunload and Leave both guard against losing it.
+  await hold(ben);
+  await expect(ben.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+  await add(ben, "Offline task");
+  await expect.poll(() => unloadGuarded(ben)).toBe(true);
+  await ben.getByTestId("leave").click();
+  await expect(ben.getByTestId("leave-confirm")).toBeVisible();
+  await expect(ben.getByTestId("leave-confirm")).toContainText("haven't synced yet");
+  await ben.getByTestId("leave-stay").click();
+  await expect(ben.getByTestId("leave-confirm")).toHaveCount(0);
+
+  // Once synced, the guard clears automatically.
+  await release(ben);
+  await expect.poll(() => values(ada)).toEqual(["Offline task"]);
+  await expect.poll(() => unloadGuarded(ben)).toBe(false);
+
+  // An unshared notes draft also guards Leave and reload until dismissed.
+  const seed = "A".repeat(20_000);
+  const authoritative = `${seed.slice(0, -1)}B`;
+  const paste = "漢".repeat(20_000);
+  await notes(ben).fill(seed);
+  await expect(notes(ada)).toHaveValue(seed);
+  await hold(ada);
+  await expect(ada.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+  await notes(ada).fill(paste);
+  await notes(ben).fill(authoritative);
+  // Wait for Ben's edit to be acknowledged by the server before Ada reconnects.
+  await expect.poll(() => unloadGuarded(ben)).toBe(false);
+  await release(ada);
+  await expect(ada.getByText("Unshared notes draft")).toBeVisible();
+  await expect.poll(() => unloadGuarded(ada)).toBe(true);
+  await ada.getByTestId("leave").click();
+  await expect(ada.getByTestId("leave-confirm")).toBeVisible();
+  await expect(ada.getByTestId("leave-confirm")).toContainText("unshared notes draft");
+  await ada.getByTestId("leave-stay").click();
+
+  // Dismissing the draft clears the guard so Leave exits directly.
+  await ada.getByText("Unshared notes draft").click();
+  await ada.getByRole("button", { name: "Dismiss draft" }).click();
+  await expect.poll(() => unloadGuarded(ada)).toBe(false);
+  await ada.getByTestId("leave").click();
+  await expect(ada.locator('[data-screen="call"]')).toHaveCount(0);
+});
+
 test("board screenshots", async ({ browser, baseURL }) => {
   const dir = process.env.BOARD_SHOTS;
   test.skip(!dir, "Set BOARD_SHOTS to a folder to take screenshots of the board.");

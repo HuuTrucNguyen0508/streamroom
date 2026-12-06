@@ -103,6 +103,8 @@ export interface BoardView extends BoardContent {
   /** A friend changed the board while it was out of sight. */
   unseen: boolean;
   pending: boolean;
+  /** Any queued local edit not yet acknowledged by the server. */
+  unsent: boolean;
   refusedNotes: Board["refusedNotes"];
   notice: string | null;
 }
@@ -396,6 +398,7 @@ export class Call {
         ...this.board.content,
         unseen: this.boardUnseen,
         pending: this.board.pending,
+        unsent: this.board.unsent,
         refusedNotes: this.board.refusedNotes,
         notice: this.boardNoticeSeq === this.noticeSeq ? this.notice : null,
       },

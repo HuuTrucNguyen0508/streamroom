@@ -256,9 +256,10 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   // The quality menu belongs to a running share; it closes when the share ends.
   const sharing = view.self.share !== null;
   useEffect(() => { if (!sharing) setMenu((m) => (m === "share-quality" ? null : m)); }, [sharing]);
-  // Friends still downloading your files: Leave asks first, and so does closing or reloading the tab.
+  // Friends still downloading your files, or unshared board work: Leave asks first, and so does closing or reloading the tab.
   const sendingTo = downloading(view);
-  const guardLeave = sendingTo.names.length > 0;
+  const boardUnsaved = { unsent: view.board.unsent, drafts: view.board.refusedNotes.length };
+  const guardLeave = sendingTo.names.length > 0 || boardUnsaved.unsent || boardUnsaved.drafts > 0;
   useEffect(() => {
     if (!guardLeave) { setMenu((m) => (m === "leave" ? null : m)); return; }
     // returnValue for browsers that predate preventDefault() here.
@@ -638,7 +639,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
             </button>
             {menu === "leave" && guardLeave && (
               <div class="menu leave-confirm" role="dialog" aria-labelledby="leave-confirm-text" data-testid="leave-confirm">
-                <p id="leave-confirm-text" class="leave-confirm-text">{leaveNote(sendingTo)}</p>
+                <p id="leave-confirm-text" class="leave-confirm-text">{leaveNote(sendingTo, boardUnsaved)}</p>
                 <div class="leave-confirm-actions">
                   <button ref={stayRef} class="btn btn-ghost" data-testid="leave-stay" onClick={() => setMenu(null)}>Stay</button>
                   <button class="btn btn-leave" data-testid="leave-anyway" onClick={() => call.leave()}>Leave anyway</button>

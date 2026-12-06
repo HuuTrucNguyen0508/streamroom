@@ -1819,4 +1819,18 @@ describe("board", () => {
     signal.events!.message({ t: "chat", entry: { seq: 1, from: member, name: "Sender", at: 1, body: { kind: "text", text: "still sending" } } });
     expect(await pending).toBe(true);
   });
+
+  it("tracks unsent board work in the view until the server acknowledges it", () => {
+    vi.useFakeTimers();
+    const call = setup();
+    expect(call.view.board.unsent).toBe(false);
+    call.board.addItem("Queued item");
+    expect(call.view.board.unsent).toBe(true);
+    vi.advanceTimersByTime(100);
+    const sent = signal.sent.find((m) => m.t === "board");
+    if (!sent) throw new Error("expected a board update");
+    expect(call.view.board.unsent).toBe(true);
+    signal.events!.message({ t: "board-reply", seq: sent.seq, code: "ok" });
+    expect(call.view.board.unsent).toBe(false);
+  });
 });

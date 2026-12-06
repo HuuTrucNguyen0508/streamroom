@@ -130,6 +130,10 @@ export class Board {
     return this.queue.length > 0 && (!this.online || this.retrying || this.saving);
   }
 
+  get unsent(): boolean {
+    return this.queue.length > 0;
+  }
+
   get refusedNotes(): readonly NotesDraft[] {
     return this.drafts;
   }
@@ -201,6 +205,7 @@ export class Board {
   reply(reply: BoardReply): void {
     if (this.batch?.message.seq !== reply.seq) return;
     const wasPending = this.pending;
+    const wasUnsent = this.unsent;
     this.clearTimer();
     this.retrying = reply.code === "board_slow_down";
     if (reply.code === "board_slow_down") {
@@ -214,7 +219,7 @@ export class Board {
       this.rebase(reply);
       this.schedule(0);
     }
-    if (wasPending !== this.pending) this.options.changed(false);
+    if (wasPending !== this.pending || wasUnsent !== this.unsent) this.options.changed(false);
   }
 
   private rebase(snapshot: BoardSnapshot, drop = false, baseline = drop): void {
