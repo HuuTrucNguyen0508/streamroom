@@ -301,7 +301,7 @@ describe("Draw", () => {
     tick(PING_RECEIVE_GAP_MS);
     toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.4, y: 0.4 }));
     expect(heard).toEqual([bob, host, bob]);
-    expect(draw.board.visible(host, 0).find((m) => m.author === bob)?.pings.map((p) => p.x)).toEqual([0.1, 0.4]);
+    expect(draw.board.visible(host, PING_RECEIVE_GAP_MS).find((m) => m.author === bob)?.pings.map((p) => p.x)).toEqual([0.1, 0.4]);
   });
 
   it("sends at most one of our own pings per PING_EVERY_MS, across every screen", () => {

@@ -134,20 +134,25 @@ test("a snapshot posts the screen and its marks to the chat as a picture", async
     await expect(card).toContainText(/Ada's screen \d\d-\d\d-\d\d\.png/);
     const img = ada!.locator('[data-testid="file-preview"] img');
     await expect.poll(() => img.evaluate((el) => (el as HTMLImageElement).naturalWidth), { message: "Ada's chat shows the snapshot" }).toBeGreaterThan(0);
-    // Ben's ring and name are in the picture: the fake screen is all greens, every mark color isn't.
-    const marked = await img.evaluate((el) => {
+    // The fake screen is all opaque greens; every mark color isn't. Ben's ring and name are in the
+    // middle of the picture, and the screen itself fills a corner the ping doesn't reach.
+    const { marked, screen } = await img.evaluate((el) => {
       const pic = el as HTMLImageElement;
       const c = document.createElement("canvas");
       c.width = pic.naturalWidth;
       c.height = pic.naturalHeight;
       const ctx = c.getContext("2d")!;
       ctx.drawImage(pic, 0, 0);
-      const data = ctx.getImageData(c.width * 0.4, c.height * 0.4, c.width * 0.2, c.height * 0.2).data;
-      let n = 0;
-      for (let i = 0; i < data.length; i += 4) if (data[i]! > 150 || data[i + 2]! > 150) n++;
-      return n;
+      const middle = ctx.getImageData(c.width * 0.4, c.height * 0.4, c.width * 0.2, c.height * 0.2).data;
+      let marked = 0;
+      for (let i = 0; i < middle.length; i += 4) if (middle[i]! > 150 || middle[i + 2]! > 150) marked++;
+      const corner = ctx.getImageData(c.width * 0.2, c.height * 0.2, 40, 40).data;
+      let screen = 0;
+      for (let i = 0; i < corner.length; i += 4) if (corner[i + 3] === 255 && corner[i + 1]! > corner[i]! && corner[i + 1]! > corner[i + 2]!) screen++;
+      return { marked, screen };
     });
     expect(marked, "the snapshot carries Ben's ping").toBeGreaterThan(30);
+    expect(screen, "the snapshot carries the shared screen itself").toBe(1600);
   } finally {
     for (const c of contexts) await c.close();
   }

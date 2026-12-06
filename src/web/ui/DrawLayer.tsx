@@ -8,12 +8,14 @@ const MOVE_EVERY_MS = 33;
 const MIN_STEP = 0.0015;
 /** A ping's ring grows to full size over this long. */
 const PING_GROW_MS = 450;
-/** A fainter echo rolls out from the ring this often until the ping starts to fade. */
+/** A fainter echo rolls out from the ring this often, as long as it can finish before the ping is gone. */
 const PING_ECHO_MS = 900;
 /** A click this soon after the window comes to the front was to bring it there, not to ping. */
 const FOCUS_CLICK_MS = 300;
 /** A press that moves further than this (CSS pixels) before letting go is a drag, not a ping. */
 const PING_SLOP_PX = 6;
+/** A finger wobbles more than a mouse while tapping. */
+const PING_SLOP_TOUCH_PX = 12;
 const NAME_FONT = '600 12px "Bricolage Grotesque Variable", system-ui, sans-serif';
 
 interface Props {
@@ -178,7 +180,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
     if (!canvas || !frame || active) return;
     let focusedAt = -Infinity;
     /** Where the press began, or null when it began somewhere a click shouldn't ping. */
-    let press: { x: number; y: number } | null = null;
+    let press: { x: number; y: number; slop: number } | null = null;
     // Some systems deliver the press before the window's focus event: drop a press already under way.
     const focused = () => { focusedAt = performance.now(); press = null; };
     const visible = () => { if (!document.hidden) focused(); };
@@ -187,11 +189,11 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       // (to type M again, say), isn't meant for everyone. A slider keeps focus too, but isn't typing.
       const el = document.activeElement;
       const typing = el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !["range", "checkbox", "radio", "button", "file"].includes(el.type));
-      press = performance.now() - focusedAt < FOCUS_CLICK_MS || typing ? null : { x: ev.clientX, y: ev.clientY };
+      press = performance.now() - focusedAt < FOCUS_CLICK_MS || typing ? null : { x: ev.clientX, y: ev.clientY, slop: ev.pointerType === "touch" ? PING_SLOP_TOUCH_PX : PING_SLOP_PX };
     };
     // Once a press wanders, it's a drag even if it comes back to where it began.
     const onMove = (ev: PointerEvent) => {
-      if (press && Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > PING_SLOP_PX) press = null;
+      if (press && Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > press.slop) press = null;
     };
     const onCancel = () => { press = null; };
     const onClick = (ev: MouseEvent) => {
@@ -212,6 +214,8 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
     frame.addEventListener("pointerdown", onDown);
     frame.addEventListener("pointermove", onMove);
     frame.addEventListener("pointercancel", onCancel);
+    // Moves outside the stage go unseen, so a press that leaves it is a drag whatever happens next.
+    frame.addEventListener("pointerleave", onCancel);
     frame.addEventListener("click", onClick);
     return () => {
       window.removeEventListener("focus", focused);
@@ -219,6 +223,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       frame.removeEventListener("pointerdown", onDown);
       frame.removeEventListener("pointermove", onMove);
       frame.removeEventListener("pointercancel", onCancel);
+      frame.removeEventListener("pointerleave", onCancel);
       frame.removeEventListener("click", onClick);
     };
   }, [draw, share, video, active]);
