@@ -14,6 +14,10 @@ export const MAX_BOARD_NEW_CLIENTS = 4;
 /** Per-update Yjs complexity caps: keeps decoding/applying fast and refuses pathological updates. */
 export const MAX_BOARD_UPDATE_STRUCTS = 256;
 export const MAX_BOARD_UPDATE_DELETE_RANGES = 2048;
+/** Atomic split-notes staging bounds on the server. */
+export const MAX_BOARD_SPLIT_PIECES = 32;
+export const BOARD_SPLIT_TIMEOUT_MS = 15_000;
+export const BOARD_SPLIT_ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
 export const MAX_BOARD_ITEMS = 100;
 export const MAX_ITEM_TEXT = 200;
 export const MAX_NOTES = 20_000;

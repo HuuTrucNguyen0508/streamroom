@@ -814,15 +814,16 @@ describe("Board sync", () => {
     expect(ada.heldUpdates).toHaveLength(1);
     const firstPiece = ada.heldUpdates.shift()!;
 
-    // Deliver piece 1 (pure delete of half the fragments); server accepts it.
+    // Deliver piece 1 (pure delete of half the fragments); server holds it without broadcasting or committing.
     serverTime += 1000;
     r.deliverUpdate(ada, firstPiece);
+    expect(bo.board.content.notes).toBe("a".repeat(count));
     // Meanwhile Bo inserts enough text that piece 2's insert pushes notes over MAX_NOTES.
     bo.board.editNotes(bo.board.content.notes + "B".repeat(3_000));
     serverTime += 1000;
     settle();
 
-    // Release piece 2: server refuses with board_full, and Ada gets the full attempted text as a draft.
+    // Release piece 2: server refuses with board_full, drops staged piece 1, and Ada gets the full attempted text as a draft.
     const rest = ada.heldUpdates.splice(0);
     ada.heldUpdates = null;
     for (const u of rest) {
@@ -830,8 +831,127 @@ describe("Board sync", () => {
       r.deliverUpdate(ada, u);
     }
     settle();
+    const expected = "a".repeat(count) + "B".repeat(3_000);
+    expect(r.arrive("Fresh").board.content.notes).toBe(expected);
+    expect(bo.board.content.notes).toBe(expected);
+    expect(ada.board.content.notes).toBe(expected);
     expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([replacement]);
     expect(ada.notices[0]).toContain("Couldn't share your notes edit.");
+  });
+
+  it("drops a whole offline split notes replacement atomically when a later piece conflicts on rebase after compaction", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 5200;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const replacement = "Ada's replacement";
+
+    // Ada goes offline and queues a replacement over 5,200 fragmented chars (splits into 4 pieces).
+    r.drop(ada);
+    expect(ada.board.editNotes(replacement)).toBeNull();
+
+    // Bo prepends "BO" and the server compacts to generation 1.
+    serverTime += 1000;
+    expect(bo.board.editNotes("BO" + bo.board.content.notes)).toBeNull();
+    settle();
+    const compactDoc = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c-split-rebase", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    compactDoc.getArray("items").push([compactRow]);
+    const compactor = r.arrive("Compactor");
+    serverTime += 1000;
+    r.deliverUpdate(compactor, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(compactDoc)) });
+    compactDoc.destroy();
+
+    // Ada rejoins: the conflicting split replacement must drop as a whole, leaving all 5,202 chars intact.
+    serverTime += 1000;
+    r.rejoin(ada);
+    for (let i = 0; i < 10 && ada.board.unsent; i++) {
+      serverTime += 1000;
+      settle();
+    }
+    const expected = "BO" + "a".repeat(count);
+    expect(r.arrive("Fresh").board.content.notes).toBe(expected);
+    expect(bo.board.content.notes).toBe(expected);
+    expect(ada.board.content.notes).toBe(expected);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([replacement]);
+  });
+
+  it("restarts an interrupted split notes replacement cleanly after disconnecting mid-split", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const replacement = "cleanly replaced after drop";
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes(replacement)).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    const firstPiece = ada.heldUpdates.shift()!;
+
+    // Piece 0 is staged on the server, then Ada drops before piece 1 is sent.
+    serverTime += 1000;
+    r.deliverUpdate(ada, firstPiece);
+    expect(bo.board.content.notes).toBe("a".repeat(count));
+    r.drop(ada);
+    ada.heldUpdates = null;
+
+    // On rejoin, Ada rebases and replays the full replacement atomically from piece 0.
+    serverTime += 1000;
+    r.rejoin(ada);
+    for (let i = 0; i < 10 && ada.board.unsent; i++) {
+      serverTime += 1000;
+      settle();
+    }
+    expect(ada.board.unsent).toBe(false);
+    expect(r.arrive("Fresh").board.content.notes).toBe(replacement);
+    expect(bo.board.content.notes).toBe(replacement);
+    expect(ada.board.content.notes).toBe(replacement);
+    expect(ada.board.refusedNotes).toEqual([]);
   });
 
   it("drops remaining pieces and keeps the full attempted draft when the first piece of a split notes edit is refused", () => {

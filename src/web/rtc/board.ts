@@ -7,6 +7,7 @@ import {
   BOARD_REFILL_MS,
   MAX_BOARD_ITEMS,
   MAX_BOARD_POSITION,
+  MAX_BOARD_SPLIT_PIECES,
   MAX_BOARD_UPDATE_BYTES,
   MAX_BOARD_UPDATE_DELETE_RANGES,
   MAX_BOARD_UPDATE_STRUCTS,
@@ -116,7 +117,16 @@ type Action =
   | { kind: "tick"; id: string; done: boolean; doneBy: string | null }
   | { kind: "remove"; id: string }
   | { kind: "move"; id: string; text: string; before: string | undefined; after: string | undefined }
-  | { kind: "notes"; base: string; splice: TextSplice; attempted?: string; splitGroup?: number }
+  | {
+    kind: "notes";
+    base: string;
+    splice: TextSplice;
+    attempted?: string;
+    splitGroup?: string;
+    splitIndex?: number;
+    splitCount?: number;
+    groupAction?: { base: string; splice: TextSplice; attempted: string };
+  }
   | { kind: "vote"; id: string; question: string; options: VoteOptionSpec[] }
   | { kind: "ballot"; vote: string; option: string | null; ver?: string; replacedVer?: string | null; identity?: string; expectedVer?: string | null }
   | { kind: "close"; vote: string; identity?: string }
@@ -157,9 +167,12 @@ export interface VoteDraft {
   options: string[];
 }
 
-/** Vote changes go one to a batch; checklist edits batch per row so one removed row drops nothing else. */
+/** Vote changes and split pieces go one to a batch; checklist edits batch per row so one removed row drops nothing else. */
 function batchKind(action: Action): string {
-  if (action.kind === "notes") return action.splice.inserted.length > action.splice.removed ? "grow-notes" : "notes";
+  if (action.kind === "notes") {
+    if (action.splitGroup !== undefined) return "split";
+    return action.splice.inserted.length > action.splice.removed ? "grow-notes" : "notes";
+  }
   if (isVoteAction(action)) return "vote";
   if (action.kind === "add") return "add";
   return `item:${action.id}`;
@@ -205,7 +218,6 @@ export class Board {
   private ackedItemText = new Map<string, { tv: string; text: string }>();
   private ownItemTv = new Map<string, string>();
   private draftId = 0;
-  private splitSeq = 0;
 
   constructor(private readonly options: BoardOptions) {}
 
@@ -282,6 +294,10 @@ export class Board {
     const settled = this.settledFor(this.batch, snapshot.settled);
     const hasUncertainBallot = this.batch !== null && !settled
       && this.queue.slice(0, this.batch.count).some((q) => q.action.kind === "ballot" && q.action.option !== null);
+    const head = this.queue[0]?.action;
+    const hasIncompleteSplit = head?.kind === "notes" && head.splitGroup !== undefined
+      && (head.splitIndex !== 0 || this.batch !== null)
+      && !(this.batch !== null && head.splitIndex === (head.splitCount ?? 0) - 1 && settled?.code === "ok");
     if (reset) {
       const lostEdits = !first && this.queue.length > 0;
       this.epoch = epoch;
@@ -290,6 +306,7 @@ export class Board {
     } else if (snapshot.generation !== this.generation
       || (settled !== null && settled.code !== "ok")
       || hasUncertainBallot
+      || hasIncompleteSplit
       || (this.queue.length > 0 && this.needsTargetRebase(snapshot))) {
       this.rebase(snapshot);
     } else {
@@ -421,7 +438,7 @@ export class Board {
       }
     }
     let draft: Extract<Action, { kind: "notes" }> | undefined;
-    const failedSplitGroups = new Set<number>();
+    const failedSplitGroups = new Set<string>();
     const lostItems = new Map<string, string>();
     const overwrittenItems = new Map<string, string>();
     const lostVotes: Extract<Action, { kind: "vote" }>[] = [];
@@ -532,14 +549,23 @@ export class Board {
     let singleVoteConflict: { action: VoteAction; why: BoardRefusal } | null = null;
     let itemConflicts = 0;
     let itemOverwrites = 0;
+    const seenSplitGroups = new Set<string>(failedSplitGroups);
     for (const { action } of later) {
-      if (action.kind === "notes" && action.splitGroup !== undefined && failedSplitGroups.has(action.splitGroup)) continue;
+      if (action.kind === "notes" && action.splitGroup !== undefined) {
+        if (seenSplitGroups.has(action.splitGroup)) continue;
+        seenSplitGroups.add(action.splitGroup);
+        const whole: Extract<Action, { kind: "notes" }> = action.groupAction
+          ? { kind: "notes", ...action.groupAction }
+          : action;
+        const why = this.replay(whole);
+        if (why === null) continue;
+        draft = whole;
+        conflicts++;
+        continue;
+      }
       const why = this.replay(action);
       if (why === null) continue;
-      if (action.kind === "notes") {
-        draft = action;
-        if (action.splitGroup !== undefined) failedSplitGroups.add(action.splitGroup);
-      }
+      if (action.kind === "notes") draft = action;
       if (action.kind === "text" && why === "item_gone") {
         if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
         itemConflicts++;
@@ -934,7 +960,7 @@ export class Board {
         structs += entry.structs;
         deleteRanges += entry.deleteRanges;
         parts.push(entry.bytes);
-        if (kind === "vote") break;
+        if (kind === "vote" || kind === "split") break;
       }
       let count = parts.length;
       let bytes = count > 1 ? Y.mergeUpdates(parts) : first.bytes;
@@ -947,7 +973,17 @@ export class Board {
           count = 1;
         }
       }
-      this.batch = { count, message: { t: "board", seq: ++this.seq, generation: this.generation, update: toBase64(bytes) } };
+      const split = first.action.kind === "notes"
+        && first.action.splitGroup !== undefined
+        && first.action.splitIndex !== undefined
+        && first.action.splitCount !== undefined
+        && first.action.splitCount > 1
+        ? { id: first.action.splitGroup, index: first.action.splitIndex, count: first.action.splitCount }
+        : undefined;
+      this.batch = {
+        count,
+        message: { t: "board", seq: ++this.seq, generation: this.generation, update: toBase64(bytes), ...(split ? { split } : {}) },
+      };
     }
     this.schedule(BOARD_ACK_MS);
     this.options.send(this.batch.message);
@@ -1128,7 +1164,6 @@ export class Board {
     return this.record({
       kind: "notes", base, splice,
       ...(action.attempted !== undefined ? { attempted: action.attempted } : {}),
-      ...(action.splitGroup !== undefined ? { splitGroup: action.splitGroup } : {}),
     });
   }
 
@@ -1167,7 +1202,8 @@ export class Board {
     if (finalLen > MAX_NOTES && finalLen > notesLen) return "notes_too_long";
     const attempted = action.attempted
       ?? (action.base.slice(0, action.splice.start) + action.splice.inserted + action.base.slice(action.splice.start + action.splice.removed));
-    const splitGroup = action.splitGroup ?? ++this.splitSeq;
+    const splitGroup = randomId(9);
+    const groupAction = { base: action.base, splice: action.splice, attempted };
     const makeScratch = (encoded: Uint8Array): Y.Doc => {
       const d = new Y.Doc();
       Y.applyUpdate(d, encoded);
@@ -1175,6 +1211,7 @@ export class Board {
     };
     const pieces: QueuedUpdate[] = [];
     let addedBytes = 0;
+    let addedStructs = 0;
     const state = { doc: makeScratch(Y.encodeStateAsUpdate(this.doc)) };
     let committed = false;
     const splitIntoTwo = (piece: Extract<Action, { kind: "notes" }>): BoardRefusal | null => {
@@ -1185,13 +1222,13 @@ export class Board {
       const err1 = collect({
         kind: "notes", base: piece.base,
         splice: { start: start + firstHalf, removed: secondHalf, inserted: "" },
-        attempted, splitGroup,
+        attempted, splitGroup, groupAction,
       });
       if (err1) return err1;
       return collect({
         kind: "notes", base: afterSecond,
         splice: { start, removed: firstHalf, inserted },
-        attempted, splitGroup,
+        attempted, splitGroup, groupAction,
       });
     };
     const collect = (piece: Extract<Action, { kind: "notes" }>): BoardRefusal | null => {
@@ -1206,9 +1243,13 @@ export class Board {
       if (bytes.byteLength <= MAX_BOARD_UPDATE_BYTES
         && structs <= MAX_BOARD_UPDATE_STRUCTS
         && deleteRanges <= MAX_BOARD_UPDATE_DELETE_RANGES) {
-        if (this.queuedBytes + addedBytes + bytes.byteLength > MAX_BOARD_PENDING_BYTES) return "sync_pending";
+        if (pieces.length >= MAX_BOARD_SPLIT_PIECES
+          || addedBytes + bytes.byteLength > MAX_BOARD_UPDATE_BYTES
+          || addedStructs + structs > MAX_BOARD_UPDATE_STRUCTS
+          || this.queuedBytes + addedBytes + bytes.byteLength > MAX_BOARD_PENDING_BYTES) return "sync_pending";
         pieces.push({ action: piece, bytes, structs, deleteRanges });
         addedBytes += bytes.byteLength;
+        addedStructs += structs;
         return null;
       }
       if (piece.splice.removed > 1 && deleteRanges > MAX_BOARD_UPDATE_DELETE_RANGES) {
@@ -1221,7 +1262,10 @@ export class Board {
     try {
       const err = splitIntoTwo(action);
       if (err) return err;
-      for (const entry of pieces) {
+      const splitCount = pieces.length;
+      for (let i = 0; i < splitCount; i++) {
+        const entry = pieces[i]!;
+        entry.action = { ...(entry.action as Extract<Action, { kind: "notes" }>), splitIndex: i, splitCount };
         this.queue.push(entry);
         this.queuedBytes += entry.bytes.byteLength;
         Y.applyUpdate(this.doc, entry.bytes);

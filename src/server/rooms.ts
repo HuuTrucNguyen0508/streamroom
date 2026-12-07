@@ -14,13 +14,17 @@ import {
   BOARD_REFILL_MS,
   BOARD_ROOM_BURST,
   BOARD_ROOM_REFILL_MS,
+  BOARD_SPLIT_ID_RE,
+  BOARD_SPLIT_TIMEOUT_MS,
   BOARD_TEXT_VER_RE,
   BOARD_TOKEN_BYTES,
   MAX_BOARD_ITEMS,
   MAX_BOARD_NEW_CLIENTS,
   MAX_BOARD_OWNERS,
   MAX_BOARD_POSITION,
+  MAX_BOARD_SPLIT_PIECES,
   MAX_BOARD_STATE_BYTES,
+  MAX_BOARD_UPDATE_BYTES,
   MAX_BOARD_UPDATE_DELETE_RANGES,
   MAX_BOARD_UPDATE_STRUCTS,
   MAX_BOARD_WRITERS,
@@ -145,6 +149,16 @@ function fullBuckets(now: number): Buckets {
   return { chat: { tokens: LIMITS.chat.burst, refilledAt: now }, board: { tokens: LIMITS.board.burst, refilledAt: now } };
 }
 
+interface StagedSplit {
+  id: string;
+  generation: number;
+  count: number;
+  bytes: number;
+  structs: number;
+  pieces: { seq: number; bytes: Uint8Array; decoded: ReturnType<typeof Y.decodeUpdate> }[];
+  updatedAt: number;
+}
+
 interface Room {
   id: RoomId;
   /** Join order is host succession order. */
@@ -158,7 +172,16 @@ interface Room {
   /** Tells this room apart from a later one at the same invite after it empties. */
   instance: string;
   /** The shared checklist and notes. Like chat, it lives only as long as the room has members. */
-  board: { encoded: Uint8Array; compactedBytes: number; generation: number; receipts: Map<string, BoardSettlement>; owners: Map<number, string>; bucket: Bucket; compactBucket: Bucket };
+  board: {
+    encoded: Uint8Array;
+    compactedBytes: number;
+    generation: number;
+    receipts: Map<string, BoardSettlement>;
+    owners: Map<number, string>;
+    staged: Map<string, StagedSplit>;
+    bucket: Bucket;
+    compactBucket: Bucket;
+  };
 }
 
 interface Departed {
@@ -310,7 +333,7 @@ export class Rooms {
       room = {
         id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
-          encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(),
+          encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(), staged: new Map(),
           bucket: { tokens: ROOM_BOARD_LIMIT.burst, refilledAt: now },
           compactBucket: { tokens: ROOM_COMPACT_LIMIT.burst, refilledAt: now },
         },
@@ -369,6 +392,8 @@ export class Rooms {
 
   /** Expire away departures whose resume grace ended and withdraw their open-vote ballots. */
   sweep(): Effect[] {
+    const now = this.now();
+    for (const room of this.rooms.values()) pruneStagedSplits(room.board.staged, now);
     return this.pruneDeparted();
   }
 
@@ -378,6 +403,7 @@ export class Rooms {
     const { room, member } = entry;
     this.byConn.delete(conn);
     room.members = room.members.filter((m) => m !== member);
+    if (!room.members.some((m) => m.boardWriter === member.boardWriter)) room.board.staged.delete(member.boardWriter);
     const wasHost = room.hostId === member.id;
     const now = this.now();
     // A client whose `joined` was lost still holds the previous token, so it resumes this departure too.
@@ -463,7 +489,7 @@ export class Rooms {
   }
 
   /** Validate against a copy, then commit the entire batch or keep the current board. */
-  board(conn: ConnId, { seq, generation, update }: BoardUpdate): Effect[] {
+  board(conn: ConnId, { seq, generation, update, split }: BoardUpdate): Effect[] {
     const expired = this.pruneDeparted();
     const entry = this.byConn.get(conn);
     if (!entry) return [...expired, notJoined(conn)];
@@ -484,6 +510,7 @@ export class Rooms {
       }
     };
     const now = this.now();
+    pruneStagedSplits(board.staged, now);
     const receipt = receipts.get(writer);
     if (receipt) remember(receipt);
     const match = receipt?.seq === seq && receipt.generation === generation ? receipt : null;
@@ -511,6 +538,7 @@ export class Rooms {
     if (replay) return reply({ t: "board-reply", seq, code: "board_stale", ...snapshot() });
 
     const refuse = (problem: BoardRejection): Effect[] => {
+      board.staged.delete(writer);
       remember({ seq, generation, ...problem });
       return reply({ t: "board-reply", seq, ...problem, ...snapshot() });
     };
@@ -519,7 +547,55 @@ export class Rooms {
     if (!bytes || !decoded) {
       return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
     }
-    const candidate = applied(board.encoded, bytes);
+
+    let batchBytes: Uint8Array[] = [bytes];
+    let batchDecoded: ReturnType<typeof Y.decodeUpdate>[] = [decoded];
+    let staged: StagedSplit | undefined;
+    if (split !== undefined) {
+      if (!BOARD_SPLIT_ID_RE.test(split.id)
+        || !Number.isSafeInteger(split.index) || split.index < 0
+        || !Number.isSafeInteger(split.count) || split.count < 2 || split.count > MAX_BOARD_SPLIT_PIECES
+        || split.index >= split.count) {
+        return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+      }
+      if (split.index === 0) {
+        board.staged.set(writer, {
+          id: split.id,
+          generation,
+          count: split.count,
+          bytes: bytes.byteLength,
+          structs: decoded.structs.length,
+          pieces: [{ seq, bytes, decoded }],
+          updatedAt: now,
+        });
+        remember({ seq, generation, code: "ok" });
+        return reply({ t: "board-reply", seq, code: "ok" });
+      }
+      staged = board.staged.get(writer);
+      if (!staged
+        || staged.id !== split.id
+        || staged.generation !== generation
+        || staged.count !== split.count
+        || staged.pieces.length !== split.index
+        || staged.bytes + bytes.byteLength > MAX_BOARD_UPDATE_BYTES
+        || staged.structs + decoded.structs.length > MAX_BOARD_UPDATE_STRUCTS) {
+        return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+      }
+      if (split.index < split.count - 1) {
+        staged.pieces.push({ seq, bytes, decoded });
+        staged.bytes += bytes.byteLength;
+        staged.structs += decoded.structs.length;
+        staged.updatedAt = now;
+        remember({ seq, generation, code: "ok" });
+        return reply({ t: "board-reply", seq, code: "ok" });
+      }
+      batchBytes = [...staged.pieces.map((p) => p.bytes), bytes];
+      batchDecoded = [...staged.pieces.map((p) => p.decoded), decoded];
+    } else {
+      board.staged.delete(writer);
+    }
+
+    const candidate = applied(board.encoded, batchBytes);
     if (candidate === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
     const { doc: next, grown, polls, before, beforeItems } = candidate;
     try {
@@ -530,9 +606,11 @@ export class Rooms {
         if (owner === undefined) introduced.push(client);
       }
       if (introduced.length > MAX_BOARD_NEW_CLIENTS) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
-      const deletedTarget = deletedTargetAfterApply(next, decoded, before);
-      if (deletedTarget === "vote") return refuse({ code: "board_invalid", message: "That vote was removed." });
-      if (deletedTarget === "item") return refuse({ code: "board_invalid", message: "That checklist item was removed." });
+      for (const partDecoded of batchDecoded) {
+        const deletedTarget = deletedTargetAfterApply(next, partDecoded, before);
+        if (deletedTarget === "vote") return refuse({ code: "board_invalid", message: "That vote was removed." });
+        if (deletedTarget === "item") return refuse({ code: "board_invalid", message: "That checklist item was removed." });
+      }
       const problem = boardCheck(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id });
       if (problem) return refuse(problem);
       const followUp = stripMismatchedTextVersions(next, beforeItems, before);
@@ -546,18 +624,21 @@ export class Rooms {
         || board.owners.size + introduced.length > MAX_BOARD_OWNERS;
       if (compact) {
         if (!take(board.compactBucket, ROOM_COMPACT_LIMIT, now)) {
+          if (staged) staged.updatedAt = now;
           return reply({ t: "board-reply", seq, code: "board_slow_down" });
         }
         ({ encoded, client: compactClient } = compactBoard(next));
       }
       if (encoded.byteLength > MAX_BOARD_STATE_BYTES) return refuse({ code: "board_full", message: "The board has reached its storage limit." });
       board.encoded = encoded;
+      board.staged.delete(writer);
       if (compactClient !== null) {
         board.owners = new Map([[compactClient, ""]]);
         board.compactedBytes = encoded.byteLength;
       } else for (const client of introduced) board.owners.set(client, writer);
       remember({ seq, generation, code: "ok" });
       if (compact) {
+        board.staged.clear();
         const generation = ++board.generation;
         const update = toBase64(encoded);
         return [
@@ -567,7 +648,9 @@ export class Rooms {
           })),
         ];
       }
-      const relay = followUp ? toBase64(Y.mergeUpdates([bytes, followUp])) : update;
+      const relay = batchBytes.length > 1 || followUp
+        ? toBase64(Y.mergeUpdates(followUp ? [...batchBytes, followUp] : batchBytes))
+        : update;
       return [
         ...expired,
         ...room.members.filter((m) => m !== member).map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update: relay } })),
@@ -859,11 +942,17 @@ function stripMismatchedTextVersions(
   return delta ?? null;
 }
 
+function pruneStagedSplits(staged: Map<string, StagedSplit>, now: number): void {
+  for (const [writer, entry] of staged) {
+    if (now - entry.updatedAt >= BOARD_SPLIT_TIMEOUT_MS) staged.delete(writer);
+  }
+}
+
 /**
- * A copy of the board with the update applied, the clientIDs whose clock grew, the votes as they
+ * A copy of the board with the update(s) applied, the clientIDs whose clock grew, the votes as they
  * were before it, and the pre-apply state vector.
  */
-function applied(board: Uint8Array, bytes: Uint8Array): {
+function applied(board: Uint8Array, updates: readonly Uint8Array[]): {
   doc: Y.Doc;
   grown: number[];
   polls: PollRecord[];
@@ -877,7 +966,7 @@ function applied(board: Uint8Array, bytes: Uint8Array): {
     const polls = readPolls(next);
     const beforeItems = readItemTextVersions(next);
     const before = Y.decodeStateVector(Y.encodeStateVector(next));
-    Y.applyUpdate(next, bytes);
+    for (const bytes of updates) Y.applyUpdate(next, bytes);
     const after = Y.decodeStateVector(Y.encodeStateVector(next));
     const grown: number[] = [];
     for (const [client, clock] of after) {

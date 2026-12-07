@@ -9,10 +9,12 @@ import {
   BOARD_COMPACT_POSITION,
   BOARD_COMPACT_REFILL_MS,
   BOARD_ROOM_BURST,
+  BOARD_SPLIT_TIMEOUT_MS,
   BOARD_TOKEN_BYTES,
   MAX_BOARD_ITEMS,
   MAX_BOARD_NEW_CLIENTS,
   MAX_BOARD_OWNERS,
+  MAX_BOARD_SPLIT_PIECES,
   MAX_BOARD_STATE_BYTES,
   MAX_BOARD_UPDATE_BYTES,
   MAX_BOARD_UPDATE_DELETE_RANGES,
@@ -978,5 +980,89 @@ describe("Rooms board", () => {
     expect(afterReuse).toEqual([
       { id: "one", text: "Reused tv text", done: false, doneBy: null, by: "Ada", pos: "V" },
     ]);
+  });
+
+  it("stages split pieces atomically and drops incomplete groups on leave, compaction, or timeout", () => {
+    const { rooms, now } = setup();
+    join(rooms, "a");
+    join(rooms, "b");
+
+    const seed = client();
+    seed.doc.getText("notes").insert(0, "hello world");
+    expect(sent(sendBoard(rooms, "a", seed.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Piece 0 deletes "world", piece 1 deletes "hello " and inserts "replaced".
+    const ada = client(join(rooms, "p0").board);
+    rooms.leave("p0", true);
+    ada.updates.length = 0;
+    ada.doc.getText("notes").delete(6, 5);
+    const piece0 = ada.updates.pop()!;
+    ada.doc.transact(() => {
+      ada.doc.getText("notes").delete(0, 6);
+      ada.doc.getText("notes").insert(0, "replaced");
+    });
+    const piece1 = ada.updates.pop()!;
+
+    // Staging piece 0 replies ok to Ada without mutating the room or broadcasting to Bo.
+    const stage0 = rooms.board("a", { t: "board", seq: 2, generation: 0, update: piece0, split: { id: "grp_111111", index: 0, count: 2 } });
+    expect(sent(stage0, "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    expect(sent(stage0, "b")).toEqual([]);
+    expect(boardText(join(rooms, "p1").board)).toBe("hello world");
+    rooms.leave("p1", true);
+
+    // Final piece commits and broadcasts the entire split as one atomic update.
+    const commit = rooms.board("a", { t: "board", seq: 3, generation: 0, update: piece1, split: { id: "grp_111111", index: 1, count: 2 } });
+    expect(sent(commit, "a")).toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+    const toBo = sent(commit, "b");
+    expect(toBo).toHaveLength(1);
+    expect(toBo[0]).toMatchObject({ t: "board" });
+    expect(boardText(join(rooms, "p2").board)).toBe("replaced");
+    rooms.leave("p2", true);
+
+    // Timeout drops a staged split so a late second piece is refused without touching the board.
+    const tDoc = client(join(rooms, "p3").board);
+    rooms.leave("p3", true);
+    tDoc.updates.length = 0;
+    tDoc.doc.getText("notes").delete(0, 4);
+    const tp0 = tDoc.updates.pop()!;
+    tDoc.doc.getText("notes").insert(0, "NEW_");
+    const tp1 = tDoc.updates.pop()!;
+    expect(sent(rooms.board("a", { t: "board", seq: 4, generation: 0, update: tp0, split: { id: "grp_timeout", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 4, code: "ok" }]);
+    now.t += BOARD_SPLIT_TIMEOUT_MS + 1;
+    rooms.sweep();
+    expect(sent(rooms.board("a", { t: "board", seq: 5, generation: 0, update: tp1, split: { id: "grp_timeout", index: 1, count: 2 } }), "a"))
+      .toMatchObject([{ t: "board-reply", seq: 5, code: "board_invalid" }]);
+    expect(boardText(join(rooms, "p4").board)).toBe("replaced");
+    rooms.leave("p4", true);
+
+    // Leave drops a staged split; reconnecting and sending index 1 directly is refused.
+    const writer = "AAAAAAAAAAAAAAAAAAAA99";
+    join(rooms, "c1", null, writer);
+    expect(sent(rooms.board("c1", { t: "board", seq: 1, generation: 0, update: tp0, split: { id: "grp_leave1", index: 0, count: 2 } }), "c1"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    rooms.leave("c1");
+    join(rooms, "c2", null, writer);
+    expect(sent(rooms.board("c2", { t: "board", seq: 2, generation: 0, update: tp1, split: { id: "grp_leave1", index: 1, count: 2 } }), "c2"))
+      .toMatchObject([{ t: "board-reply", seq: 2, code: "board_invalid" }]);
+    rooms.leave("c2", true);
+    expect(boardText(join(rooms, "p5").board)).toBe("replaced");
+    rooms.leave("p5", true);
+
+    // Compaction clears staged splits from other writers.
+    expect(sent(rooms.board("a", { t: "board", seq: 6, generation: 0, update: tp0, split: { id: "grp_compact", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 6, code: "ok" }]);
+    const compactor = client();
+    compactor.doc.getArray("items").push([row("c-split", { pos: "V".repeat(BOARD_COMPACT_POSITION) })]);
+    expect(sent(sendBoard(rooms, "b", compactor.updates.pop()!, 1, 0), "b")).toMatchObject([{ t: "board-snapshot", generation: 1 }]);
+    expect(sent(rooms.board("a", { t: "board", seq: 7, generation: 1, update: tp1, split: { id: "grp_compact", index: 1, count: 2 } }), "a"))
+      .toMatchObject([{ t: "board-reply", seq: 7, code: "board_invalid" }]);
+    expect(boardText(join(rooms, "p6").board)).toBe("replaced");
+    rooms.leave("p6", true);
+
+    // Out-of-range split count is refused.
+    expect(sent(rooms.board("b", {
+      t: "board", seq: 2, generation: 1, update: tp0, split: { id: "grp_toomany", index: 0, count: MAX_BOARD_SPLIT_PIECES + 1 },
+    }), "b")).toMatchObject([{ t: "board-reply", seq: 2, code: "board_invalid" }]);
   });
 });

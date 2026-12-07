@@ -84,6 +84,27 @@ describe("parseClientMessage", () => {
   it("limits names to 32 characters", () => {
     expect(cleanName("x".repeat(50))).toHaveLength(32);
   });
+
+  it("parses valid split metadata on board updates and rejects malformed split metadata", () => {
+    const valid = parseClientMessage(JSON.stringify({
+      t: "board", seq: 1, generation: 0, update: "AAA=", split: { id: "split_1234", index: 0, count: 3 },
+    }));
+    expect(valid).toEqual({
+      t: "board", seq: 1, generation: 0, update: "AAA=", split: { id: "split_1234", index: 0, count: 3 },
+    });
+    const bad = [
+      { id: "short", index: 0, count: 2 },
+      { id: "bad space!", index: 0, count: 2 },
+      { id: "split_1234", index: -1, count: 2 },
+      { id: "split_1234", index: 2, count: 2 },
+      { id: "split_1234", index: 0, count: 1 },
+      { id: "split_1234", index: 0, count: 33 },
+      "not-an-object",
+    ];
+    for (const split of bad) {
+      expect(parseClientMessage(JSON.stringify({ t: "board", seq: 1, generation: 0, update: "AAA=", split }))).toBeNull();
+    }
+  });
 });
 
 describe("chat messages", () => {

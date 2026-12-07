@@ -1,7 +1,7 @@
 // Signaling protocol shared by the server and the browser.
 // Everything that crosses the wire is parsed here; the rest of the code trusts these types.
 
-import { BOARD_MAX_UPDATE_BASE64, isBoardUpdate } from "./board.ts";
+import { BOARD_MAX_UPDATE_BASE64, BOARD_SPLIT_ID_RE, MAX_BOARD_SPLIT_PIECES, isBoardUpdate } from "./board.ts";
 
 /** Seats per room: the host picks a number when creating it. Mesh calls get heavy past ~10. */
 export const DEFAULT_SEATS = 3;
@@ -14,7 +14,7 @@ export function parseSeats(v: unknown): number | null {
   return typeof n === "number" && Number.isInteger(n) && n >= MIN_SEATS && n <= MAX_SEATS ? n : null;
 }
 export const MAX_NON_BOARD_MESSAGE_BYTES = 64 * 1024;
-export const MAX_MESSAGE_BYTES = BOARD_MAX_UPDATE_BASE64 + 128;
+export const MAX_MESSAGE_BYTES = BOARD_MAX_UPDATE_BASE64 + 256;
 /** Clients ping this often. */
 export const PING_INTERVAL_MS = 20_000;
 /**
@@ -158,8 +158,14 @@ export type ClientMessage =
 export type JoinError = "full" | "locked";
 export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | "slow_down";
 
+/** Groups pieces of one split notes edit so the server validates and commits them atomically. */
+export interface BoardSplit {
+  id: string;
+  index: number;
+  count: number;
+}
 /** One base64 Yjs update with a sequence number local to the tab. */
-export type BoardUpdate = { t: "board"; seq: number; generation: number; update: string };
+export type BoardUpdate = { t: "board"; seq: number; generation: number; update: string; split?: BoardSplit };
 export type BoardRejection = { code: "board_full" | "board_invalid"; message: string };
 /** The last batch settled for this writer, in the generation it was sent from. */
 export type BoardSettlement = Pick<BoardUpdate, "seq" | "generation"> & ({ code: "ok" } | BoardRejection);
@@ -345,12 +351,22 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const body = parseChatBody(v.body);
       return body === null ? null : { t: "chat", body };
     }
-    case "board":
-      return typeof v.seq === "number" && Number.isSafeInteger(v.seq) && v.seq > 0
-          && typeof v.generation === "number" && Number.isSafeInteger(v.generation) && v.generation >= 0
-          && isBoardUpdate(v.update)
-        ? { t: "board", seq: v.seq, generation: v.generation, update: v.update }
-        : null;
+    case "board": {
+      if (typeof v.seq !== "number" || !Number.isSafeInteger(v.seq) || v.seq <= 0
+        || typeof v.generation !== "number" || !Number.isSafeInteger(v.generation) || v.generation < 0
+        || !isBoardUpdate(v.update)) return null;
+      let split: BoardSplit | undefined;
+      if (v.split !== undefined) {
+        if (!isObject(v.split)
+          || typeof v.split.id !== "string" || !BOARD_SPLIT_ID_RE.test(v.split.id)
+          || typeof v.split.index !== "number" || !Number.isSafeInteger(v.split.index) || v.split.index < 0
+          || typeof v.split.count !== "number" || !Number.isSafeInteger(v.split.count)
+          || v.split.count < 2 || v.split.count > MAX_BOARD_SPLIT_PIECES
+          || v.split.index >= v.split.count) return null;
+        split = { id: v.split.id, index: v.split.index, count: v.split.count };
+      }
+      return { t: "board", seq: v.seq, generation: v.generation, update: v.update, ...(split ? { split } : {}) };
+    }
     case "ping":
       return { t: "ping" };
     default:
