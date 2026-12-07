@@ -370,7 +370,7 @@ it("a mic picked in the call must open as itself: a busy one fails instead of st
   expect(capture.fallback).toEqual([false]);
   capture.reject!(new DOMException("Busy", "NotReadableError"));
   await expect(pick).rejects.toThrow("Busy");
-  expect(store.size).toBe(0);
+  expect(store.has("streamroom:mic")).toBe(false);
   expect(call.view.micDeviceId).toBe("A");
   call.leave();
 });

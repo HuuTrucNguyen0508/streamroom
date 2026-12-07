@@ -316,7 +316,7 @@ describe("Board sync", () => {
     serverTime += 200;
     settle();
     const server = r.arrive("Server snapshot");
-    for (const board of [ada.board, bo.board, server.board]) expect(board.content).toEqual({ notes: "First, then second", items: [] });
+    for (const board of [ada.board, bo.board, server.board]) expect(board.content).toEqual({ notes: "First, then second", items: [], votes: [] });
     expect(ada.sent[1]).toEqual(ada.sent[0]);
     expect(ada.sent[2]?.seq).toBeGreaterThan(ada.sent[0]!.seq);
     expect(ada.board.pending).toBe(false);

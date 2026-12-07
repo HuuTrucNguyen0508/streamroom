@@ -14,7 +14,17 @@ import {
   orderKey,
   toBase64,
 } from "../../shared/board.ts";
-import { MAX_NAME_LENGTH, randomId, type BoardReply, type BoardSnapshot, type BoardUpdate } from "../../shared/protocol.ts";
+import { MAX_NAME_LENGTH, cleanName, randomId, type BoardReply, type BoardSnapshot, type BoardUpdate } from "../../shared/protocol.ts";
+import {
+  BALLOT_PREFIX,
+  MAX_VOTES,
+  MAX_VOTE_OPTION,
+  MAX_VOTE_OPTIONS,
+  MAX_VOTE_QUESTION,
+  MIN_VOTE_OPTIONS,
+  type Ballot,
+  type VoteOptionSpec,
+} from "../../shared/votes.ts";
 
 export interface BoardItem {
   id: string;
@@ -26,14 +36,40 @@ export interface BoardItem {
   by: string;
 }
 
+export interface VoteOption {
+  id: string;
+  text: string;
+  /** Names of everyone who picked it, sorted. */
+  voters: string[];
+}
+
+export interface BoardVote {
+  id: string;
+  question: string;
+  options: VoteOption[];
+  /** Who started it. */
+  by: string;
+  /** You started it, so you may close it, or remove it while it's open. */
+  mine: boolean;
+  closed: boolean;
+  closedBy: string | null;
+  /** The option you picked, if any. */
+  choice: string | null;
+  total: number;
+}
+
 export interface BoardContent {
   /** In list order. */
   items: BoardItem[];
   notes: string;
+  /** Newest first. */
+  votes: BoardVote[];
 }
 
 /** Why a local edit was refused. */
-export type BoardRefusal = "empty" | "too_many_items" | "item_too_long" | "notes_too_long" | "order_too_long" | "sync_pending";
+export type BoardRefusal =
+  | "empty" | "too_many_items" | "item_too_long" | "notes_too_long" | "order_too_long" | "sync_pending"
+  | "no_question" | "vote_too_long" | "vote_options" | "too_many_votes" | "vote_closed" | "vote_gone" | "not_yours" | "no_voter";
 
 export const REFUSALS: Record<BoardRefusal, string> = {
   empty: "Write something before adding it.",
@@ -42,6 +78,14 @@ export const REFUSALS: Record<BoardRefusal, string> = {
   notes_too_long: `Notes can be ${MAX_NOTES.toLocaleString("en")} characters long.`,
   order_too_long: "The checklist has reached its ordering limit here.",
   sync_pending: "Too many changes are waiting to sync. Try again once they're shared.",
+  no_question: "Ask a question before starting the vote.",
+  vote_too_long: `A question can be ${MAX_VOTE_QUESTION} characters long, and an option ${MAX_VOTE_OPTION}.`,
+  vote_options: `A vote needs ${MIN_VOTE_OPTIONS} to ${MAX_VOTE_OPTIONS} different options.`,
+  too_many_votes: `The board holds ${MAX_VOTES} votes. Remove one to start another.`,
+  vote_closed: "That vote has closed.",
+  vote_gone: "That vote was removed.",
+  not_yours: "Only the person who started this vote, or the host, can do that.",
+  no_voter: "This room's server doesn't take votes yet.",
 };
 
 /** One change to the notes text, as Yjs describes it. */
@@ -66,7 +110,22 @@ type Action =
   | { kind: "tick"; id: string; done: boolean; doneBy: string | null }
   | { kind: "remove"; id: string }
   | { kind: "move"; id: string; before: string | undefined; after: string | undefined }
-  | { kind: "notes"; base: string; splice: TextSplice };
+  | { kind: "notes"; base: string; splice: TextSplice }
+  | { kind: "vote"; id: string; question: string; options: VoteOptionSpec[] }
+  | { kind: "ballot"; vote: string; option: string | null }
+  | { kind: "close"; vote: string }
+  | { kind: "unvote"; vote: string };
+
+type VoteAction = Extract<Action, { kind: "vote" | "ballot" | "close" | "unvote" }>;
+
+const VOTE_EDITS: Record<VoteAction["kind"], string> = {
+  vote: "your new vote",
+  ballot: "your vote",
+  close: "closing the vote",
+  unvote: "removing the vote",
+};
+
+const isVoteAction = (action: Action): action is VoteAction => action.kind in VOTE_EDITS;
 
 interface TextSplice {
   start: number;
@@ -84,8 +143,10 @@ interface NotesDraft {
   text: string;
 }
 
-function batchKind(action: Action): "add" | "notes" | "grow-notes" | "checklist" {
+/** Vote changes go one to a batch: a refusal (the vote closed meanwhile) then drops only that one. */
+function batchKind(action: Action): "add" | "notes" | "grow-notes" | "checklist" | "vote" {
   if (action.kind === "notes") return action.splice.inserted.length > action.splice.removed ? "grow-notes" : "notes";
+  if (isVoteAction(action)) return "vote";
   return action.kind === "add" ? "add" : "checklist";
 }
 
@@ -97,6 +158,10 @@ export interface BoardOptions {
   notice(message: string): void;
   /** Our name, stamped on items we add or tick. */
   name(): string;
+  /** The key our ballots are stored under in this room; see `voterKey`. Without one we can't vote. */
+  voter?(): string | null;
+  /** We're the host, so we may close or remove anyone's vote. */
+  host?(): boolean;
 }
 
 export class Board {
@@ -115,7 +180,7 @@ export class Board {
   private saving = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private savingTimer: ReturnType<typeof setTimeout> | null = null;
-  private snapshot: BoardContent = { items: [], notes: "" };
+  private snapshot: BoardContent = { items: [], notes: "", votes: [] };
   private readonly notesListeners = new Set<(change: NotesChange) => void>();
   private drafts: NotesDraft[] = [];
   private draftId = 0;
@@ -255,23 +320,28 @@ export class Board {
     this.retrying = false;
     let draft = refused?.kind === "notes" ? refused : undefined;
     let conflicts = 0;
+    let voteConflicts = 0;
     for (const { action } of later) {
       if (this.replay(action)) continue;
       if (action.kind === "notes") draft = action;
+      if (isVoteAction(action)) voteConflicts++;
       conflicts++;
     }
     if (draft) this.keepDraft(draft);
     this.trackPending();
     this.refresh();
     this.notesChanged(before.notes, this.snapshot.notes);
-    const changed = before.notes !== this.snapshot.notes || JSON.stringify(before.items) !== JSON.stringify(this.snapshot.items);
+    const changed = before.notes !== this.snapshot.notes || JSON.stringify(before.items) !== JSON.stringify(this.snapshot.items)
+      || JSON.stringify(before.votes) !== JSON.stringify(this.snapshot.votes);
     this.options.changed(!baseline && !refused && changed);
     if (refused && settled && settled.code !== "ok") {
-      const edit = refused.kind === "notes" ? "your notes edit" : "your checklist edit";
+      const edit = refused.kind === "notes" ? "your notes edit" : isVoteAction(refused) ? VOTE_EDITS[refused.kind] : "your checklist edit";
       const later = conflicts ? " Some later edits conflicted with the shared board." : "";
       this.options.notice(`Couldn't share ${edit}. ${settled.message}${later}`);
     } else if (uncertain) {
       this.options.notice("Couldn't confirm your notes edit. Review it in your unshared drafts.");
+    } else if (conflicts && conflicts === voteConflicts) {
+      this.options.notice("Some of your vote changes didn't count: those votes closed or were removed while you were away.");
     } else if (conflicts) {
       this.options.notice("Some board changes conflicted with the shared board.");
     }
@@ -342,6 +412,7 @@ export class Board {
         if (batchKind(action) !== kind || size + bytes.byteLength > MAX_BOARD_UPDATE_BYTES) break;
         size += bytes.byteLength;
         parts.push(bytes);
+        if (kind === "vote") break;
       }
       let count = parts.length;
       let bytes = count > 1 ? Y.mergeUpdates(parts) : first.bytes;
@@ -375,7 +446,13 @@ export class Board {
   }
 
   private refresh(): void {
-    this.snapshot = { items: this.ordered().map((o) => o.item), notes: this.doc.getText("notes").toString() };
+    const me = this.voter();
+    const votes: BoardVote[] = [];
+    for (const map of this.doc.getArray("votes")) {
+      const vote = map instanceof Y.Map ? readVote(map, me) : null;
+      if (vote) votes.unshift(vote);
+    }
+    this.snapshot = { items: this.ordered().map((o) => o.item), notes: this.doc.getText("notes").toString(), votes };
   }
 
   // ---------------------------------------------------------------------------
@@ -411,6 +488,31 @@ export class Board {
     const before = list[to < from ? to - 1 : to]?.id;
     const after = list[to < from ? to : to + 1]?.id;
     return this.edit({ kind: "move", id, before, after });
+  }
+
+  /** Start a vote. Options are trimmed; blank ones are left out. */
+  startVote(rawQuestion: string, rawOptions: readonly string[]): BoardRefusal | null {
+    const question = oneLine(rawQuestion).trim();
+    const texts = rawOptions.map((o) => oneLine(o).trim()).filter((o) => o.length > 0);
+    if (question.length === 0) return "no_question";
+    if (question.length > MAX_VOTE_QUESTION || texts.some((t) => t.length > MAX_VOTE_OPTION)) return "vote_too_long";
+    const distinct = new Set(texts.map((t) => t.toLocaleLowerCase()));
+    if (texts.length < MIN_VOTE_OPTIONS || texts.length > MAX_VOTE_OPTIONS || distinct.size !== texts.length) return "vote_options";
+    const options = texts.map((text, i) => ({ id: String.fromCharCode(97 + i), text }));
+    return this.edit({ kind: "vote", id: randomId(9), question, options });
+  }
+
+  /** Pick an option, or null to take your vote back. */
+  castVote(vote: string, option: string | null): BoardRefusal | null {
+    return this.edit({ kind: "ballot", vote, option });
+  }
+
+  closeVote(vote: string): BoardRefusal | null {
+    return this.edit({ kind: "close", vote });
+  }
+
+  removeVote(vote: string): BoardRefusal | null {
+    return this.edit({ kind: "unvote", vote });
   }
 
   /** Takes the textarea's whole new value and applies just what changed. */
@@ -459,6 +561,7 @@ export class Board {
   }
 
   private applyAction(action: Action): BoardRefusal | null {
+    if (isVoteAction(action)) return this.applyVote(action);
     if (action.kind === "notes") {
       const notes = this.staging.getText("notes");
       const { start, removed, inserted } = action.splice;
@@ -512,6 +615,59 @@ export class Board {
     return null;
   }
 
+  /** Votes are checked on the server against who sent them, so they carry the name it knows us by. */
+  private applyVote(action: VoteAction): BoardRefusal | null {
+    const me = this.voter();
+    const name = cleanName(this.options.name()) ?? "";
+    const votes = this.staging.getArray<unknown>("votes");
+    const all = votes.toArray();
+    const id = action.kind === "vote" ? action.id : action.vote;
+    const index = all.findIndex((map) => map instanceof Y.Map && map.get("id") === id);
+    const map = index === -1 ? undefined : all[index] as Y.Map<unknown>;
+    const runs = () => this.options.host?.() === true || (me !== null && map?.get("creator") === me);
+
+    if (action.kind === "vote") {
+      if (map) return null;
+      if (me === null) return "no_voter";
+      if (all.length >= MAX_VOTES) return "too_many_votes";
+      const vote = new Y.Map<unknown>();
+      const fields = { id, question: action.question, options: action.options, creator: me, by: name, closed: false, closedBy: null };
+      for (const [key, value] of Object.entries(fields)) vote.set(key, value);
+      votes.push([vote]);
+      return null;
+    }
+    if (action.kind === "unvote") {
+      if (!map) return null;
+      if (map.get("closed") !== true && !runs()) return "not_yours";
+      votes.delete(index, 1);
+      return null;
+    }
+    if (!map) return "vote_gone";
+    if (action.kind === "close") {
+      if (map.get("closed") === true) return null;
+      if (!runs()) return "not_yours";
+      map.set("closed", true);
+      map.set("closedBy", name);
+      return null;
+    }
+    if (map.get("closed") === true) return "vote_closed";
+    if (me === null) return "no_voter";
+    const key = BALLOT_PREFIX + me;
+    const current = map.get(key) as Partial<Ballot> | undefined;
+    if (action.option === null) {
+      if (current !== undefined) map.delete(key);
+      return null;
+    }
+    const options = map.get("options");
+    if (!Array.isArray(options) || !options.some((o: Partial<VoteOptionSpec>) => o?.id === action.option)) return "vote_gone";
+    if (current?.option !== action.option || current.name !== name) map.set(key, { option: action.option, name } satisfies Ballot);
+    return null;
+  }
+
+  private voter(): string | null {
+    return this.options.voter?.() ?? null;
+  }
+
   private who(): string {
     return this.options.name().slice(0, MAX_NAME_LENGTH);
   }
@@ -533,16 +689,43 @@ export function mapIndex(index: number, delta: NotesDelta): number {
 }
 
 /** The board as Markdown: a title, the checklist, then the notes. */
-export function boardMarkdown(title: string, content: BoardContent): string {
+export function boardMarkdown(title: string, content: Omit<BoardContent, "votes"> & { votes?: BoardVote[] }): string {
   const lines = [`# ${markdownText(title)}`, ""];
   for (const item of content.items) {
     lines.push(`- [${item.done ? "x" : " "}] ${markdownText(item.text)}${item.done && item.doneBy ? ` (ticked by ${markdownText(item.doneBy)})` : ""}`);
   }
   if (content.items.length > 0) lines.push("");
+  if (content.votes?.length) {
+    lines.push("## Votes", "");
+    for (const vote of content.votes) lines.push(...voteMarkdown(vote), "");
+  }
   lines.push("## Notes", "");
   const header = lines.join("\n");
   if (!content.notes) return header;
   return `${header}\n${content.notes}${content.notes.endsWith("\n") ? "" : "\n"}`;
+}
+
+/** The leading options of a vote, or none while nobody has voted. */
+export function leaders(vote: BoardVote): VoteOption[] {
+  const most = Math.max(0, ...vote.options.map((o) => o.voters.length));
+  return most === 0 ? [] : vote.options.filter((o) => o.voters.length === most);
+}
+
+function voteMarkdown(vote: BoardVote): string[] {
+  const plural = (n: number) => `${n} vote${n === 1 ? "" : "s"}`;
+  const status = vote.closed
+    ? `Closed by ${markdownText(vote.closedBy ?? "someone")}. Started by ${markdownText(vote.by || "someone")}.`
+    : `Open. Started by ${markdownText(vote.by || "someone")}.`;
+  const lines = [`### ${markdownText(vote.question)}`, "", status, ""];
+  for (const option of vote.options) {
+    const who = option.voters.length > 0 ? ` (${option.voters.map(markdownText).join(", ")})` : "";
+    lines.push(`- ${markdownText(option.text)}: ${plural(option.voters.length)}${who}`);
+  }
+  const top = leaders(vote);
+  if (vote.closed) {
+    lines.push("", top.length === 0 ? "Result: no votes." : `${top.length === 1 ? "Result" : "Tie"}: ${top.map((o) => markdownText(o.text)).join(", ")}.`);
+  }
+  return lines;
 }
 
 function markdownText(text: string): string {
@@ -554,6 +737,39 @@ function markdownText(text: string): string {
     return `${fence} ${plain} ${fence}`;
   }
   return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
+}
+
+function readVote(map: Y.Map<unknown>, me: string | null): BoardVote | null {
+  const { id, question, options, by, creator, closed, closedBy } = Object.fromEntries(map.entries()) as Record<string, unknown>;
+  if (typeof id !== "string" || typeof question !== "string" || !Array.isArray(options)) return null;
+  const choices: VoteOption[] = [];
+  for (const option of options as unknown[]) {
+    const { id: optionId, text } = (option ?? {}) as Record<string, unknown>;
+    if (typeof optionId === "string" && typeof text === "string") choices.push({ id: optionId, text: oneLine(text).slice(0, MAX_VOTE_OPTION), voters: [] });
+  }
+  let choice: string | null = null;
+  let total = 0;
+  for (const [key, value] of map.entries()) {
+    if (!key.startsWith(BALLOT_PREFIX)) continue;
+    const { option, name } = (value ?? {}) as Partial<Ballot>;
+    const picked = choices.find((o) => o.id === option);
+    if (!picked) continue;
+    picked.voters.push(typeof name === "string" ? name.slice(0, MAX_NAME_LENGTH * 2) : "");
+    total++;
+    if (me !== null && key === BALLOT_PREFIX + me) choice = picked.id;
+  }
+  for (const option of choices) option.voters.sort((a, b) => a.localeCompare(b));
+  return {
+    id,
+    question: oneLine(question).slice(0, MAX_VOTE_QUESTION),
+    options: choices,
+    by: typeof by === "string" ? by : "",
+    mine: me !== null && creator === me,
+    closed: closed === true,
+    closedBy: closed === true && typeof closedBy === "string" ? closedBy : null,
+    choice,
+    total,
+  };
 }
 
 function readItem(map: Y.Map<unknown>): BoardItem | null {
