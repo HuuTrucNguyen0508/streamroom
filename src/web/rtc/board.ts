@@ -178,6 +178,38 @@ function batchKind(action: Action): string {
   return `item:${action.id}`;
 }
 
+/**
+ * Treat an unsent cast followed by its own take-back as a cancellation, rebasing the take-back onto
+ * the ballot version the cancelled cast originally replaced so it cannot overwrite a newer sibling.
+ */
+function cancelUnsentBallots(actions: readonly Action[]): { actions: Action[]; cancelled: boolean } {
+  const out: Action[] = [];
+  let cancelled = false;
+  for (const action of actions) {
+    if (action.kind === "ballot" && action.option === null && action.expectedVer !== undefined) {
+      let expectedVer: string | null = action.expectedVer;
+      while (expectedVer !== null) {
+        let match = -1;
+        for (let i = out.length - 1; i >= 0; i--) {
+          const prev = out[i]!;
+          if (prev.kind === "ballot" && prev.vote === action.vote && prev.option !== null && prev.ver === expectedVer) {
+            match = i;
+            break;
+          }
+        }
+        if (match === -1) break;
+        const dropped = out.splice(match, 1)[0] as Extract<Action, { kind: "ballot" }>;
+        expectedVer = dropped.replacedVer ?? null;
+        cancelled = true;
+      }
+      out.push(expectedVer === action.expectedVer ? action : { ...action, expectedVer });
+      continue;
+    }
+    out.push(action);
+  }
+  return { actions: out, cancelled };
+}
+
 export interface BoardOptions {
   /** Sends one update to the room. */
   send(update: BoardUpdate): void;
@@ -413,6 +445,7 @@ export class Board {
     const handled = batch && (settled || uncertainKind !== null) ? batch.count : 0;
     const settledOk = batch && settled?.code === "ok" ? this.queue.slice(0, handled).map((q) => q.action) : [];
     const later = drop ? [] : this.queue.slice(handled);
+    const { actions: replayActions } = cancelUnsentBallots(later.map((q) => q.action));
     const refusedBatch = handled > 0 && settled && settled.code !== "ok" ? this.queue.slice(0, handled).map((q) => q.action) : [];
     const refused = refusedBatch.at(-1);
     const prevAcked = drop ? new Map<string, { tv: string; text: string }>() : new Map(this.ackedItemText);
@@ -474,12 +507,13 @@ export class Board {
     } else if (uncertainKind === "ballot") {
       const cast = inFlight[0] as Extract<Action, { kind: "ballot" }>;
       const current = this.ownBallot(cast.vote);
-      const superseded = later.some(({ action }) => action.kind === "ballot" && action.vote === cast.vote);
+      const superseded = replayActions.some((action) => action.kind === "ballot" && action.vote === cast.vote);
       if (cast.ver !== undefined && current?.ver !== cast.ver) {
-        for (const entry of later) {
-          if (entry.action.kind === "ballot" && entry.action.option === null
-            && entry.action.vote === cast.vote && entry.action.expectedVer === cast.ver) {
-            entry.action = { ...entry.action, expectedVer: cast.replacedVer ?? null };
+        for (let i = 0; i < replayActions.length; i++) {
+          const action = replayActions[i]!;
+          if (action.kind === "ballot" && action.option === null
+            && action.vote === cast.vote && action.expectedVer === cast.ver) {
+            replayActions[i] = { ...action, expectedVer: cast.replacedVer ?? null };
           }
         }
       }
@@ -550,7 +584,7 @@ export class Board {
     let itemConflicts = 0;
     let itemOverwrites = 0;
     const seenSplitGroups = new Set<string>(failedSplitGroups);
-    for (const { action } of later) {
+    for (const action of replayActions) {
       if (action.kind === "notes" && action.splitGroup !== undefined) {
         if (seenSplitGroups.has(action.splitGroup)) continue;
         seenSplitGroups.add(action.splitGroup);
@@ -740,7 +774,9 @@ export class Board {
       const skip = this.settledFor(this.batch, snapshot.settled)?.code === "ok"
         ? this.batch!.count
         : 0;
-      for (const { action } of this.queue.slice(skip)) {
+      const { actions, cancelled } = cancelUnsentBallots(this.queue.slice(skip).map((q) => q.action));
+      if (cancelled) return true;
+      for (const action of actions) {
         if (action.kind === "add") {
           liveItems.add(action.item.id);
         } else if (action.kind === "vote") {

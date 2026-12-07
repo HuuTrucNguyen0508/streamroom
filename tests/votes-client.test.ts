@@ -403,6 +403,49 @@ describe("voting", () => {
     expect(cy.notices.some((n) => n.includes("another tab"))).toBe(false);
   });
 
+  it.each([
+    [false, "tab1-higher"],
+    [false, "tab2-higher"],
+    [true, "tab1-higher"],
+    [true, "tab2-higher"],
+  ] as const)("cancels an unsent offline cast + take-back instead of erasing a newer sibling ballot (had prior: %s, order: %s)", (hadPrior, order) => {
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(tab1.board).clientID = order === "tab1-higher" ? 200_000 : 100_000;
+    stagingOf(tab2.board).clientID = order === "tab1-higher" ? 100_000 : 200_000;
+
+    if (hadPrior) {
+      tab1.board.castVote(vote.id, tacos);
+      settle();
+      expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+    }
+
+    // Tab1 goes offline, picks Pizza, and takes it back before any update is sent.
+    r.drop(tab1);
+    expect(tab1.board.castVote(vote.id, pizza)).toBeNull();
+    expect(tab1.board.castVote(vote.id, null)).toBeNull();
+
+    // Tab2 casts a newer ballot (Pizza -> Tacos if prior was Tacos, or Tacos if none).
+    if (hadPrior) {
+      tab2.board.castVote(vote.id, pizza);
+      settle();
+    }
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+
+    // Reconnecting Tab1 must keep Tab2's newer Tacos ballot and report ballot_changed.
+    r.rejoin(tab1);
+    settle();
+    for (const p of [ada, tab1, tab2]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+    }
+    expect(only(tab1.board).choice).toBe(tacos);
+    expect(tab1.notices).toEqual(["Your vote wasn't taken back because another tab changed it."]);
+  });
+
   it("replays a vote made offline onto the board as it is when the voter is back", () => {
     const { r, ada, ben, cy, vote, pizza, tacos } = pizzaVote();
     r.drop(cy);
