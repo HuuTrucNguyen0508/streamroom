@@ -35,10 +35,11 @@ interface VoteFormState {
   options: { key: number; text: string }[];
 }
 
-export function BoardVotes({ call, votes, refusedVotes, isHost, refused, say }: {
+export function BoardVotes({ call, votes, refusedVotes, uncertainVotes, isHost, refused, say }: {
   call: Call;
   votes: BoardVote[];
   refusedVotes: readonly VoteDraft[];
+  uncertainVotes: readonly string[];
   isHost: boolean;
   refused: (why: BoardRefusal | null) => boolean;
   say: (text: string) => void;
@@ -181,7 +182,7 @@ export function BoardVotes({ call, votes, refusedVotes, isHost, refused, say }: 
       {votes.length > 0 && (
         <ul class="board-list vote-list">
           {votes.map((vote) => (
-            <Vote key={vote.id} vote={vote} canRun={vote.mine || isHost} call={call} refused={refused} onClose={close} onRemove={remove} onTakeBack={takeBack} />
+            <Vote key={vote.id} vote={vote} uncertain={uncertainVotes.includes(vote.id)} canRun={vote.mine || isHost} call={call} refused={refused} onClose={close} onRemove={remove} onTakeBack={takeBack} />
           ))}
         </ul>
       )}
@@ -272,8 +273,9 @@ export function BoardVotes({ call, votes, refusedVotes, isHost, refused, say }: 
   );
 }
 
-function Vote({ vote, canRun, call, refused, onClose, onRemove, onTakeBack }: {
+function Vote({ vote, uncertain, canRun, call, refused, onClose, onRemove, onTakeBack }: {
   vote: BoardVote;
+  uncertain: boolean;
   canRun: boolean;
   call: Call;
   refused: (why: BoardRefusal | null) => boolean;
@@ -327,6 +329,12 @@ function Vote({ vote, canRun, call, refused, onClose, onRemove, onTakeBack }: {
         <button class="btn btn-ghost board-tool vote-remove" aria-label={`Remove the vote ${quoted(vote)}`} title="Remove vote" data-testid="vote-remove" onClick={() => onRemove(vote)}>
           <CloseIcon width={16} height={16} />
         </button>
+      )}
+      {!vote.closed && uncertain && (
+        <p class="vote-uncertain" role="status" data-testid="vote-uncertain">
+          <span>Your vote may not have counted. Vote again.</span>
+          <button type="button" class="btn btn-ghost btn-sm" onClick={() => call.board.dismissUncertainVote(vote.id)}>Dismiss</button>
+        </p>
       )}
       {(!vote.closed && (vote.choice || canRun)) && (
         <div class="vote-actions">

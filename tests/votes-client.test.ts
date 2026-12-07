@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_WRITERS } from "../src/shared/board.ts";
-import type { BoardReply, BoardUpdate, MemberState, RoomId, ServerMessage } from "../src/shared/protocol.ts";
+import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 import { MAX_VOTES, MAX_VOTE_OPTION, MAX_VOTE_QUESTION, voterKey } from "../src/shared/votes.ts";
 import { BOARD_FLUSH_MS, Board, boardMarkdown, leaders, type BoardVote } from "../src/web/rtc/board.ts";
 
@@ -86,6 +86,9 @@ function room() {
       const held = p.held ?? [];
       p.held = null;
       for (const update of held) deliver(rooms.board(p.conn, update));
+    },
+    sweep() {
+      deliver(rooms.sweep());
     },
   };
 }
@@ -465,6 +468,113 @@ describe("voting", () => {
     expect(only(cy.board).total).toBe(0);
     expect(only(cy.board).choice).toBeNull();
     expect(cy.notices.length).toBeGreaterThan(0);
+  });
+
+  it("does not silently re-cast an unconfirmed ballot after sweep, receipt eviction, and compaction", async () => {
+    const Y = await import("yjs");
+    const { toBase64 } = await import("../src/shared/board.ts");
+    const { r, ada, cy, vote, pizza } = pizzaVote();
+
+    // Cy casts Pizza; the server accepts it, but the ACK is lost.
+    cy.heldReplies = [];
+    cy.board.castVote(vote.id, pizza);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: ["Cy"], Tacos: [] });
+
+    // Cy drops past grace, so the server withdraws Cy's open ballot.
+    r.drop(cy);
+    vi.advanceTimersByTime(RESUME_GRACE_MS + 1);
+    r.sweep();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: [] });
+
+    // Evict Cy's receipt and compact the board.
+    for (let i = 0; i < MAX_BOARD_WRITERS; i++) {
+      const conn = `evict-cast-${i}`;
+      r.rooms.join(conn, ROOM, "Other", state, null);
+      r.rooms.board(conn, { t: "board", generation: 0, seq: 1, update: "AAA=" });
+      r.rooms.leave(conn, true);
+    }
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({
+      id: "c-uncertain-cast", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(k, v);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    const compacted = r.rooms.board(seeder.conn, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+    expect(compacted.some((e) => e.kind === "send" && e.msg.t === "board-snapshot" && e.msg.generation === 1)).toBe(true);
+    for (const e of compacted) {
+      if (e.kind === "send" && e.msg.t === "board-snapshot" && e.to === ada.conn) ada.board.receiveSnapshot(e.msg);
+    }
+
+    // Cy reconnects: the swept ballot stays withdrawn, and Cy sees the uncertain-vote notice.
+    cy.heldReplies = null;
+    r.rejoin(cy);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: [] });
+    expect(tally(only(cy.board))).toEqual({ Pizza: [], Tacos: [] });
+    expect(only(cy.board).choice).toBeNull();
+    expect(cy.board.uncertainVotes).toEqual([vote.id]);
+    expect(cy.notices).toEqual(["Your vote may not have counted. Vote again."]);
+
+    // Voting again clears the uncertain state and counts normally.
+    cy.board.castVote(vote.id, pizza);
+    settle();
+    expect(cy.board.uncertainVotes).toEqual([]);
+    expect(tally(only(ada.board))).toEqual({ Pizza: ["Cy"], Tacos: [] });
+  });
+
+  it("does not let an unconfirmed cast overwrite a newer choice from another tab after receipt eviction and compaction", async () => {
+    const Y = await import("yjs");
+    const { toBase64 } = await import("../src/shared/board.ts");
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+
+    // Tab1 casts Pizza; ACK is lost and tab1 drops.
+    tab1.heldReplies = [];
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+    r.drop(tab1);
+
+    // Tab2 changes the voter's choice to Tacos.
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+
+    // Evict tab1's receipt and compact.
+    for (let i = 0; i < MAX_BOARD_WRITERS; i++) {
+      const conn = `evict-tab1-${i}`;
+      r.rooms.join(conn, ROOM, "Other", state, null);
+      r.rooms.board(conn, { t: "board", generation: 0, seq: 1, update: "AAA=" });
+      r.rooms.leave(conn, true);
+    }
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({
+      id: "c-uncertain-tab", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(k, v);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    const compacted = r.rooms.board(seeder.conn, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+    for (const e of compacted) {
+      if (e.kind === "send" && e.msg.t === "board-snapshot") {
+        for (const p of [ada, tab2]) if (p.conn === e.to) p.board.receiveSnapshot(e.msg);
+      }
+    }
+
+    // Tab1 reconnects: Tab2's newer Tacos choice stays intact, and Tab1 gets the uncertain notice.
+    tab1.heldReplies = null;
+    r.rejoin(tab1);
+    settle();
+    for (const p of [ada, tab1, tab2]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+    }
+    expect(only(tab1.board).choice).toBe(tacos);
+    expect(tab1.board.uncertainVotes).toEqual([vote.id]);
+    expect(tab1.notices).toEqual(["Your vote may not have counted. Vote again."]);
   });
 
   it("refuses an offline vote on a vote that closed meanwhile, and says so", () => {

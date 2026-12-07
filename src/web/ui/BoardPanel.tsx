@@ -37,7 +37,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const [said, setSaid] = useState<{ text: string; n: number } | null>(null);
   const say = (text: string) => setSaid((s) => ({ text, n: (s?.n ?? 0) + 1 }));
   const refused = (why: BoardRefusal | null) => { if (why) say(REFUSALS[why]); return why !== null; };
-  const { items, notes, refusedNotes, refusedItems, refusedVotes, votes } = view.board;
+  const { items, notes, refusedNotes, refusedItems, refusedVotes, uncertainVotes, votes } = view.board;
   const done = items.filter((i) => i.done).length;
 
   // Clear any stale optimistic status (e.g. "Took back your vote") when a newer board notice arrives.
@@ -260,7 +260,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
       </header>
 
       <div class="board-body">
-        <BoardVotes call={call} votes={votes} refusedVotes={refusedVotes} isHost={view.isHost} refused={refused} say={say} />
+        <BoardVotes call={call} votes={votes} refusedVotes={refusedVotes} uncertainVotes={uncertainVotes} isHost={view.isHost} refused={refused} say={say} />
 
         <section class="board-section" aria-labelledby="board-checklist">
           <div class="board-section-head">

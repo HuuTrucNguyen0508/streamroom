@@ -2519,6 +2519,21 @@ button.file-preview {
   overflow-wrap: anywhere;
 }
 
+.vote-uncertain {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 0.5rem;
+  margin: 0.5rem 0 0 calc(20px + 0.6rem);
+  padding: 0.1rem 0 0.1rem 0.55rem;
+  border-inline-start: 2px solid var(--tungsten);
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: var(--paper);
+}
+
 .vote-actions {
   grid-column: 1 / -1;
   display: flex;

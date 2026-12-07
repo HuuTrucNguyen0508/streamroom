@@ -109,6 +109,7 @@ export interface BoardView extends BoardContent {
   refusedNotes: Board["refusedNotes"];
   refusedItems: Board["refusedItems"];
   refusedVotes: Board["refusedVotes"];
+  uncertainVotes: Board["uncertainVotes"];
   notice: string | null;
 }
 
@@ -411,6 +412,7 @@ export class Call {
         refusedNotes: this.board.refusedNotes,
         refusedItems: this.board.refusedItems,
         refusedVotes: this.board.refusedVotes,
+        uncertainVotes: this.board.uncertainVotes,
         notice: this.boardNoticeSeq === this.noticeSeq ? this.notice : null,
       },
       members: [...this.remotes.values()].map((r) => ({

@@ -195,6 +195,7 @@ export class Board {
   private drafts: BoardDraft[] = [];
   private itemDrafts: BoardDraft[] = [];
   private voteDrafts: VoteDraft[] = [];
+  private uncertainVoteIds: string[] = [];
   private ackedItemText = new Map<string, { client: number; clock: number; text: string }>();
   private draftId = 0;
 
@@ -222,6 +223,17 @@ export class Board {
 
   get refusedVotes(): readonly VoteDraft[] {
     return this.voteDrafts;
+  }
+
+  get uncertainVotes(): readonly string[] {
+    return this.uncertainVoteIds;
+  }
+
+  dismissUncertainVote(id: string): void {
+    const next = this.uncertainVoteIds.filter((vote) => vote !== id);
+    if (next.length === this.uncertainVoteIds.length) return;
+    this.uncertainVoteIds = next;
+    this.options.changed(false);
   }
 
   dismissRefusedNotes(id: number): void {
@@ -265,6 +277,7 @@ export class Board {
       if (lostEdits) this.options.notice("The room restarted before your board changes were shared.");
     } else if (snapshot.generation !== this.generation
       || (this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.code !== "ok")
+      || (this.batch !== null && snapshot.settled === null && this.queue.slice(0, this.batch.count).some((q) => q.action.kind === "ballot" && q.action.option !== null))
       || (this.queue.length > 0 && this.needsTargetRebase(snapshot))) {
       this.rebase(snapshot);
     } else {
@@ -350,19 +363,23 @@ export class Board {
     const batch = drop ? null : this.batch;
     const receipt = snapshot.settled;
     const settled = receipt?.seq === batch?.message.seq && receipt?.generation === batch?.message.generation ? receipt : null;
-    const inFlight = batch && !receipt && snapshot.generation > batch.message.generation
-      ? this.queue.slice(0, batch.count).map((q) => q.action)
+    const batchActions = batch ? this.queue.slice(0, batch.count).map((q) => q.action) : [];
+    const hasUncertainBallot = batch !== null && !receipt && batchActions.some((a) => a.kind === "ballot" && a.option !== null);
+    const inFlight = batch && !receipt && (snapshot.generation > batch.message.generation || hasUncertainBallot)
+      ? batchActions
       : [];
     const uncertainKind = inFlight.length > 0
       ? inFlight[0]!.kind === "notes"
         ? "notes"
         : inFlight[0]!.kind === "vote"
           ? "vote"
-          : inFlight[0]!.kind === "add"
-            ? "add"
-            : inFlight.some((a) => a.kind === "text") && !inFlight.some((a) => a.kind === "remove")
-              ? "text"
-              : null
+          : inFlight[0]!.kind === "ballot" && inFlight[0]!.option !== null
+            ? "ballot"
+            : inFlight[0]!.kind === "add"
+              ? "add"
+              : inFlight.some((a) => a.kind === "text") && !inFlight.some((a) => a.kind === "remove")
+                ? "text"
+                : null
       : null;
     const handled = batch && (settled || uncertainKind !== null) ? batch.count : 0;
     const settledOk = batch && settled?.code === "ok" ? this.queue.slice(0, handled).map((q) => q.action) : [];
@@ -383,6 +400,7 @@ export class Board {
     this.batch = null;
     this.retrying = false;
     this.ackedItemText.clear();
+    if (drop) this.uncertainVoteIds = [];
     let draft: Extract<Action, { kind: "notes" }> | undefined;
     const lostItems = new Map<string, string>();
     const overwrittenItems = new Map<string, string>();
@@ -410,6 +428,20 @@ export class Board {
       if (!this.hasVote(vote.id)) {
         lostVotes.push(vote);
         uncertainNotice = "Couldn't confirm your new vote. Its question and options are restored in the form.";
+      }
+    } else if (uncertainKind === "ballot") {
+      const cast = inFlight[0] as Extract<Action, { kind: "ballot" }>;
+      const superseded = later.some(({ action }) => action.kind === "ballot" && action.vote === cast.vote);
+      if (!superseded && this.ownBallotVer(cast.vote) !== cast.ver) {
+        const vote = this.findVoteIn(this.doc, cast.vote);
+        if (!vote) {
+          uncertainNotice = "Your vote may not have counted. That vote was removed.";
+        } else if (vote.get("closed") === true) {
+          uncertainNotice = "Your vote may not have counted. That vote has closed.";
+        } else {
+          if (!this.uncertainVoteIds.includes(cast.vote)) this.uncertainVoteIds = [...this.uncertainVoteIds, cast.vote];
+          uncertainNotice = "Your vote may not have counted. Vote again.";
+        }
       }
     } else if (uncertainKind === "add" || uncertainKind === "text") {
       const uncertainTexts = new Map<string, string>();
@@ -550,8 +582,22 @@ export class Board {
   }
 
   private hasVote(id: string, doc = this.doc): boolean {
-    for (const map of doc.getArray<unknown>("votes")) if (map instanceof Y.Map && map.get("id") === id) return true;
-    return false;
+    return this.findVoteIn(doc, id) !== undefined;
+  }
+
+  private findVoteIn(doc: Y.Doc, id: string): Y.Map<unknown> | undefined {
+    for (const map of doc.getArray<unknown>("votes")) {
+      if (map instanceof Y.Map && map.get("id") === id) return map;
+    }
+    return undefined;
+  }
+
+  private ownBallotVer(voteId: string, doc = this.doc): string | null {
+    const me = this.voter();
+    if (me === null) return null;
+    const map = this.findVoteIn(doc, voteId);
+    const current = map?.get(BALLOT_PREFIX + me) as Partial<Ballot> | undefined;
+    return typeof current?.ver === "string" ? current.ver : null;
   }
 
   private itemLabel(id: string, fallback: string): string {
@@ -855,6 +901,10 @@ export class Board {
       if (vote) votes.unshift(vote);
     }
     this.snapshot = { items: this.ordered().map((o) => o.item), notes: this.doc.getText("notes").toString(), votes };
+    if (this.uncertainVoteIds.length > 0) {
+      const open = new Set(votes.filter((v) => !v.closed).map((v) => v.id));
+      this.uncertainVoteIds = this.uncertainVoteIds.filter((id) => open.has(id));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -911,15 +961,21 @@ export class Board {
   castVote(vote: string, option: string | null): BoardRefusal | null {
     const map = this.findVoteMap(vote);
     const identity = map ? voteIdentity(map) : undefined;
-    if (option === null) {
-      const me = this.voter();
-      const current = map && me !== null ? map.get(BALLOT_PREFIX + me) as Partial<Ballot> | undefined : undefined;
-      if (current && typeof current.ver === "string") {
-        return this.edit({ kind: "ballot", vote, option: null, identity, expectedVer: current.ver });
-      }
-      return this.edit({ kind: "ballot", vote, option: null, identity });
+    const action: Action = option === null
+      ? (() => {
+          const me = this.voter();
+          const current = map && me !== null ? map.get(BALLOT_PREFIX + me) as Partial<Ballot> | undefined : undefined;
+          return current && typeof current.ver === "string"
+            ? { kind: "ballot", vote, option: null, identity, expectedVer: current.ver }
+            : { kind: "ballot", vote, option: null, identity };
+        })()
+      : { kind: "ballot", vote, option, ver: randomId(9), identity };
+    const refusal = this.edit(action);
+    if (refusal === null && this.uncertainVoteIds.includes(vote)) {
+      this.uncertainVoteIds = this.uncertainVoteIds.filter((id) => id !== vote);
+      this.options.changed(false);
     }
-    return this.edit({ kind: "ballot", vote, option, ver: randomId(9), identity });
+    return refusal;
   }
 
   closeVote(vote: string): BoardRefusal | null {
