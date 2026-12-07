@@ -42,6 +42,7 @@ interface Tab {
   resume: string | null;
   online: boolean;
   dropReply: boolean;
+  notices: string[];
   board: Board;
 }
 
@@ -103,13 +104,14 @@ describe("multi-tab board convergence (seeded)", () => {
         resume: null,
         online: false,
         dropReply: false,
+        notices: [],
         board: new Board({
           send: (update: BoardUpdate) => {
             if (!t.online) return;
             deliver(rooms.board(t.conn, update));
           },
           changed: () => undefined,
-          notice: () => undefined,
+          notice: (message) => { t.notices.push(message); },
           name: () => t.name,
           voter: () => voterKey(ROOM, t.secret),
           host: () => rooms.info(ROOM)?.hostId === t.id,
@@ -167,6 +169,13 @@ describe("multi-tab board convergence (seeded)", () => {
       } else if (roll < 0.24 && t.board.content.items.length > 0) {
         const item = pick(t.board.content.items);
         t.board.setItemText(item.id, `${pick(words)}-${step}`);
+        // Half the time, have a second tab rename the same row too so concurrent and sequential same-row renames are stressed.
+        if (next() < 0.5) {
+          const other = pick(tabs.filter((x) => x !== t));
+          if (other.board.content.items.some((i) => i.id === item.id)) {
+            other.board.setItemText(item.id, `${pick(words)}-alt-${step}`);
+          }
+        }
       } else if (roll < 0.33 && t.board.content.items.length > 0) {
         const item = pick(t.board.content.items);
         t.board.setDone(item.id, !item.done);
@@ -248,15 +257,54 @@ describe("multi-tab board convergence (seeded)", () => {
       if (!v.closed) expect(v.total).toBeLessThanOrEqual(presentVoters);
     }
 
-    // Verify departure withdrawal explicitly: expected voters before and after resume grace expires.
+    // Sequential renames of the same row across tabs (including lost reply, offline resend, and compaction)
+    // must never produce false drafts or concurrent-edit notices.
     const [ada, ben, cy] = tabs as [Tab, Tab, Tab];
     const drain = () => {
-      for (let round = 0; round < 10; round++) {
+      for (let round = 0; round < 15; round++) {
         now += 1500;
-        vi.advanceTimersByTime(BOARD_FLUSH_MS * 3);
+        vi.advanceTimersByTime(BOARD_ACK_MS + BOARD_FLUSH_MS);
         if (tabs.every((t) => !t.online || !t.board.unsent)) break;
       }
     };
+    const draftsBefore = new Map(tabs.slice(0, 3).map((t) => [t, t.board.refusedItems.length]));
+    for (const t of tabs.slice(0, 3)) t.notices.length = 0;
+    if (ada.board.content.items.length === 0) {
+      expect(ada.board.addItem("seq-start")).toBeNull();
+      drain();
+    }
+    const seqRowId = ada.board.content.items[0]!.id;
+
+    // 1. Ada renames with a dropped reply; Ben sees it and sequentially renames; Ada resends for duplicate ok.
+    ada.dropReply = true;
+    expect(ada.board.setItemText(seqRowId, `seq-ada-${seed}`)).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS + 20);
+    expect(ben.board.content.items.find((i) => i.id === seqRowId)?.text).toBe(`seq-ada-${seed}`);
+    expect(ben.board.setItemText(seqRowId, `seq-ben-1-${seed}`)).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS + 20);
+    drain();
+
+    // 2. Ben renames, drops while Cy sequentially renames twice and compaction runs, then Ben reconnects.
+    expect(ben.board.setItemText(seqRowId, `seq-ben-2-${seed}`)).toBeNull();
+    drain();
+    ben.online = false;
+    ben.board.offline();
+    deliver(rooms.leave(ben.conn, false));
+    expect(cy.board.setItemText(seqRowId, `seq-cy-1-${seed}`)).toBeNull();
+    drain();
+    expect(cy.board.setItemText(seqRowId, `seq-cy-2-${seed}`)).toBeNull();
+    drain();
+    forceCompact();
+    join(ben);
+    drain();
+
+    for (const t of [ada, ben, cy]) {
+      expect(t.board.content.items.find((i) => i.id === seqRowId)?.text).toBe(`seq-cy-2-${seed}`);
+      expect(t.board.refusedItems.length).toBe(draftsBefore.get(t));
+      expect(t.notices).toEqual([]);
+    }
+
+    // Verify departure withdrawal explicitly: expected voters before and after resume grace expires.
     const hostTab = tabs.find((t) => rooms.info(ROOM)?.hostId === t.id) ?? ada;
     if (hostTab.board.content.votes.length >= MAX_VOTES) {
       hostTab.board.removeVote(hostTab.board.content.votes[0]!.id);
