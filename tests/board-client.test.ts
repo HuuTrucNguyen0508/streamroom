@@ -868,6 +868,45 @@ describe("Board sync", () => {
     expect(texts(bo.board)).toEqual(texts(ada.board));
     expect(texts(ada.board)[0]).toBe("Alpha");
   });
+
+  it("keeps authored checklist text recoverable after receipt eviction and compaction instead of resurrecting removed rows", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldReplies = [];
+    ada.board.addItem("Bring board games");
+    settle();
+    expect(texts(bo.board)).toEqual(["Bring board games"]);
+    const itemId = bo.board.content.items[0]!.id;
+
+    r.drop(ada);
+    bo.board.remove(itemId);
+    settle();
+
+    for (let i = 0; i < MAX_BOARD_WRITERS; i++) {
+      const conn = `evict-item-${i}`;
+      r.rooms.join(conn, ROOM, "Other", state, null);
+      r.rooms.board(conn, { t: "board", generation: 0, seq: 1, update: "AAA=" });
+      r.rooms.leave(conn, true);
+    }
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c-evict", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+
+    ada.heldReplies = null;
+    r.rejoin(ada);
+    settle();
+    expect(texts(bo.board)).toEqual(["Compact"]);
+    expect(texts(ada.board)).toEqual(["Compact"]);
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Bring board games"]);
+    expect(ada.notices).toEqual(["Couldn't confirm your checklist item. Review it in Unshared checklist draft."]);
+  });
 });
 
 describe("Board limits", () => {

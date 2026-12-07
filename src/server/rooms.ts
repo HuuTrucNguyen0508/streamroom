@@ -731,7 +731,9 @@ function deletedTargetAfterApply(doc: Y.Doc, bytes: Uint8Array): "vote" | "item"
     const sub = struct.parentSub ?? "";
     const val = struct.content instanceof Y.ContentAny ? struct.content.arr[0] : undefined;
     const isBallot = typeof val === "object" && val !== null && "option" in val && "name" in val;
-    return sub.startsWith(BALLOT_PREFIX) || sub === "closed" || sub === "closedBy" || isBallot ? "vote" : "item";
+    return sub.startsWith(BALLOT_PREFIX) || sub === "question" || sub === "options" || sub === "creator" || sub === "closed" || sub === "closedBy" || isBallot
+      ? "vote"
+      : "item";
   }
   return null;
 }

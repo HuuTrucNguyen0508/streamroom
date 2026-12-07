@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS } from "../src/shared/board.ts";
+import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_WRITERS } from "../src/shared/board.ts";
 import type { BoardReply, BoardUpdate, MemberState, RoomId, ServerMessage } from "../src/shared/protocol.ts";
 import { MAX_VOTES, MAX_VOTE_OPTION, MAX_VOTE_QUESTION, voterKey } from "../src/shared/votes.ts";
 import { BOARD_FLUSH_MS, Board, boardMarkdown, leaders, type BoardVote } from "../src/web/rtc/board.ts";
@@ -18,6 +18,7 @@ interface Person {
   notices: string[];
   remoteChanges: number;
   held: BoardUpdate[] | null;
+  heldReplies: BoardReply[] | null;
 }
 
 /** Friends with real Boards, talking to a real Rooms server. Each browser has its own voter secret. */
@@ -35,7 +36,8 @@ function room() {
       if (e.msg.t === "board-snapshot") to?.board.receiveSnapshot(e.msg);
       if (e.msg.t === "board-reply") {
         if (e.msg.code !== "ok" && e.msg.code !== "board_stale") errors.push(e.msg);
-        to?.board.reply(e.msg as BoardReply);
+        if (to?.heldReplies) to.heldReplies.push(e.msg as BoardReply);
+        else to?.board.reply(e.msg as BoardReply);
       }
     }
   };
@@ -56,7 +58,7 @@ function room() {
     /** `browser` names whose voter secret this tab shares: two tabs in one browser share one. */
     arrive(name: string, browser = name): Person {
       const p: Person = {
-        name, secret: secretOf(browser), conn: "", id: "", notices: [], remoteChanges: 0, held: null,
+        name, secret: secretOf(browser), conn: "", id: "", notices: [], remoteChanges: 0, held: null, heldReplies: null,
         board: new Board({
           send: (update) => {
             if (p.held) p.held.push(update);
@@ -153,6 +155,55 @@ describe("starting a vote", () => {
       expect(p.board.content.votes[0]!.question).toBe("Ada's tenth?");
     }
   });
+
+  it("never re-creates a removed poll after receipt eviction and compaction, restoring it into the form instead", async () => {
+    const Y = await import("yjs");
+    const { toBase64 } = await import("../src/shared/board.ts");
+    const r = room();
+    const ada = r.arrive("Ada");
+    const ben = r.arrive("Ben");
+    ben.heldReplies = [];
+    expect(ben.board.startVote("Movie night?", ["Dune", "Spirited Away"])).toBeNull();
+    settle();
+    // Server accepted Ben's poll (Ada sees it), then host Ada removes it before Ben hears back.
+    expect(ada.board.content.votes).toHaveLength(1);
+    const createdId = ada.board.content.votes[0]!.id;
+    r.drop(ben);
+    ada.board.removeVote(createdId);
+    settle();
+    expect(ada.board.content.votes).toEqual([]);
+
+    // Evict Ben's receipt from the 256-writer LRU and force compaction to generation 1.
+    for (let i = 0; i < MAX_BOARD_WRITERS; i++) {
+      const conn = `evict-${i}`;
+      r.rooms.join(conn, ROOM, "Other", state, null);
+      r.rooms.board(conn, { t: "board", generation: 0, seq: 1, update: "AAA=" });
+      r.rooms.leave(conn, true);
+    }
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({
+      id: "c-vote", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(k, v);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    const compacted = r.rooms.board(seeder.conn, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+    expect(compacted.some((e) => e.kind === "send" && e.msg.t === "board-snapshot" && e.msg.generation === 1)).toBe(true);
+    for (const e of compacted) {
+      if (e.kind === "send" && e.to === ada.conn && e.msg.t === "board-snapshot") ada.board.receiveSnapshot(e.msg);
+    }
+
+    ben.heldReplies = null;
+    r.rejoin(ben);
+    settle();
+    // The removed poll must not be re-created; Ben gets its question and options restored in the form.
+    expect(ada.board.content.votes).toEqual([]);
+    expect(ben.board.content.votes).toEqual([]);
+    expect(ben.board.refusedVotes).toEqual([expect.objectContaining({ question: "Movie night?", options: ["Dune", "Spirited Away"] })]);
+    expect(ben.notices).toEqual(["Couldn't confirm your new vote. Its question and options are restored in the form."]);
+    expect(r.errors).toEqual([]);
+  });
 });
 
 describe("voting", () => {
@@ -239,7 +290,9 @@ describe("voting", () => {
     expect(tab1.notices).toEqual(["Your vote wasn't taken back because another tab changed it."]);
   });
 
-  it.each([false, true])("does not let an offline withdrawal erase a newer choice from another tab (compacted: %s)", (compact) => {
+  it.each([false, true])("does not let an offline withdrawal erase a newer choice from another tab (compacted: %s)", async (compact) => {
+    const Y = await import("yjs");
+    const { toBase64 } = await import("../src/shared/board.ts");
     const { r, ada, vote, pizza, tacos } = pizzaVote();
     const tab1 = r.arrive("Dee", "dee");
     const tab2 = r.arrive("Dee", "dee");
@@ -252,12 +305,20 @@ describe("voting", () => {
     settle();
 
     if (compact) {
-      for (const t of ["one", "two"]) ada.board.addItem(t);
-      settle();
-      const id = ada.board.content.items[1]!.id;
-      for (let i = 0; i < BOARD_COMPACT_POSITION * 2; i++) {
-        ada.board.move(id, i % 2 === 0 ? -1 : 1);
-        settle();
+      const seed = new Y.Doc();
+      const compactRow = new Y.Map<unknown>();
+      for (const [k, v] of Object.entries({
+        id: "c-withdraw", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+      })) compactRow.set(k, v);
+      seed.getArray("items").push([compactRow]);
+      const seeder = r.arrive("Seed");
+      const compacted = r.rooms.board(seeder.conn, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+      seed.destroy();
+      expect(compacted.some((e) => e.kind === "send" && e.msg.t === "board-snapshot" && e.msg.generation === 1)).toBe(true);
+      for (const e of compacted) {
+        if (e.kind === "send" && e.msg.t === "board-snapshot") {
+          for (const p of [ada, tab2]) if (p.conn === e.to) p.board.receiveSnapshot(e.msg);
+        }
       }
     }
 

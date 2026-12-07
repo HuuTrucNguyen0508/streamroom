@@ -348,12 +348,24 @@ export class Board {
     const batch = drop ? null : this.batch;
     const receipt = snapshot.settled;
     const settled = receipt?.seq === batch?.message.seq && receipt?.generation === batch?.message.generation ? receipt : null;
-    const uncertain = batch && !receipt && snapshot.generation > batch.message.generation
-      && this.queue[0]?.action.kind === "notes";
-    const handled = batch && (settled || uncertain) ? batch.count : 0;
+    const inFlight = batch && !receipt && snapshot.generation > batch.message.generation
+      ? this.queue.slice(0, batch.count).map((q) => q.action)
+      : [];
+    const uncertainKind = inFlight.length > 0
+      ? inFlight[0]!.kind === "notes"
+        ? "notes"
+        : inFlight[0]!.kind === "vote"
+          ? "vote"
+          : inFlight[0]!.kind === "add"
+            ? "add"
+            : inFlight.some((a) => a.kind === "text") && !inFlight.some((a) => a.kind === "remove")
+              ? "text"
+              : null
+      : null;
+    const handled = batch && (settled || uncertainKind !== null) ? batch.count : 0;
     const settledOk = batch && settled?.code === "ok" ? this.queue.slice(0, handled).map((q) => q.action) : [];
     const later = drop ? [] : this.queue.slice(handled);
-    const refused = handled > 0 && settled?.code !== "ok" ? this.queue[handled - 1]?.action : undefined;
+    const refused = handled > 0 && settled && settled.code !== "ok" ? this.queue[handled - 1]?.action : undefined;
     this.clearTimer();
     this.doc.destroy();
     this.staging.destroy();
@@ -369,7 +381,34 @@ export class Board {
     const lostItems = new Map<string, string>();
     if (refused?.kind === "text" && refused.text.trim().length > 0) lostItems.set(refused.id, refused.text);
     const lostVotes: Extract<Action, { kind: "vote" }>[] = [];
-    if (refused?.kind === "vote" && settled && settled.code !== "ok") lostVotes.push(refused);
+    if (refused?.kind === "vote") lostVotes.push(refused);
+    let uncertainNotice: string | null = null;
+    if (uncertainKind === "notes") {
+      const last = inFlight.at(-1);
+      if (last?.kind === "notes") draft = last;
+      uncertainNotice = "Couldn't confirm your notes edit. Review it in your unshared drafts.";
+    } else if (uncertainKind === "vote") {
+      const vote = inFlight[0] as Extract<Action, { kind: "vote" }>;
+      if (!this.hasVote(vote.id)) {
+        lostVotes.push(vote);
+        uncertainNotice = "Couldn't confirm your new vote. Its question and options are restored in the form.";
+      }
+    } else if (uncertainKind === "add") {
+      let kept = false;
+      for (const action of inFlight) {
+        if (action.kind === "add" && !this.hasItem(action.item.id) && action.item.text.trim().length > 0) {
+          lostItems.set(action.item.id, action.item.text);
+          kept = true;
+        }
+      }
+      if (kept) uncertainNotice = "Couldn't confirm your checklist item. Review it in Unshared checklist draft.";
+    } else if (uncertainKind === "text") {
+      const last = [...inFlight].reverse().find((a): a is Extract<Action, { kind: "text" }> => a.kind === "text");
+      if (last && last.text.trim().length > 0 && this.itemText(last.id) !== last.text) {
+        lostItems.set(last.id, last.text);
+        uncertainNotice = "Couldn't confirm your checklist edit. Review it in Unshared checklist draft.";
+      }
+    }
     const lostMoves: string[] = [];
     let conflicts = 0;
     let voteConflicts = 0;
@@ -409,8 +448,8 @@ export class Board {
       const extra = refused.kind === "text" && lostItems.has(refused.id) ? " Your text is saved in Unshared checklist draft." : "";
       const more = conflicts ? " Some later edits conflicted with the shared board." : "";
       this.options.notice(`Couldn't share ${edit}. ${settled.message}${extra}${more}`);
-    } else if (uncertain) {
-      this.options.notice("Couldn't confirm your notes edit. Review it in your unshared drafts.");
+    } else if (uncertainNotice) {
+      this.options.notice(uncertainNotice);
     } else if (lostMoves.length > 0 && conflicts === lostMoves.length) {
       this.options.notice(moveLostNotice(lostMoves[0]!));
     } else if (itemConflicts > 0 && conflicts === itemConflicts) {
@@ -429,6 +468,16 @@ export class Board {
     } else if (settledOk.length > 0) {
       this.checkSettledTargets(settledOk);
     }
+  }
+
+  private itemText(id: string, doc = this.doc): string | null {
+    for (const map of doc.getArray<unknown>("items")) {
+      if (map instanceof Y.Map && map.get("id") === id) {
+        const text = map.get("text");
+        return typeof text === "string" ? text : null;
+      }
+    }
+    return null;
   }
 
   private hasItem(id: string, doc = this.doc): boolean {
