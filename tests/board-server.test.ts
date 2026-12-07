@@ -684,7 +684,7 @@ describe("Rooms board", () => {
       const vk = voterKey(ROOM, secretOf(conn));
       vTab.doc.transact(() => {
         for (const vote of vTab.doc.getArray<Y.Map<unknown>>("votes").toArray()) {
-          vote.set(BALLOT_PREFIX + vk, { option: "opt0", name });
+          vote.set(BALLOT_PREFIX + vk, { option: "opt0", name, ver: "ver123456789" });
         }
       });
       now.t += 200;
@@ -798,7 +798,7 @@ describe("Rooms board", () => {
 
     // Ben's ballot on the deleted vote is refused.
     const benVote = client(toBase64(Y.encodeStateAsUpdate(ben.doc)));
-    benVote.doc.getArray<Y.Map<unknown>>("votes").get(0).set(BALLOT_PREFIX + voterKey(ROOM, secretOf("ben")), { option: "a", name: "Ben" });
+    benVote.doc.getArray<Y.Map<unknown>>("votes").get(0).set(BALLOT_PREFIX + voterKey(ROOM, secretOf("ben")), { option: "a", name: "Ben", ver: "ver123456789" });
     expect(sent(sendBoard(rooms, "b", benVote.updates.pop()!, 2, 0), "b")).toMatchObject([
       { t: "board-reply", code: "board_invalid", message: "That vote was removed." },
     ]);

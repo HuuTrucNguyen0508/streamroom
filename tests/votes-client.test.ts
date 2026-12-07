@@ -331,6 +331,74 @@ describe("voting", () => {
     expect(tab1.notices).toEqual(["Your vote wasn't taken back because another tab changed it."]);
   });
 
+  it("does not let an old withdrawal erase a newer same-option ballot after compaction", async () => {
+    const Y = await import("yjs");
+    const { toBase64 } = await import("../src/shared/board.ts");
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+
+    // Tab1 drops and queues a withdrawal of the original Pizza ballot.
+    r.drop(tab1);
+    tab1.board.castVote(vote.id, null);
+
+    // Tab2 changes to Tacos and then back to Pizza (new version nonce), then the board compacts.
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+    tab2.board.castVote(vote.id, pizza);
+    settle();
+
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({
+      id: "c-same-opt", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(k, v);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    const compacted = r.rooms.board(seeder.conn, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+    expect(compacted.some((e) => e.kind === "send" && e.msg.t === "board-snapshot" && e.msg.generation === 1)).toBe(true);
+    for (const e of compacted) {
+      if (e.kind === "send" && e.msg.t === "board-snapshot") {
+        for (const p of [ada, tab2]) if (p.conn === e.to) p.board.receiveSnapshot(e.msg);
+      }
+    }
+
+    r.rejoin(tab1);
+    settle();
+    for (const p of [ada, tab1, tab2]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: ["Dee"], Tacos: [] });
+    }
+    expect(only(tab1.board).choice).toBe(pizza);
+    expect(tab1.notices).toEqual(["Your vote wasn't taken back because another tab changed it."]);
+  });
+
+  it("lets a single tab change then withdraw across a same-generation rebase without self-conflict", () => {
+    const { r, ada, cy, vote, pizza, tacos } = pizzaVote();
+    ada.board.addItem("Temp row");
+    cy.board.castVote(vote.id, pizza);
+    settle();
+    const rowId = ada.board.content.items[0]!.id;
+
+    // Cy drops, touches a row Ada removes (forcing a same-generation target rebase), then changes and withdraws.
+    r.drop(cy);
+    ada.board.remove(rowId);
+    settle();
+    cy.board.setDone(rowId, true);
+    cy.board.castVote(vote.id, tacos);
+    cy.board.castVote(vote.id, null);
+
+    r.rejoin(cy);
+    settle();
+    for (const p of [ada, cy]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: [], Tacos: [] });
+    }
+    expect(only(cy.board).choice).toBeNull();
+    expect(cy.notices.some((n) => n.includes("another tab"))).toBe(false);
+  });
+
   it("replays a vote made offline onto the board as it is when the voter is back", () => {
     const { r, ada, ben, cy, vote, pizza, tacos } = pizzaVote();
     r.drop(cy);

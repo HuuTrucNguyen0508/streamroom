@@ -115,7 +115,7 @@ type Action =
   | { kind: "move"; id: string; text: string; before: string | undefined; after: string | undefined }
   | { kind: "notes"; base: string; splice: TextSplice }
   | { kind: "vote"; id: string; question: string; options: VoteOptionSpec[] }
-  | { kind: "ballot"; vote: string; option: string | null; identity?: string; expectedOption?: string; expectedRef?: string; expectedGen?: number }
+  | { kind: "ballot"; vote: string; option: string | null; ver?: string; identity?: string; expectedVer?: string }
   | { kind: "close"; vote: string; identity?: string }
   | { kind: "unvote"; vote: string; identity?: string };
 
@@ -578,15 +578,16 @@ export class Board {
       for (const map of probe.getArray<unknown>("items")) {
         if (map instanceof Y.Map && typeof map.get("id") === "string") liveItems.add(map.get("id") as string);
       }
-      const liveVotes = new Map<string, { closed: boolean; ballotRef: string }>();
+      const liveVotes = new Map<string, { closed: boolean; ballotVer: string; identity: string }>();
       const me = this.voter();
       const ballotKey = me === null ? null : BALLOT_PREFIX + me;
       for (const map of probe.getArray<unknown>("votes")) {
         if (map instanceof Y.Map && typeof map.get("id") === "string") {
-          const item = ballotKey ? map._map.get(ballotKey) : undefined;
+          const raw = ballotKey ? map.get(ballotKey) as Partial<Ballot> | undefined : undefined;
           liveVotes.set(map.get("id") as string, {
             closed: map.get("closed") === true,
-            ballotRef: item && !item.deleted ? refOf(item) : "",
+            ballotVer: typeof raw?.ver === "string" ? raw.ver : "",
+            identity: voteIdentity(map),
           });
         }
       }
@@ -597,7 +598,7 @@ export class Board {
         if (action.kind === "add") {
           liveItems.add(action.item.id);
         } else if (action.kind === "vote") {
-          liveVotes.set(action.id, { closed: false, ballotRef: "" });
+          liveVotes.set(action.id, { closed: false, ballotVer: "", identity: JSON.stringify([action.id, me, action.question, action.options]) });
         } else if (action.kind === "text" || action.kind === "tick") {
           if (!liveItems.has(action.id)) return true;
         } else if (action.kind === "move") {
@@ -607,9 +608,20 @@ export class Board {
           if (!hasBefore && !hasAfter) return true;
         } else if (action.kind === "ballot" || action.kind === "close") {
           const info = liveVotes.get(action.vote);
-          if (info === undefined || (action.kind === "ballot" && info.closed)) return true;
-          if (action.kind === "ballot" && action.option === null && action.expectedRef !== undefined
-            && info.ballotRef !== "" && info.ballotRef !== action.expectedRef) return true;
+          if (info === undefined || (action.identity !== undefined && info.identity !== action.identity)
+            || (action.kind === "ballot" && info.closed)) return true;
+          if (action.kind === "ballot") {
+            if (action.option === null) {
+              if (action.expectedVer !== undefined && info.ballotVer !== "" && info.ballotVer !== action.expectedVer) return true;
+              info.ballotVer = "";
+            } else {
+              info.ballotVer = action.ver ?? info.ballotVer;
+            }
+          }
+        } else if (action.kind === "unvote") {
+          const info = liveVotes.get(action.vote);
+          if (info && action.identity !== undefined && info.identity !== action.identity) return true;
+          liveVotes.delete(action.vote);
         }
       }
       return false;
@@ -899,19 +911,15 @@ export class Board {
   castVote(vote: string, option: string | null): BoardRefusal | null {
     const map = this.findVoteMap(vote);
     const identity = map ? voteIdentity(map) : undefined;
-    if (option === null && map) {
+    if (option === null) {
       const me = this.voter();
-      const key = me === null ? null : BALLOT_PREFIX + me;
-      const current = key ? map.get(key) as Partial<Ballot> | undefined : undefined;
-      const item = key ? map._map.get(key) : undefined;
-      if (current && typeof current.option === "string" && item && !item.deleted) {
-        return this.edit({
-          kind: "ballot", vote, option: null, identity,
-          expectedOption: current.option, expectedRef: refOf(item), expectedGen: this.generation,
-        });
+      const current = map && me !== null ? map.get(BALLOT_PREFIX + me) as Partial<Ballot> | undefined : undefined;
+      if (current && typeof current.ver === "string") {
+        return this.edit({ kind: "ballot", vote, option: null, identity, expectedVer: current.ver });
       }
+      return this.edit({ kind: "ballot", vote, option: null, identity });
     }
-    return this.edit({ kind: "ballot", vote, option, identity });
+    return this.edit({ kind: "ballot", vote, option, ver: randomId(9), identity });
   }
 
   closeVote(vote: string): BoardRefusal | null {
@@ -1082,20 +1090,15 @@ export class Board {
     const current = map.get(key) as Partial<Ballot> | undefined;
     if (action.option === null) {
       if (current === undefined) return null;
-      if (action.expectedOption !== undefined) {
-        const item = map._map.get(key);
-        const currentRef = item && !item.deleted ? refOf(item) : "";
-        const sameVersion = action.expectedGen === this.generation
-          ? currentRef === action.expectedRef
-          : current.option === action.expectedOption;
-        if (!sameVersion) return "ballot_changed";
-      }
+      if (action.expectedVer !== undefined && current.ver !== action.expectedVer) return "ballot_changed";
       map.delete(key);
       return null;
     }
     const options = map.get("options");
     if (!Array.isArray(options) || !options.some((o: Partial<VoteOptionSpec>) => o?.id === action.option)) return "vote_gone";
-    if (current?.option !== action.option || current.name !== name) map.set(key, { option: action.option, name } satisfies Ballot);
+    if (current?.option !== action.option || current.name !== name) {
+      map.set(key, { option: action.option, name, ver: action.ver ?? randomId(9) } satisfies Ballot);
+    }
     return null;
   }
 
@@ -1206,10 +1209,6 @@ function markdownText(text: string): string {
     return `${fence} ${plain} ${fence}`;
   }
   return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
-}
-
-function refOf(item: Y.Item | null | undefined): string {
-  return item ? `${item.id.client}:${item.id.clock}` : "";
 }
 
 function moveLostNotice(text: string): string {

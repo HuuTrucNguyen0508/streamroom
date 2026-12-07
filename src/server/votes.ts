@@ -6,6 +6,7 @@ import * as Y from "yjs";
 import { MAX_NAME_LENGTH, type BoardRejection } from "../shared/protocol.ts";
 import {
   BALLOT_PREFIX,
+  BALLOT_VER_RE,
   MAX_OPTION_ID,
   MAX_USED_VOTE_IDS,
   MAX_VOTES,
@@ -34,7 +35,7 @@ export interface PollRecord {
   by: string;
   closed: boolean;
   closedBy: string | null;
-  ballots: Map<string, { option: string; name: string; ref: string }>;
+  ballots: Map<string, { option: string; name: string; ver: string; ref: string }>;
 }
 
 /** Who sent a change: their voter key (null for a client that sent none), name and host status. */
@@ -88,10 +89,10 @@ function readPoll(map: Y.Map<unknown>): PollRecord | BoardRejection {
     const value = map.get(key);
     if (key.startsWith(BALLOT_PREFIX)) {
       const voter = key.slice(BALLOT_PREFIX.length);
-      if (!VOTER_KEY_RE.test(voter) || !isPlain(value) || Object.keys(value).length !== 2) return INVALID;
-      const { option, name } = value;
-      if (typeof option !== "string" || !isName(name)) return INVALID;
-      ballots.set(voter, { option, name, ref: refOf(item) });
+      if (!VOTER_KEY_RE.test(voter) || !isPlain(value) || Object.keys(value).length !== 3) return INVALID;
+      const { option, name, ver } = value;
+      if (typeof option !== "string" || !isName(name) || typeof ver !== "string" || !BALLOT_VER_RE.test(ver)) return INVALID;
+      ballots.set(voter, { option, name, ver, ref: refOf(item) });
     } else if (VOTE_FIELD_SET.has(key)) {
       fields[key] = value;
     } else {
@@ -170,7 +171,7 @@ export function voteChangeProblem(
     for (const voter of new Set([...old.ballots.keys(), ...poll.ballots.keys()])) {
       const a = old.ballots.get(voter);
       const b = poll.ballots.get(voter);
-      if (a?.ref === b?.ref && a?.option === b?.option && a?.name === b?.name) continue;
+      if (a?.ref === b?.ref && a?.option === b?.option && a?.name === b?.name && a?.ver === b?.ver) continue;
       if (old.closed) return CLOSED;
       if (voter !== author.key || (b && b.name !== author.name)) return INVALID;
     }

@@ -19,16 +19,18 @@ export const MAX_USED_VOTE_IDS = 4096;
 export const VOTE_FIELDS = ["id", "question", "options", "creator", "by", "closed", "closedBy"] as const;
 export const BALLOT_PREFIX = "v:";
 export const VOTER_KEY_RE = /^[A-Za-z0-9_-]{22}$/;
+export const BALLOT_VER_RE = /^[A-Za-z0-9_-]{8,32}$/;
 
 export interface VoteOptionSpec {
   id: string;
   text: string;
 }
 
-/** What a ballot key holds: the chosen option and the voter's name when they chose it. */
+/** What a ballot key holds: the chosen option, the voter's name when they chose it, and a per-cast version nonce. */
 export interface Ballot {
   option: string;
   name: string;
+  ver: string;
 }
 
 /**

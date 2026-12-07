@@ -124,6 +124,8 @@ describe("voter keys", () => {
   });
 });
 
+const ballot = (option: string, name: string, ver = "ver123456789") => ({ option, name, ver });
+
 describe("vote authorship on the server", () => {
   it("lets anyone start a vote under their own key and name", () => {
     const { s, ada } = started();
@@ -137,8 +139,8 @@ describe("vote authorship on the server", () => {
     refused(s.write(ada, (doc) => votes(doc).push([newVote("Ben", "Ada")])));
     refused(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ben")])));
     refused(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { closed: true, closedBy: "Ada" })])));
-    refused(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { [BALLOT_PREFIX + key("Ben")]: { option: "a", name: "Ben" } })])));
-    ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { [BALLOT_PREFIX + key("Ada")]: { option: "a", name: "Ada" } })])));
+    refused(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { [BALLOT_PREFIX + key("Ben")]: ballot("a", "Ben") })])));
+    ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { [BALLOT_PREFIX + key("Ada")]: ballot("a", "Ada") })])));
   });
 
   it("refuses votes from a member who joined without a voter secret", () => {
@@ -156,35 +158,35 @@ describe("vote authorship on the server", () => {
     const cyUpdate: Uint8Array[] = [];
     benDoc.on("update", (u: Uint8Array) => benUpdate.push(u));
     cyDoc.on("update", (u: Uint8Array) => cyUpdate.push(u));
-    find(benDoc, "v1").set(BALLOT_PREFIX + key("Ben"), { option: "a", name: "Ben" });
-    find(cyDoc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "b", name: "Cy" });
+    find(benDoc, "v1").set(BALLOT_PREFIX + key("Ben"), ballot("a", "Ben"));
+    find(cyDoc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("b", "Cy"));
     expect(s.rooms.board(ben, { t: "board", seq: 10, generation: 0, update: toBase64(benUpdate[0]!) }).at(-1)).toMatchObject({ msg: { code: "ok" } });
     expect(s.rooms.board(cy, { t: "board", seq: 10, generation: 0, update: toBase64(cyUpdate[0]!) }).at(-1)).toMatchObject({ msg: { code: "ok" } });
     const vote = find(s.doc(s.join("Dee")), "v1");
-    expect(vote.get(BALLOT_PREFIX + key("Ben"))).toEqual({ option: "a", name: "Ben" });
-    expect(vote.get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "b", name: "Cy" });
+    expect(vote.get(BALLOT_PREFIX + key("Ben"))).toEqual(ballot("a", "Ben"));
+    expect(vote.get(BALLOT_PREFIX + key("Cy"))).toEqual(ballot("b", "Cy"));
   });
 
   it("lets a voter change and take back only their own ballot", () => {
     const { s, ada, cy } = started();
-    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
-    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "b", name: "Cy" })));
-    ok(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), { option: "a", name: "Ada" })));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("b", "Cy", "ver987654321"))));
+    ok(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), ballot("a", "Ada"))));
     // Not someone else's: not by setting it, not by deleting it, not by copying it as it stands.
-    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))));
     refused(s.write(ada, (doc) => find(doc, "v1").delete(BALLOT_PREFIX + key("Cy"))));
-    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "b", name: "Cy" })));
+    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("b", "Cy", "ver987654321"))));
     // Not under someone else's name, nor a key nobody has.
-    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), { option: "b", name: "Cy" })));
-    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Zed"), { option: "b", name: "Ada" })));
+    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), ballot("b", "Cy"))));
+    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Zed"), ballot("b", "Ada"))));
     ok(s.write(cy, (doc) => find(doc, "v1").delete(BALLOT_PREFIX + key("Cy"))));
     expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
-    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Ada"))).toEqual({ option: "a", name: "Ada" });
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Ada"))).toEqual(ballot("a", "Ada"));
   });
 
   it("refuses a ballot deleted through a raw delete set aimed at another voter's item", () => {
     const { s, ada, cy } = started();
-    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))));
     // Ada's update carries only a delete set for Cy's item: no struct of her own at all.
     const raw = new Y.Doc();
     Y.applyUpdate(raw, Y.encodeStateAsUpdate(s.doc(ada)));
@@ -198,14 +200,14 @@ describe("vote authorship on the server", () => {
 
   it("lets only the starter or the host close a vote, keeps it closed, and freezes its ballots", () => {
     const { s, ada, ben, cy } = started();
-    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))));
     refused(s.write(cy, (doc) => { find(doc, "v1").set("closed", true); find(doc, "v1").set("closedBy", "Cy"); }), "Only the person who started a vote, or the host, can close it.");
     // The starter closes it, under their own name only.
     refused(s.write(ben, (doc) => { find(doc, "v1").set("closed", true); find(doc, "v1").set("closedBy", "Ada"); }));
     ok(s.write(ben, (doc) => { find(doc, "v1").set("closed", true); find(doc, "v1").set("closedBy", "Ben"); }));
-    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "b", name: "Cy" })), "That vote has closed.");
+    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("b", "Cy"))), "That vote has closed.");
     refused(s.write(cy, (doc) => find(doc, "v1").delete(BALLOT_PREFIX + key("Cy"))), "That vote has closed.");
-    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), { option: "b", name: "Ada" })), "That vote has closed.");
+    refused(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), ballot("b", "Ada"))), "That vote has closed.");
     refused(s.write(ben, (doc) => { find(doc, "v1").set("closed", false); find(doc, "v1").set("closedBy", null); }));
     void ada;
   });
@@ -232,7 +234,7 @@ describe("vote authorship on the server", () => {
       votes(doc).insert(0, [copy]);
     }));
     // Nor a fresh vote under the same id that names the copier as its starter and drops the ballots.
-    ok(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), { option: "a", name: "Ada" })));
+    ok(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), ballot("a", "Ada"))));
     refused(s.write(cy, (doc) => {
       votes(doc).delete(0, 1);
       votes(doc).insert(0, [newVote("Cy", "Cy")]);
@@ -293,11 +295,15 @@ describe("vote shapes on the server", () => {
 
   it("refuses ballots for an option the vote doesn't have, or in the wrong shape", () => {
     const { s, cy } = started();
-    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "z", name: "Cy" })));
+    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("z", "Cy"))));
     refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), "a")));
-    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy", extra: true })));
+    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy", ver: "short" })));
+    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy", ver: "bad space!" })));
+    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy", ver: 12345678 })));
+    refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy", ver: "ver123456789", extra: true })));
     refused(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), new Y.Map())));
-    refused(s.write(cy, (doc) => find(doc, "v1").set(`${BALLOT_PREFIX}short`, { option: "a", name: "Cy" })));
+    refused(s.write(cy, (doc) => find(doc, "v1").set(`${BALLOT_PREFIX}short`, ballot("a", "Cy"))));
   });
 
   it("refuses votes that aren't maps, entries on the votes root, and votes sharing an id", () => {
@@ -325,7 +331,7 @@ describe("vote shapes on the server", () => {
     for (let i = 0; i <= MAX_VOTE_BALLOTS; i++) {
       const name = `V${i}`;
       const conn = s.join(name);
-      const reply = s.write(conn, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key(name), { option: "a", name }));
+      const reply = s.write(conn, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key(name), ballot("a", name)));
       if (i < MAX_VOTE_BALLOTS) ok(reply);
       else expect(reply).toMatchObject({ code: "board_full" });
       s.deliver(s.rooms.leave(conn));
@@ -341,8 +347,8 @@ describe("leaving withdraws open votes", () => {
     const cy = s.join("Cy");
     ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "open" }), newVote("Ada", "Ada", { id: "closed" })])));
     ok(s.write(cy, (doc) => {
-      find(doc, "open").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" });
-      find(doc, "closed").set(BALLOT_PREFIX + key("Cy"), { option: "b", name: "Cy" });
+      find(doc, "open").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"));
+      find(doc, "closed").set(BALLOT_PREFIX + key("Cy"), ballot("b", "Cy"));
     }));
     ok(s.write(ada, (doc) => {
       find(doc, "closed").set("closed", true);
@@ -352,11 +358,11 @@ describe("leaving withdraws open votes", () => {
     s.deliver(s.rooms.leave(cy, true));
     for (const conn of [ada, ben]) {
       expect(find(s.doc(conn), "open").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
-      expect(find(s.doc(conn), "closed").get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "b", name: "Cy" });
+      expect(find(s.doc(conn), "closed").get(BALLOT_PREFIX + key("Cy"))).toEqual(ballot("b", "Cy"));
     }
     const fresh = s.join("Dee");
     expect(find(s.doc(fresh), "open").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
-    expect(find(s.doc(fresh), "closed").get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "b", name: "Cy" });
+    expect(find(s.doc(fresh), "closed").get(BALLOT_PREFIX + key("Cy"))).toEqual(ballot("b", "Cy"));
   });
 
   it("keeps an open ballot across a brief drop within resume grace, and withdraws it once grace expires", () => {
@@ -364,13 +370,13 @@ describe("leaving withdraws open votes", () => {
     const ada = s.join("Ada");
     const cy = s.join("Cy");
     ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "v1" })])));
-    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))));
 
     // Unclean drop: within resume grace, ballot stays.
     s.deliver(s.rooms.leave(cy, false));
     s.advance(RESUME_GRACE_MS - 1);
     s.deliver(s.rooms.sweep());
-    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "a", name: "Cy" });
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toEqual(ballot("a", "Cy"));
 
     // Once grace expires, sweep withdraws it and broadcasts to everyone.
     s.advance(2);
@@ -383,7 +389,7 @@ describe("leaving withdraws open votes", () => {
     const ada = s.join("Ada");
     const cy = s.join("Cy");
     ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "v1" })])));
-    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))));
 
     s.deliver(s.rooms.leave(cy, false));
     s.advance(RESUME_GRACE_MS + 1);
@@ -403,10 +409,10 @@ describe("leaving withdraws open votes", () => {
     const tab1 = s.join("Cy", "Cy", "cy-1");
     const tab2 = s.join("Cy", "Cy", "cy-2");
     ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "v1" })])));
-    ok(s.write(tab1, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+    ok(s.write(tab1, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))));
 
     s.deliver(s.rooms.leave(tab1, true));
-    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "a", name: "Cy" });
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toEqual(ballot("a", "Cy"));
 
     s.deliver(s.rooms.leave(tab2, true));
     expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
@@ -417,7 +423,7 @@ describe("compaction", () => {
   it("keeps votes, their order and ballots, and votes still work afterwards", () => {
     const { s, ada, ben, cy } = started();
     ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "v2", question: "Which game next?" })])));
-    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "b", name: "Cy" })));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("b", "Cy", "cyVerCompact1"))));
     ok(s.write(ben, (doc) => { find(doc, "v1").set("closed", true); find(doc, "v1").set("closedBy", "Ben"); }));
     // An ordering key this long makes the server compact the board.
     const row = voteMap({ id: "row", text: "Bring snacks", done: false, doneBy: null, by: "Ada", pos: "V".repeat(BOARD_COMPACT_POSITION) });
@@ -426,11 +432,11 @@ describe("compaction", () => {
     expect(generation()).toBe(1);
     const doc = s.doc(cy);
     expect(votes(doc).toArray().map((v) => v.get("id"))).toEqual(["v1", "v2"]);
-    expect(find(doc, "v1").toJSON()).toMatchObject({ closed: true, closedBy: "Ben", [BALLOT_PREFIX + key("Cy")]: { option: "b", name: "Cy" } });
+    expect(find(doc, "v1").toJSON()).toMatchObject({ closed: true, closedBy: "Ben", [BALLOT_PREFIX + key("Cy")]: ballot("b", "Cy", "cyVerCompact1") });
     // The rules still hold on the compacted board.
-    refused(s.write(cy, (d) => find(d, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })), "That vote has closed.");
-    ok(s.write(cy, (d) => find(d, "v2").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
-    refused(s.write(ben, (d) => find(d, "v2").set(BALLOT_PREFIX + key("Cy"), { option: "b", name: "Cy" })));
+    refused(s.write(cy, (d) => find(d, "v1").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))), "That vote has closed.");
+    ok(s.write(cy, (d) => find(d, "v2").set(BALLOT_PREFIX + key("Cy"), ballot("a", "Cy"))));
+    refused(s.write(ben, (d) => find(d, "v2").set(BALLOT_PREFIX + key("Cy"), ballot("b", "Cy"))));
     expect(toBase64(Y.encodeStateAsUpdate(doc)).length).toBeGreaterThan(0);
   });
 });
