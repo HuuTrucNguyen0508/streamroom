@@ -109,7 +109,7 @@ export const MAX_BOARD_PENDING_BYTES = 1024 * 1024;
 
 type Action =
   | { kind: "add"; item: BoardItem }
-  | { kind: "text"; id: string; text: string }
+  | { kind: "text"; id: string; text: string; base?: string }
   | { kind: "tick"; id: string; done: boolean; doneBy: string | null }
   | { kind: "remove"; id: string }
   | { kind: "move"; id: string; text: string; before: string | undefined; after: string | undefined }
@@ -195,6 +195,7 @@ export class Board {
   private drafts: BoardDraft[] = [];
   private itemDrafts: BoardDraft[] = [];
   private voteDrafts: VoteDraft[] = [];
+  private ackedItemText = new Map<string, { client: number; clock: number; text: string }>();
   private draftId = 0;
 
   constructor(private readonly options: BoardOptions) {}
@@ -300,6 +301,7 @@ export class Board {
         notes.unobserve(observe);
         doc.off("update", changed);
       }
+      this.checkAckedItemOverwrites(bytes);
     } catch (err) {
       console.warn("board: unreadable update", err);
     }
@@ -365,7 +367,10 @@ export class Board {
     const handled = batch && (settled || uncertainKind !== null) ? batch.count : 0;
     const settledOk = batch && settled?.code === "ok" ? this.queue.slice(0, handled).map((q) => q.action) : [];
     const later = drop ? [] : this.queue.slice(handled);
-    const refused = handled > 0 && settled && settled.code !== "ok" ? this.queue[handled - 1]?.action : undefined;
+    const refusedBatch = handled > 0 && settled && settled.code !== "ok" ? this.queue.slice(0, handled).map((q) => q.action) : [];
+    const refused = refusedBatch.at(-1);
+    const prevAcked = drop ? new Map<string, { client: number; clock: number; text: string }>() : new Map(this.ackedItemText);
+    const prevGeneration = this.generation;
     this.clearTimer();
     this.doc.destroy();
     this.staging.destroy();
@@ -377,11 +382,24 @@ export class Board {
     this.queuedBytes = 0;
     this.batch = null;
     this.retrying = false;
-    let draft = refused?.kind === "notes" ? refused : undefined;
+    this.ackedItemText.clear();
+    let draft: Extract<Action, { kind: "notes" }> | undefined;
     const lostItems = new Map<string, string>();
-    if (refused?.kind === "text" && refused.text.trim().length > 0) lostItems.set(refused.id, refused.text);
+    const overwrittenItems = new Map<string, string>();
     const lostVotes: Extract<Action, { kind: "vote" }>[] = [];
-    if (refused?.kind === "vote") lostVotes.push(refused);
+    for (const action of refusedBatch) {
+      if (action.kind === "notes") draft = action;
+      else if (action.kind === "vote") lostVotes.push(action);
+      else if (action.kind === "add") {
+        if (action.item.text.trim().length > 0) lostItems.set(action.item.id, action.item.text);
+      } else if (action.kind === "text") {
+        if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
+        else lostItems.delete(action.id);
+      } else if (action.kind === "remove") {
+        lostItems.delete(action.id);
+      }
+    }
+    const refusedItemIds = new Set(lostItems.keys());
     let uncertainNotice: string | null = null;
     if (uncertainKind === "notes") {
       const last = inFlight.at(-1);
@@ -393,20 +411,42 @@ export class Board {
         lostVotes.push(vote);
         uncertainNotice = "Couldn't confirm your new vote. Its question and options are restored in the form.";
       }
-    } else if (uncertainKind === "add") {
-      let kept = false;
+    } else if (uncertainKind === "add" || uncertainKind === "text") {
+      const uncertainTexts = new Map<string, string>();
       for (const action of inFlight) {
-        if (action.kind === "add" && !this.hasItem(action.item.id) && action.item.text.trim().length > 0) {
-          lostItems.set(action.item.id, action.item.text);
+        if (action.kind === "add" && !this.hasItem(action.item.id)) {
+          if (action.item.text.trim().length > 0) uncertainTexts.set(action.item.id, action.item.text);
+        } else if (action.kind === "text") {
+          if (action.text.trim().length > 0) uncertainTexts.set(action.id, action.text);
+          else uncertainTexts.delete(action.id);
+        } else if (action.kind === "remove") {
+          uncertainTexts.delete(action.id);
+        }
+      }
+      let kept = false;
+      for (const [id, text] of uncertainTexts) {
+        if (this.itemText(id) !== text) {
+          lostItems.set(id, text);
           kept = true;
         }
       }
-      if (kept) uncertainNotice = "Couldn't confirm your checklist item. Review it in Unshared checklist draft.";
-    } else if (uncertainKind === "text") {
-      const last = [...inFlight].reverse().find((a): a is Extract<Action, { kind: "text" }> => a.kind === "text");
-      if (last && last.text.trim().length > 0 && this.itemText(last.id) !== last.text) {
-        lostItems.set(last.id, last.text);
-        uncertainNotice = "Couldn't confirm your checklist edit. Review it in Unshared checklist draft.";
+      if (kept) {
+        uncertainNotice = uncertainKind === "add"
+          ? "Couldn't confirm your checklist item. Review it in Unshared checklist draft."
+          : "Couldn't confirm your checklist edit. Review it in Unshared checklist draft.";
+      }
+    }
+    const laterTouchedItems = new Set<string>();
+    for (const { action } of later) {
+      if (action.kind === "text" || action.kind === "remove") laterTouchedItems.add(action.id);
+    }
+    for (const [id, acked] of prevAcked) {
+      const current = this.itemText(id);
+      if (current === acked.text) {
+        const item = this.itemTextStruct(id);
+        if (item) this.ackedItemText.set(id, { client: item.id.client, clock: item.id.clock, text: acked.text });
+      } else if (current !== null && snapshot.generation > prevGeneration && this.online && !laterTouchedItems.has(id)) {
+        overwrittenItems.set(id, acked.text);
       }
     }
     const lostMoves: string[] = [];
@@ -414,6 +454,7 @@ export class Board {
     let voteConflicts = 0;
     let singleVoteConflict: { action: VoteAction; why: BoardRefusal } | null = null;
     let itemConflicts = 0;
+    let itemOverwrites = 0;
     for (const { action } of later) {
       const why = this.replay(action);
       if (why === null) continue;
@@ -421,19 +462,30 @@ export class Board {
       if (action.kind === "text" && why === "item_gone") {
         if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
         itemConflicts++;
+      } else if (action.kind === "text" && why === "item_conflict") {
+        if (action.text.trim().length > 0) overwrittenItems.set(action.id, action.text);
+        itemOverwrites++;
       } else if (action.kind === "move" && why === "move_lost") {
         lostMoves.push(this.itemLabel(action.id, action.text));
       } else if (isVoteAction(action)) {
         if (action.kind === "vote") lostVotes.push(action);
         voteConflicts++;
-        singleVoteConflict = voteConflicts === 1 && why !== "notes_conflict" ? { action, why } : null;
+        singleVoteConflict = voteConflicts === 1 && why !== "notes_conflict" && why !== "item_conflict" ? { action, why } : null;
       }
       conflicts++;
     }
     // If the user themselves removed an item later in the same queue, don't keep a draft for it.
-    for (const { action } of later) if (action.kind === "remove") lostItems.delete(action.id);
+    for (const { action } of later) {
+      if (action.kind === "remove") {
+        lostItems.delete(action.id);
+        overwrittenItems.delete(action.id);
+      }
+    }
     if (draft) this.keepDraft(draft);
     for (const text of lostItems.values()) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
+    for (const [id, text] of overwrittenItems) {
+      if (!lostItems.has(id)) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
+    }
     for (const vote of lostVotes) this.keepVoteDraft(vote);
     this.trackPending();
     this.refresh();
@@ -445,7 +497,7 @@ export class Board {
       && ((refused.kind === "remove" && !this.hasItem(refused.id)) || (refused.kind === "unvote" && !this.hasVote(refused.vote)));
     if (refused && settled && settled.code !== "ok" && !redundantRemove) {
       const edit = refused.kind === "notes" ? "your notes edit" : isVoteAction(refused) ? VOTE_EDITS[refused.kind] : "your checklist edit";
-      const extra = refused.kind === "text" && lostItems.has(refused.id) ? " Your text is saved in Unshared checklist draft." : "";
+      const extra = [...refusedItemIds].some((id) => lostItems.has(id)) ? " Your text is saved in Unshared checklist draft." : "";
       const more = conflicts ? " Some later edits conflicted with the shared board." : "";
       this.options.notice(`Couldn't share ${edit}. ${settled.message}${extra}${more}`);
     } else if (uncertainNotice) {
@@ -456,6 +508,8 @@ export class Board {
       this.options.notice(lostItems.size > 0
         ? "That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft."
         : "That checklist item was removed.");
+    } else if ((itemOverwrites > 0 && conflicts === itemOverwrites) || (conflicts === 0 && overwrittenItems.size > 0)) {
+      this.options.notice("A friend edited that item at the same time. Your text is saved in Unshared checklist draft.");
     } else if (conflicts && conflicts === voteConflicts) {
       this.options.notice(singleVoteConflict
         ? singleVoteConflict.why === "ballot_changed"
@@ -468,6 +522,16 @@ export class Board {
     } else if (settledOk.length > 0) {
       this.checkSettledTargets(settledOk);
     }
+  }
+
+  private itemTextStruct(id: string, doc = this.doc): Y.Item | null {
+    for (const map of doc.getArray<unknown>("items")) {
+      if (map instanceof Y.Map && map.get("id") === id) {
+        const item = map._map.get("text");
+        return item && !item.deleted ? item : null;
+      }
+    }
+    return null;
   }
 
   private itemText(id: string, doc = this.doc): string | null {
@@ -556,21 +620,63 @@ export class Board {
     }
   }
 
+  /** Keep authored checklist text as a draft when a concurrent remote update overwrites it after ACK. */
+  private checkAckedItemOverwrites(bytes: Uint8Array): void {
+    if (this.ackedItemText.size === 0) return;
+    const changed: [string, { client: number; clock: number; text: string }, string | null][] = [];
+    for (const [id, acked] of this.ackedItemText) {
+      const current = this.itemText(id);
+      if (current !== acked.text) changed.push([id, acked, current]);
+    }
+    if (changed.length === 0) return;
+    let ds: { clients: Map<number, { clock: number; len: number }[]> } | null = null;
+    try {
+      ds = Y.decodeUpdate(bytes).ds;
+    } catch {
+      return;
+    }
+    const queuedItems = new Set<string>();
+    for (const { action } of this.queue) {
+      if (action.kind === "text" || action.kind === "remove") queuedItems.add(action.id);
+    }
+    const overwritten: string[] = [];
+    for (const [id, acked, current] of changed) {
+      this.ackedItemText.delete(id);
+      if (current === null || queuedItems.has(id)) continue;
+      // A sequential edit deletes our acked Yjs item in its DeleteSet; a concurrent LWW overwrite does not.
+      const ranges = ds.clients.get(acked.client);
+      const sequential = ranges?.some((r) => acked.clock >= r.clock && acked.clock < r.clock + r.len) ?? false;
+      if (!sequential && acked.text.trim().length > 0) overwritten.push(acked.text);
+    }
+    if (overwritten.length > 0) {
+      for (const text of overwritten) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
+      this.options.notice("A friend edited that item at the same time. Your text is saved in Unshared checklist draft.");
+    }
+  }
+
   /** Report edits whose target vanished or changed concurrently right before an `ok` reply arrived. */
   private checkSettledTargets(actions: Action[]): void {
     const selfRemovedItems = new Set<string>();
+    const queuedTexts = new Set<string>();
     for (const a of actions) if (a.kind === "remove") selfRemovedItems.add(a.id);
-    for (const { action } of this.queue) if (action.kind === "remove") selfRemovedItems.add(action.id);
+    for (const { action } of this.queue) {
+      if (action.kind === "remove") selfRemovedItems.add(action.id);
+      else if (action.kind === "text") queuedTexts.add(action.id);
+    }
     const queuedBallots = new Set<string>();
     for (const { action } of this.queue) if (action.kind === "ballot" && action.option !== null) queuedBallots.add(action.vote);
+    const settledTexts = new Map<string, string>();
     const lostItems = new Map<string, string>();
+    const overwrittenItems = new Map<string, string>();
     const lostMoves: string[] = [];
     let lostBallot = false;
     let ballotChanged = false;
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i]!;
-      if (action.kind === "text" && !selfRemovedItems.has(action.id) && !this.hasItem(action.id)) {
-        if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
+      if (action.kind === "text" && !selfRemovedItems.has(action.id)) {
+        settledTexts.set(action.id, action.text);
+      } else if (action.kind === "remove") {
+        settledTexts.delete(action.id);
       } else if (action.kind === "move" && this.hasItem(action.id)) {
         const hasBefore = action.before !== undefined && this.hasItem(action.before);
         const hasAfter = action.after !== undefined && this.hasItem(action.after);
@@ -587,9 +693,24 @@ export class Board {
         }
       }
     }
+    for (const [id, text] of settledTexts) {
+      if (queuedTexts.has(id)) continue;
+      const current = this.itemText(id);
+      if (current === null) {
+        if (text.trim().length > 0) lostItems.set(id, text);
+      } else if (current !== text) {
+        if (text.trim().length > 0) overwrittenItems.set(id, text);
+      } else if (text.trim().length > 0) {
+        const item = this.itemTextStruct(id);
+        if (item) this.ackedItemText.set(id, { client: item.id.client, clock: item.id.clock, text });
+      }
+    }
     if (lostItems.size > 0) {
       for (const text of lostItems.values()) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
       this.options.notice("That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft.");
+    } else if (overwrittenItems.size > 0) {
+      for (const text of overwrittenItems.values()) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
+      this.options.notice("A friend edited that item at the same time. Your text is saved in Unshared checklist draft.");
     } else if (lostMoves.length > 0) {
       this.options.notice(moveLostNotice(lostMoves[0]!));
     } else if (ballotChanged) {
@@ -738,7 +859,9 @@ export class Board {
   setItemText(id: string, raw: string): BoardRefusal | null {
     const text = oneLine(raw);
     if (text.length > MAX_ITEM_TEXT) return "item_too_long";
-    return this.edit({ kind: "text", id, text });
+    this.ackedItemText.delete(id);
+    const base = this.itemText(id) ?? undefined;
+    return this.edit({ kind: "text", id, text, base });
   }
 
   setDone(id: string, done: boolean): BoardRefusal | null {
@@ -746,6 +869,7 @@ export class Board {
   }
 
   remove(id: string): BoardRefusal | null {
+    this.ackedItemText.delete(id);
     return this.edit({ kind: "remove", id });
   }
 
@@ -828,7 +952,13 @@ export class Board {
     return null;
   }
 
-  private replay(action: Action): BoardRefusal | "notes_conflict" | null {
+  private replay(action: Action): BoardRefusal | "notes_conflict" | "item_conflict" | null {
+    if (action.kind === "text") {
+      const current = this.itemText(action.id, this.staging);
+      if (current === null) return "item_gone";
+      if (action.base !== undefined && current !== action.base && current !== action.text) return "item_conflict";
+      return this.record(action);
+    }
     if (action.kind !== "notes") return this.record(action);
     const base = this.staging.getText("notes").toString();
     const splice = rebaseSplice(action.base, base, action.splice);

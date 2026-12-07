@@ -833,6 +833,79 @@ describe("Board sync", () => {
     expect(bo.notices).toEqual(["Couldn't share your checklist edit. That checklist item was removed. Your text is saved in Unshared checklist draft."]);
   });
 
+  it("keeps authored checklist text when a refused batch also ticks or moves the same row", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.addItem("Bring snacks");
+    ada.board.addItem("Bring drinks");
+    settle();
+    const [snacks, drinks] = ada.board.content.items;
+
+    // Bo renames snacks twice and ticks it in one batch while Ada removes snacks.
+    bo.heldUpdates = [];
+    bo.board.setItemText(snacks!.id, "Bring salsa");
+    bo.board.setItemText(snacks!.id, "Bring chips and salsa");
+    bo.board.setDone(snacks!.id, true);
+    settle();
+    ada.board.remove(snacks!.id);
+    settle();
+    const held = bo.heldUpdates;
+    bo.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(bo, u);
+    settle();
+
+    expect(bo.board.content.items).toEqual([drinks!]);
+    expect(bo.board.refusedItems.map((d) => d.text)).toEqual(["Bring chips and salsa"]);
+    expect(bo.notices).toEqual(["Couldn't share your checklist edit. That checklist item was removed. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it.each(["before-ack", "after-ack"] as const)("keeps the losing author's checklist text as a draft on concurrent rename (%s)", (when) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    // Deterministic staging clientID ordering so "before-ack" makes Bo lose at ACK and "after-ack" makes Ada lose after her ACK.
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = when === "before-ack" ? 200_000 : 100_000;
+    stagingOf(bo.board).clientID = when === "before-ack" ? 100_000 : 200_000;
+    ada.board.addItem("Bring snacks");
+    settle();
+    const snacks = ada.board.content.items[0]!;
+
+    // Ada's rename reaches the server and is ACKed before Bo's concurrent rename is released.
+    bo.heldUpdates = [];
+    ada.board.setItemText(snacks.id, "Ada's crisps");
+    bo.board.setItemText(snacks.id, "Bo's nachos");
+    settle();
+    expect(ada.board.unsent).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Ada's crisps");
+    const held = bo.heldUpdates;
+    bo.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(bo, u);
+    settle();
+
+    const expectedWinner = when === "before-ack" ? "Ada's crisps" : "Bo's nachos";
+    const loser = when === "before-ack" ? bo : ada;
+    const winnerTab = when === "before-ack" ? ada : bo;
+    const lostText = when === "before-ack" ? "Bo's nachos" : "Ada's crisps";
+    expect(ada.board.content.items[0]!.text).toBe(expectedWinner);
+    expect(bo.board.content.items[0]!.text).toBe(expectedWinner);
+    expect(loser.board.refusedItems.map((d) => d.text)).toEqual([lostText]);
+    expect(loser.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+    expect(winnerTab.board.refusedItems).toEqual([]);
+
+    // Sequential rename after seeing the settled text must not create a spurious draft.
+    loser.board.dismissRefusedItem(loser.board.refusedItems[0]!.id);
+    loser.notices.length = 0;
+    winnerTab.notices.length = 0;
+    loser.board.setItemText(snacks.id, "Everyone's popcorn");
+    settle();
+    expect(ada.board.content.items[0]!.text).toBe("Everyone's popcorn");
+    expect(bo.board.content.items[0]!.text).toBe("Everyone's popcorn");
+    expect(winnerTab.board.refusedItems).toEqual([]);
+    expect(loser.board.refusedItems).toEqual([]);
+  });
+
   it.each([false, true])("gives a notice when a queued move loses both anchors (compacted: %s)", (compact) => {
     const r = room();
     const ada = r.arrive("Ada");
