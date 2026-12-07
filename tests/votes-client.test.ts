@@ -1,0 +1,395 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Rooms, type Effect } from "../src/server/rooms.ts";
+import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS } from "../src/shared/board.ts";
+import type { BoardReply, BoardUpdate, MemberState, RoomId, ServerMessage } from "../src/shared/protocol.ts";
+import { MAX_VOTES, MAX_VOTE_OPTION, MAX_VOTE_QUESTION, voterKey } from "../src/shared/votes.ts";
+import { BOARD_FLUSH_MS, Board, boardMarkdown, leaders, type BoardVote } from "../src/web/rtc/board.ts";
+
+const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
+const state: MemberState = { muted: false, hasMic: true, share: null };
+const secretOf = (who: string) => `${who}${"_".repeat(22)}`.slice(0, 22);
+
+interface Person {
+  name: string;
+  secret: string;
+  conn: string;
+  id: string;
+  board: Board;
+  notices: string[];
+  remoteChanges: number;
+  held: BoardUpdate[] | null;
+}
+
+/** Friends with real Boards, talking to a real Rooms server. Each browser has its own voter secret. */
+function room() {
+  const rooms = new Rooms({ maxMembers: 10 });
+  const people: Person[] = [];
+  const errors: ServerMessage[] = [];
+  let conns = 0;
+
+  const deliver = (effects: Effect[]) => {
+    for (const e of effects) {
+      if (e.kind !== "send") continue;
+      const to = people.find((p) => p.conn === e.to);
+      if (e.msg.t === "board") to?.board.receive(e.msg.update);
+      if (e.msg.t === "board-snapshot") to?.board.receiveSnapshot(e.msg);
+      if (e.msg.t === "board-reply") {
+        if (e.msg.code !== "ok" && e.msg.code !== "board_stale") errors.push(e.msg);
+        to?.board.reply(e.msg as BoardReply);
+      }
+    }
+  };
+
+  const join = (p: Person) => {
+    p.conn = `c${++conns}`;
+    const r = rooms.join(p.conn, ROOM, p.name, state, null, false, p.board.writerId, p.secret);
+    const joined = r.effects.find((e) => e.kind === "send" && e.to === p.conn && e.msg.t === "joined");
+    if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
+    p.id = joined.msg.you;
+    deliver(r.effects.filter((e) => e !== joined));
+    p.board.joined(joined.msg.boardEpoch, { board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled });
+  };
+
+  return {
+    rooms,
+    errors,
+    /** `browser` names whose voter secret this tab shares: two tabs in one browser share one. */
+    arrive(name: string, browser = name): Person {
+      const p: Person = {
+        name, secret: secretOf(browser), conn: "", id: "", notices: [], remoteChanges: 0, held: null,
+        board: new Board({
+          send: (update) => {
+            if (p.held) p.held.push(update);
+            else deliver(rooms.board(p.conn, update));
+          },
+          changed: (remote) => { if (remote) p.remoteChanges++; },
+          notice: (message) => { p.notices.push(message); },
+          name: () => p.name,
+          voter: () => voterKey(ROOM, p.secret),
+          host: () => rooms.info(ROOM)?.hostId === p.id,
+        }),
+      };
+      people.push(p);
+      join(p);
+      return p;
+    },
+    drop(p: Person) {
+      p.board.offline();
+      deliver(rooms.leave(p.conn));
+    },
+    rejoin: join,
+    /** Hold this tab's outgoing updates, to send them later all at once. */
+    hold(p: Person) { p.held = []; },
+    release(p: Person) {
+      const held = p.held ?? [];
+      p.held = null;
+      for (const update of held) deliver(rooms.board(p.conn, update));
+    },
+  };
+}
+
+const settle = () => vi.advanceTimersByTime(BOARD_FLUSH_MS * 3);
+const only = (b: Board) => b.content.votes[0]!;
+const tally = (vote: BoardVote) => Object.fromEntries(vote.options.map((o) => [o.text, o.voters]));
+const option = (vote: BoardVote, text: string) => vote.options.find((o) => o.text === text)!.id;
+
+beforeEach(() => { vi.useFakeTimers(); });
+afterEach(() => { vi.useRealTimers(); });
+
+/** Ada (the host), Ben and Cy, with Ben's "Pizza or tacos?" on the board. */
+function pizzaVote() {
+  const r = room();
+  const ada = r.arrive("Ada");
+  const ben = r.arrive("Ben");
+  const cy = r.arrive("Cy");
+  expect(ben.board.startVote("Pizza or tacos?", ["Pizza", "Tacos", " "])).toBeNull();
+  settle();
+  const vote = only(ada.board);
+  return { r, ada, ben, cy, vote, pizza: option(vote, "Pizza"), tacos: option(vote, "Tacos") };
+}
+
+describe("starting a vote", () => {
+  it("shows a friend's vote with its question, options and who started it", () => {
+    const { ada, ben, vote } = pizzaVote();
+    expect(vote).toMatchObject({ question: "Pizza or tacos?", by: "Ben", mine: false, closed: false, closedBy: null, choice: null, total: 0 });
+    expect(vote.options.map((o) => o.text)).toEqual(["Pizza", "Tacos"]);
+    expect(only(ben.board).mine).toBe(true);
+    expect(ada.remoteChanges).toBeGreaterThan(0);
+  });
+
+  it("refuses a vote without a question, with too few, too many or repeated options, or too long", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    expect(ada.board.startVote(" ", ["a", "b"])).toBe("no_question");
+    expect(ada.board.startVote("Q?", ["a", " "])).toBe("vote_options");
+    expect(ada.board.startVote("Q?", ["a", "b", "c", "d", "e", "f", "g"])).toBe("vote_options");
+    expect(ada.board.startVote("Q?", ["Pizza", "pizza"])).toBe("vote_options");
+    expect(ada.board.startVote("q".repeat(MAX_VOTE_QUESTION + 1), ["a", "b"])).toBe("vote_too_long");
+    expect(ada.board.startVote("Q?", ["o".repeat(MAX_VOTE_OPTION + 1), "b"])).toBe("vote_too_long");
+    expect(ada.board.startVote("Line\none?", ["a\tb", "c"])).toBeNull();
+    expect(only(ada.board).question).toBe("Line one?");
+  });
+
+  it(`holds ${MAX_VOTES} votes, and the server refuses one more started at the same moment`, () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const ben = r.arrive("Ben");
+    for (let i = 0; i < MAX_VOTES - 1; i++) ada.board.startVote(`Q${i}?`, ["yes", "no"]);
+    settle();
+    expect(ben.board.content.votes).toHaveLength(MAX_VOTES - 1);
+    r.hold(ben);
+    expect(ada.board.startVote("Ada's tenth?", ["yes", "no"])).toBeNull();
+    expect(ben.board.startVote("Ben's tenth?", ["yes", "no"])).toBeNull();
+    settle();
+    expect(ada.board.startVote("Eleventh?", ["yes", "no"])).toBe("too_many_votes");
+    r.release(ben);
+    settle();
+    expect(ben.notices).toEqual([`Couldn't share your new vote. The board holds up to ${MAX_VOTES} votes.`]);
+    for (const p of [ada, ben]) {
+      expect(p.board.content.votes).toHaveLength(MAX_VOTES);
+      expect(p.board.content.votes[0]!.question).toBe("Ada's tenth?");
+    }
+  });
+});
+
+describe("voting", () => {
+  it("counts two friends voting at the same moment", () => {
+    const { r, ada, ben, cy, pizza, tacos } = pizzaVote();
+    r.hold(ben);
+    r.hold(cy);
+    ben.board.castVote(only(ben.board).id, pizza);
+    cy.board.castVote(only(cy.board).id, tacos);
+    settle();
+    r.release(cy);
+    r.release(ben);
+    settle();
+    for (const p of [ada, ben, cy]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: ["Ben"], Tacos: ["Cy"] });
+      expect(only(p.board).total).toBe(2);
+    }
+    expect(only(ben.board).choice).toBe(pizza);
+    expect(only(ada.board).choice).toBeNull();
+    expect(r.errors).toEqual([]);
+  });
+
+  it("changes a vote, and takes it back", () => {
+    const { ada, cy, vote, pizza, tacos } = pizzaVote();
+    cy.board.castVote(vote.id, pizza);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: ["Cy"], Tacos: [] });
+    cy.board.castVote(vote.id, tacos);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: ["Cy"] });
+    expect(only(cy.board).choice).toBe(tacos);
+    cy.board.castVote(vote.id, null);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: [] });
+    expect(only(cy.board)).toMatchObject({ choice: null, total: 0 });
+  });
+
+  it("gives two tabs of one browser one ballot, even when they vote at the same moment", () => {
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+    r.hold(tab1);
+    r.hold(tab2);
+    tab1.board.castVote(vote.id, pizza);
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+    r.release(tab1);
+    r.release(tab2);
+    settle();
+    const seen = [ada, tab1, tab2].map((p) => only(p.board));
+    for (const v of seen) expect(v.total).toBe(1);
+    expect(new Set(seen.map((v) => JSON.stringify(tally(v)))).size).toBe(1);
+    // Both tabs agree on the one choice, and either can change it.
+    expect(only(tab1.board).choice).toBe(only(tab2.board).choice);
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+    expect(only(tab2.board).choice).toBe(pizza);
+    tab2.board.castVote(vote.id, null);
+    settle();
+    expect(only(tab1.board)).toMatchObject({ choice: null, total: 0 });
+    expect(r.errors).toEqual([]);
+  });
+
+  it("replays a vote made offline onto the board as it is when the voter is back", () => {
+    const { r, ada, ben, cy, vote, pizza, tacos } = pizzaVote();
+    r.drop(cy);
+    cy.board.castVote(vote.id, tacos);
+    cy.board.castVote(vote.id, pizza);
+    ada.board.castVote(vote.id, pizza);
+    ben.board.castVote(vote.id, tacos);
+    // Ben also starts another vote; it compacts nothing, but it's news Cy missed.
+    ben.board.startVote("Which game next?", ["Chess", "Go"]);
+    settle();
+    expect(cy.board.unsent).toBe(true);
+    r.rejoin(cy);
+    settle();
+    for (const p of [ada, ben, cy]) {
+      const v = p.board.content.votes.find((x) => x.id === vote.id)!;
+      expect(tally(v)).toEqual({ Pizza: ["Ada", "Cy"], Tacos: ["Ben"] });
+    }
+    expect(cy.board.unsent).toBe(false);
+    expect(cy.notices).toEqual([]);
+  });
+
+  it("replays offline votes after the server compacted the board", () => {
+    const { r, ada, ben, cy, vote, pizza } = pizzaVote();
+    r.drop(cy);
+    cy.board.castVote(vote.id, pizza);
+    ada.board.castVote(vote.id, pizza);
+    // Enough moves in one gap that the server compacts, which gives the board a new generation.
+    for (const t of ["one", "two"]) ada.board.addItem(t);
+    settle();
+    const id = ada.board.content.items[1]!.id;
+    for (let i = 0; i < BOARD_COMPACT_POSITION * 2 && ada.board.content.items.length; i++) {
+      ada.board.move(id, i % 2 === 0 ? -1 : 1);
+      settle();
+    }
+    expect(ben.board.content.items).toHaveLength(2);
+    r.rejoin(cy);
+    settle();
+    for (const p of [ada, ben, cy]) expect(tally(only(p.board))).toEqual({ Pizza: ["Ada", "Cy"], Tacos: [] });
+    expect(cy.notices).toEqual([]);
+  });
+
+  it("refuses an offline vote on a vote that closed meanwhile, and says so", () => {
+    const { r, ada, ben, cy, vote, tacos } = pizzaVote();
+    r.drop(cy);
+    cy.board.castVote(vote.id, tacos);
+    ben.board.closeVote(vote.id);
+    settle();
+    r.rejoin(cy);
+    settle();
+    for (const p of [ada, ben, cy]) expect(only(p.board)).toMatchObject({ closed: true, closedBy: "Ben", total: 0 });
+    expect(cy.notices).toEqual(["Couldn't share your vote. That vote has closed."]);
+  });
+
+  it("refuses a vote that reaches the server after the vote closed, and keeps the voter's other edits", () => {
+    const { r, ada, ben, cy, vote, tacos } = pizzaVote();
+    cy.board.addItem("Bring snacks");
+    settle();
+    r.hold(cy);
+    cy.board.castVote(vote.id, tacos);
+    cy.board.setDone(cy.board.content.items[0]!.id, true);
+    settle();
+    ben.board.closeVote(vote.id);
+    settle();
+    r.release(cy);
+    settle();
+    for (const p of [ada, ben, cy]) {
+      expect(only(p.board)).toMatchObject({ closed: true, total: 0 });
+      expect(p.board.content.items[0]!.done).toBe(true);
+    }
+    expect(cy.notices).toEqual(["Couldn't share your vote. That vote has closed."]);
+  });
+});
+
+describe("closing and removing", () => {
+  it("lets the starter or the host close a vote, and nobody vote on it afterwards", () => {
+    const { ada, ben, cy, vote, pizza } = pizzaVote();
+    cy.board.castVote(vote.id, pizza);
+    settle();
+    expect(cy.board.closeVote(vote.id)).toBe("not_yours");
+    expect(ben.board.closeVote(vote.id)).toBeNull();
+    settle();
+    for (const p of [ada, ben, cy]) expect(only(p.board)).toMatchObject({ closed: true, closedBy: "Ben", total: 1, choice: p === cy ? pizza : null });
+    expect(ada.board.castVote(vote.id, pizza)).toBe("vote_closed");
+    expect(cy.board.castVote(vote.id, null)).toBe("vote_closed");
+    // The host closes anyone's.
+    ben.board.startVote("Which game next?", ["Chess", "Go"]);
+    settle();
+    expect(ada.board.closeVote(ada.board.content.votes[0]!.id)).toBeNull();
+    settle();
+    expect(ben.board.content.votes[0]).toMatchObject({ closed: true, closedBy: "Ada" });
+  });
+
+  it("lets anyone remove a closed vote, and only the starter or the host remove an open one", () => {
+    const { ada, ben, cy, vote } = pizzaVote();
+    expect(cy.board.removeVote(vote.id)).toBe("not_yours");
+    expect(cy.board.content.votes).toHaveLength(1);
+    ben.board.closeVote(vote.id);
+    settle();
+    expect(cy.board.removeVote(vote.id)).toBeNull();
+    settle();
+    for (const p of [ada, ben, cy]) expect(p.board.content.votes).toEqual([]);
+    cy.board.startVote("Which game next?", ["Chess", "Go"]);
+    settle();
+    expect(ada.board.removeVote(ada.board.content.votes[0]!.id)).toBeNull();
+    settle();
+    expect(cy.board.content.votes).toEqual([]);
+  });
+
+  it("refuses a vote on a vote that was removed", () => {
+    const { r, ada, ben, cy, vote, pizza } = pizzaVote();
+    r.drop(cy);
+    ben.board.removeVote(vote.id);
+    settle();
+    cy.board.castVote(vote.id, pizza);
+    r.rejoin(cy);
+    settle();
+    expect(cy.board.content.votes).toEqual([]);
+    expect(cy.board.castVote(vote.id, pizza)).toBe("vote_gone");
+    void ada;
+  });
+});
+
+describe("votes in the export", () => {
+  it("lists each vote with its counts, voters and result, escaped like checklist items", () => {
+    const { ada, ben, cy, vote, pizza, tacos } = pizzaVote();
+    ada.board.castVote(vote.id, pizza);
+    cy.board.castVote(vote.id, pizza);
+    ben.board.castVote(vote.id, tacos);
+    settle();
+    ben.board.closeVote(vote.id);
+    cy.board.startVote("Best *game* <ever>? see www.example.com", ["Go [9x9]", "Chess_960"]);
+    settle();
+    const md = boardMarkdown("Board", { ...ada.board.content, items: [{ id: "1", text: "Book", done: false, doneBy: null, by: "Ada" }] });
+    expect(md).toBe([
+      "# Board",
+      "",
+      "- [ ] Book",
+      "",
+      "## Votes",
+      "",
+      "### ` Best *game* <ever>? see www.example.com `",
+      "",
+      "Open. Started by Cy.",
+      "",
+      "- Go \\[9x9\\]: 0 votes",
+      "- Chess\\_960: 0 votes",
+      "",
+      "### Pizza or tacos?",
+      "",
+      "Closed by Ben. Started by Ben.",
+      "",
+      "- Pizza: 2 votes (Ada, Cy)",
+      "- Tacos: 1 vote (Ben)",
+      "",
+      "Result: Pizza.",
+      "",
+      "## Notes",
+      "",
+    ].join("\n"));
+  });
+
+  it("reports a tie, and no result when nobody voted", () => {
+    const vote: BoardVote = {
+      id: "v", question: "Q?", by: "Ada", mine: false, closed: true, closedBy: "Ada", choice: null, total: 2,
+      options: [{ id: "a", text: "A", voters: ["Ben"] }, { id: "b", text: "B", voters: ["Cy"] }],
+    };
+    expect(leaders(vote).map((o) => o.text)).toEqual(["A", "B"]);
+    expect(boardMarkdown("T", { items: [], notes: "", votes: [vote] })).toContain("Tie: A, B.");
+    const none = { ...vote, total: 0, options: vote.options.map((o) => ({ ...o, voters: [] })) };
+    expect(leaders(none)).toEqual([]);
+    expect(boardMarkdown("T", { items: [], notes: "", votes: [none] })).toContain("Result: no votes.");
+  });
+
+  it("leaves the export as it was on a board without votes", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    expect(boardMarkdown("T", ada.board.content)).toBe("# T\n\n## Notes\n");
+    expect(MAX_BOARD_ITEMS).toBeGreaterThan(0);
+  });
+});
