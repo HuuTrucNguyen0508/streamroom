@@ -1,6 +1,7 @@
+import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_WRITERS } from "../src/shared/board.ts";
+import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_WRITERS, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 import { MAX_VOTES, MAX_VOTE_OPTION, MAX_VOTE_QUESTION, voterKey } from "../src/shared/votes.ts";
 import { BOARD_FLUSH_MS, Board, boardMarkdown, leaders, type BoardVote } from "../src/web/rtc/board.ts";
@@ -641,10 +642,18 @@ describe("voting", () => {
     expect(reloaded.notices).toEqual([]);
   });
 
-  it.each([true, false])("keeps another tab's newer ballot when a take-back behind a dropped cast retargets (had prior ballot: %s)", (hadPrior) => {
+  it.each([
+    [true, "tab1-higher"],
+    [true, "tab2-higher"],
+    [false, "tab1-higher"],
+    [false, "tab2-higher"],
+  ] as const)("keeps another tab's newer ballot when a take-back behind a dropped cast retargets (had prior ballot: %s, order: %s)", (hadPrior, order) => {
     const { r, ada, vote, pizza, tacos } = pizzaVote();
     const tab1 = r.arrive("Dee", "dee");
     const tab2 = r.arrive("Dee", "dee");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(tab1.board).clientID = order === "tab1-higher" ? 200_000 : 100_000;
+    stagingOf(tab2.board).clientID = order === "tab1-higher" ? 100_000 : 200_000;
 
     if (hadPrior) {
       tab1.board.castVote(vote.id, tacos);
@@ -677,6 +686,59 @@ describe("voting", () => {
       expect(tally(only(p.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
     }
     expect(tab1.notices).toEqual(["Your vote wasn't taken back because another tab changed it."]);
+  });
+
+  it.each([false, true])("does not resurrect a withdrawn ballot when an older receipt exists (compacted: %s)", (compact) => {
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+
+    // Tab1 acks an unrelated checklist edit so the server holds a seq 1 receipt for Tab1.
+    expect(tab1.board.addItem("Bring napkins")).toBeNull();
+    settle();
+    expect(tab1.board.unsent).toBe(false);
+
+    // Tab1 casts Pizza (seq 2), but the update is lost before reaching the server.
+    r.hold(tab1);
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+    expect(tab1.held).toHaveLength(1);
+    r.drop(tab1);
+    tab1.held = null;
+
+    // While Tab1 is away, Tab2 casts Tacos and withdraws it, leaving no ballot for Dee.
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+    tab2.board.castVote(vote.id, null);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: [] });
+
+    if (compact) {
+      const seed = new Y.Doc();
+      const compactRow = new Y.Map<unknown>();
+      for (const [k, v] of Object.entries({
+        id: "c-old-receipt", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+      })) compactRow.set(k, v);
+      seed.getArray("items").push([compactRow]);
+      const seeder = r.arrive("Seed");
+      const compacted = r.rooms.board(seeder.conn, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+      seed.destroy();
+      for (const e of compacted) {
+        if (e.kind === "send" && e.msg.t === "board-snapshot") {
+          for (const p of [ada, tab2]) if (p.conn === e.to) p.board.receiveSnapshot(e.msg);
+        }
+      }
+    }
+
+    // Tab1 reconnects: the stale seq 1 receipt must not confirm seq 2 or resurrect Pizza.
+    r.rejoin(tab1);
+    settle();
+    for (const p of [ada, tab1, tab2]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: [], Tacos: [] });
+    }
+    expect(only(tab1.board).choice).toBeNull();
+    expect(tab1.board.uncertainVotes).toEqual([vote.id]);
+    expect(tab1.notices).toEqual(["Your vote may not have counted. Vote again."]);
   });
 
   it("refuses an offline vote on a vote that closed meanwhile, and says so", () => {

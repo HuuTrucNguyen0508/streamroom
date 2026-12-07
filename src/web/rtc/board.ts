@@ -279,14 +279,17 @@ export class Board {
     this.online = true;
     const first = this.epoch === null;
     const reset = epoch !== this.epoch;
+    const settled = this.settledFor(this.batch, snapshot.settled);
+    const hasUncertainBallot = this.batch !== null && !settled
+      && this.queue.slice(0, this.batch.count).some((q) => q.action.kind === "ballot" && q.action.option !== null);
     if (reset) {
       const lostEdits = !first && this.queue.length > 0;
       this.epoch = epoch;
       this.rebase(snapshot, !first, true);
       if (lostEdits) this.options.notice("The room restarted before your board changes were shared.");
     } else if (snapshot.generation !== this.generation
-      || (this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.code !== "ok")
-      || (this.batch !== null && snapshot.settled === null && this.queue.slice(0, this.batch.count).some((q) => q.action.kind === "ballot" && q.action.option !== null))
+      || (settled !== null && settled.code !== "ok")
+      || hasUncertainBallot
       || (this.queue.length > 0 && this.needsTargetRebase(snapshot))) {
       this.rebase(snapshot);
     } else {
@@ -371,10 +374,10 @@ export class Board {
     const before = this.snapshot;
     const batch = drop ? null : this.batch;
     const receipt = snapshot.settled;
-    const settled = receipt?.seq === batch?.message.seq && receipt?.generation === batch?.message.generation ? receipt : null;
+    const settled = this.settledFor(batch, receipt);
     const batchActions = batch ? this.queue.slice(0, batch.count).map((q) => q.action) : [];
-    const hasUncertainBallot = batch !== null && !receipt && batchActions.some((a) => a.kind === "ballot" && a.option !== null);
-    const inFlight = batch && !receipt && (snapshot.generation > batch.message.generation || hasUncertainBallot)
+    const hasUncertainBallot = batch !== null && !settled && batchActions.some((a) => a.kind === "ballot" && a.option !== null);
+    const inFlight = batch && ((!receipt && snapshot.generation > batch.message.generation) || hasUncertainBallot)
       ? batchActions
       : [];
     const uncertainKind = inFlight.length > 0
@@ -604,6 +607,12 @@ export class Board {
     if (settledOk.length > 0) this.checkSettledTargets(settledOk, false);
   }
 
+  private settledFor(batch: { count: number; message: BoardUpdate } | null, settled: BoardSnapshot["settled"]): BoardSnapshot["settled"] {
+    return batch && settled && settled.seq === batch.message.seq && settled.generation === batch.message.generation
+      ? settled
+      : null;
+  }
+
   private itemTextState(id: string, doc = this.doc): { text: string; tv: string | null; tvBase: string[] } | null {
     for (const map of doc.getArray<unknown>("items")) {
       if (map instanceof Y.Map && map.get("id") === id) {
@@ -702,8 +711,8 @@ export class Board {
           });
         }
       }
-      const skip = this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.generation === this.batch.message.generation && snapshot.settled.code === "ok"
-        ? this.batch.count
+      const skip = this.settledFor(this.batch, snapshot.settled)?.code === "ok"
+        ? this.batch!.count
         : 0;
       for (const { action } of this.queue.slice(skip)) {
         if (action.kind === "add") {
