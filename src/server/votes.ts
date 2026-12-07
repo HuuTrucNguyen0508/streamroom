@@ -7,6 +7,7 @@ import { MAX_NAME_LENGTH, type BoardRejection } from "../shared/protocol.ts";
 import {
   BALLOT_PREFIX,
   MAX_OPTION_ID,
+  MAX_USED_VOTE_IDS,
   MAX_VOTES,
   MAX_VOTE_BALLOTS,
   MAX_VOTE_ID,
@@ -132,7 +133,12 @@ function readOptions(value: unknown): VoteOptionSpec[] | null {
  * - only the starter or the host closes a vote, and a closed vote stays closed;
  * - only the starter or the host removes an open vote. Anyone removes a closed one.
  */
-export function voteChangeProblem(before: PollRecord[], after: PollRecord[], author: VoteAuthor): BoardRejection | null {
+export function voteChangeProblem(
+  before: PollRecord[],
+  after: PollRecord[],
+  author: VoteAuthor,
+  usedIds?: ReadonlySet<string>,
+): BoardRejection | null {
   const was = new Map(before.map((poll) => [poll.id, poll]));
   const now = new Map(after.map((poll) => [poll.id, poll]));
   const runs = (poll: PollRecord) => author.host || (author.key !== null && author.key === poll.creator);
@@ -143,11 +149,14 @@ export function voteChangeProblem(before: PollRecord[], after: PollRecord[], aut
     if (!old.closed && !runs(old)) return NOT_YOURS_REMOVE;
   }
 
+  let added = 0;
   for (const poll of after) {
     const old = was.get(poll.id);
     if (old?.ref !== poll.ref) {
+      if (usedIds?.has(poll.id)) return INVALID;
       if (author.key === null || poll.creator !== author.key || poll.by !== author.name || poll.closed) return INVALID;
       for (const [voter, ballot] of poll.ballots) if (voter !== author.key || ballot.name !== author.name) return INVALID;
+      added++;
       continue;
     }
     if (poll.question !== old.question || poll.creator !== old.creator || poll.by !== old.by
@@ -165,6 +174,9 @@ export function voteChangeProblem(before: PollRecord[], after: PollRecord[], aut
       if (old.closed) return CLOSED;
       if (voter !== author.key || (b && b.name !== author.name)) return INVALID;
     }
+  }
+  if (usedIds && usedIds.size + added > MAX_USED_VOTE_IDS) {
+    return { code: "board_full", message: "This room has reached its vote history limit." };
   }
   return null;
 }

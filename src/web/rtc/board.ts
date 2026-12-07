@@ -112,9 +112,9 @@ type Action =
   | { kind: "move"; id: string; before: string | undefined; after: string | undefined }
   | { kind: "notes"; base: string; splice: TextSplice }
   | { kind: "vote"; id: string; question: string; options: VoteOptionSpec[] }
-  | { kind: "ballot"; vote: string; option: string | null }
-  | { kind: "close"; vote: string }
-  | { kind: "unvote"; vote: string };
+  | { kind: "ballot"; vote: string; option: string | null; identity?: string }
+  | { kind: "close"; vote: string; identity?: string }
+  | { kind: "unvote"; vote: string; identity?: string };
 
 type VoteAction = Extract<Action, { kind: "vote" | "ballot" | "close" | "unvote" }>;
 
@@ -504,15 +504,22 @@ export class Board {
 
   /** Pick an option, or null to take your vote back. */
   castVote(vote: string, option: string | null): BoardRefusal | null {
-    return this.edit({ kind: "ballot", vote, option });
+    return this.edit({ kind: "ballot", vote, option, identity: this.voteIdentityOf(vote) });
   }
 
   closeVote(vote: string): BoardRefusal | null {
-    return this.edit({ kind: "close", vote });
+    return this.edit({ kind: "close", vote, identity: this.voteIdentityOf(vote) });
   }
 
   removeVote(vote: string): BoardRefusal | null {
-    return this.edit({ kind: "unvote", vote });
+    return this.edit({ kind: "unvote", vote, identity: this.voteIdentityOf(vote) });
+  }
+
+  private voteIdentityOf(id: string): string | undefined {
+    for (const map of this.staging.getArray<unknown>("votes")) {
+      if (map instanceof Y.Map && map.get("id") === id) return voteIdentity(map);
+    }
+    return undefined;
   }
 
   /** Takes the textarea's whole new value and applies just what changed. */
@@ -637,12 +644,12 @@ export class Board {
       return null;
     }
     if (action.kind === "unvote") {
-      if (!map) return null;
+      if (!map || (action.identity !== undefined && voteIdentity(map) !== action.identity)) return null;
       if (map.get("closed") !== true && !runs()) return "not_yours";
       votes.delete(index, 1);
       return null;
     }
-    if (!map) return "vote_gone";
+    if (!map || (action.identity !== undefined && voteIdentity(map) !== action.identity)) return "vote_gone";
     if (action.kind === "close") {
       if (map.get("closed") === true) return null;
       if (!runs()) return "not_yours";
@@ -737,6 +744,10 @@ function markdownText(text: string): string {
     return `${fence} ${plain} ${fence}`;
   }
   return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
+}
+
+function voteIdentity(map: Y.Map<unknown>): string {
+  return JSON.stringify([map.get("id"), map.get("creator"), map.get("question"), map.get("options")]);
 }
 
 function readVote(map: Y.Map<unknown>, me: string | null): BoardVote | null {

@@ -246,6 +246,19 @@ describe("vote authorship on the server", () => {
     const { s, ada } = started();
     ok(s.write(ada, (doc) => votes(doc).delete(0, 1)));
   });
+
+  it("refuses reusing a removed vote's id in the same room epoch, even after compaction", () => {
+    const { s, ada, ben } = started();
+    ok(s.write(ben, (doc) => votes(doc).delete(0, 1)));
+    // Reusing "v1" immediately is refused.
+    refused(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { question: "Send $100?" })])));
+    expect(votes(s.doc(ada)).length).toBe(0);
+    // Reusing "v1" after compaction is still refused.
+    const row = voteMap({ id: "compact-row", text: "Compact", done: false, doneBy: null, by: "Ada", pos: "V".repeat(BOARD_COMPACT_POSITION) });
+    ok(s.write(ada, (doc) => doc.getArray("items").push([row])));
+    refused(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { question: "Send $100?" })])));
+    expect(votes(s.doc(ada)).length).toBe(0);
+  });
 });
 
 describe("vote shapes on the server", () => {

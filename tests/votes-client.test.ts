@@ -254,6 +254,33 @@ describe("voting", () => {
     expect(cy.notices).toEqual([]);
   });
 
+  it("never replays a queued ballot onto a different poll that reuses the same id", async () => {
+    const Y = await import("yjs");
+    const { toBase64 } = await import("../src/shared/board.ts");
+    const { r, cy, vote, pizza } = pizzaVote();
+    r.drop(cy);
+    cy.board.castVote(vote.id, pizza);
+    // Simulate a compacted snapshot where a different poll sits under the same id.
+    const forged = new Y.Doc();
+    const map = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({
+      id: vote.id,
+      question: "Different poll?",
+      options: [{ id: pizza, text: "Yes" }, { id: "b", text: "No" }],
+      creator: voterKey(ROOM, secretOf("Ben")),
+      by: "Ben",
+      closed: false,
+      closedBy: null,
+    })) map.set(k, v);
+    forged.getArray("votes").push([map]);
+    cy.board.receiveSnapshot({ board: toBase64(Y.encodeStateAsUpdate(forged)), generation: 1, settled: null });
+    forged.destroy();
+    expect(only(cy.board).question).toBe("Different poll?");
+    expect(only(cy.board).total).toBe(0);
+    expect(only(cy.board).choice).toBeNull();
+    expect(cy.notices.length).toBeGreaterThan(0);
+  });
+
   it("refuses an offline vote on a vote that closed meanwhile, and says so", () => {
     const { r, ada, ben, cy, vote, tacos } = pizzaVote();
     r.drop(cy);

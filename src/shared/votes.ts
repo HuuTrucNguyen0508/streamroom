@@ -12,6 +12,8 @@ export const MAX_VOTE_OPTION = 60;
 export const MAX_VOTE_BALLOTS = 64;
 export const MAX_VOTE_ID = 64;
 export const MAX_OPTION_ID = 16;
+/** Total distinct vote IDs remembered per room lifetime so removed IDs can never be reused. */
+export const MAX_USED_VOTE_IDS = 4096;
 
 /** A vote's fixed fields. Every other key in its map is a ballot: `BALLOT_PREFIX` + voter key. */
 export const VOTE_FIELDS = ["id", "question", "options", "creator", "by", "closed", "closedBy"] as const;
