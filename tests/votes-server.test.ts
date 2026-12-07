@@ -17,7 +17,7 @@ const key = (who: string) => voterKey(ROOM, secret(who));
 function server(step = 1000) {
   let t = 0;
   const rooms = new Rooms({ now: () => (t += step), maxMembers: 10 });
-  const people = new Map<string, { conn: string; doc: Y.Doc; generation: number; seq: number }>();
+  const people = new Map<string, { conn: string; doc: Y.Doc; generation: number; seq: number; resume: string }>();
 
   const reset = (conn: string, board: string, generation: number) => {
     const p = people.get(conn)!;
@@ -42,15 +42,16 @@ function server(step = 1000) {
     deliver,
     advance(ms: number) { t += ms; },
     /** Joins as `name`, with a voter secret unless `voter` is null. */
-    join(name: string, voter: string | null = name, conn = name.toLowerCase()) {
-      const r = rooms.join(conn, ROOM, name, state, null, false, undefined, voter === null ? undefined : secret(voter));
+    join(name: string, voter: string | null = name, conn = name.toLowerCase(), resume: string | null = null, keep = false) {
+      const r = rooms.join(conn, ROOM, name, state, resume, keep, undefined, voter === null ? undefined : secret(voter));
       const joined = r.effects.find((e) => e.kind === "send" && e.to === conn && e.msg.t === "joined");
       if (!r.ok || joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
-      people.set(conn, { conn, doc: new Y.Doc(), generation: 0, seq: 0 });
+      people.set(conn, { conn, doc: new Y.Doc(), generation: 0, seq: 0, resume: joined.msg.resume });
       reset(conn, joined.msg.board, joined.msg.boardGeneration);
       deliver(r.effects.filter((e) => e !== joined));
       return conn;
     },
+    resumeOf: (conn: string) => people.get(conn)!.resume,
     doc: (conn: string) => people.get(conn)!.doc,
     /** Makes a change on `conn`'s copy and sends it. A refused change leaves the copy as the server has it. */
     write(conn: string, change: (doc: Y.Doc) => void): BoardReply {
@@ -416,6 +417,52 @@ describe("leaving withdraws open votes", () => {
 
     s.deliver(s.rooms.leave(tab2, true));
     expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
+  });
+
+  it.each(["dropped", "half-open"] as const)("withdraws the old voter key's open ballot when resuming with a new voter key (%s)", (mode) => {
+    const s = server(0);
+    const ada = s.join("Ada");
+    const cy = s.join("Cy", "CyOld", "cy-1");
+    ok(s.write(ada, (doc) => votes(doc).push([
+      newVote("Ada", "Ada", { id: "open" }),
+      newVote("Ada", "Ada", { id: "closed" }),
+    ])));
+    ok(s.write(cy, (doc) => {
+      find(doc, "open").set(BALLOT_PREFIX + key("CyOld"), ballot("a", "Cy"));
+      find(doc, "closed").set(BALLOT_PREFIX + key("CyOld"), ballot("b", "Cy"));
+    }));
+    ok(s.write(ada, (doc) => {
+      find(doc, "closed").set("closed", true);
+      find(doc, "closed").set("closedBy", "Ada");
+    }));
+
+    const resumeToken = s.resumeOf(cy);
+    if (mode === "dropped") s.deliver(s.rooms.leave(cy, false));
+    // Rejoin with the same resume token (e.g. localStorage cleared so browser generated a fresh voter secret).
+    const cy2 = s.join("Cy", "CyNew", "cy-2", resumeToken, true);
+    for (const conn of [ada, cy2]) {
+      expect(find(s.doc(conn), "open").get(BALLOT_PREFIX + key("CyOld"))).toBeUndefined();
+      expect(find(s.doc(conn), "closed").get(BALLOT_PREFIX + key("CyOld"))).toEqual(ballot("b", "Cy"));
+    }
+    const fresh = s.join("Fresh");
+    expect(find(s.doc(fresh), "open").get(BALLOT_PREFIX + key("CyOld"))).toBeUndefined();
+  });
+
+  it("keeps the old voter key's open ballot on key-changed resume when another tab still holds that key", () => {
+    const s = server(0);
+    const ada = s.join("Ada");
+    const tab1 = s.join("Cy", "CyOld", "cy-1");
+    const tab2 = s.join("Cy", "CyOld", "cy-2");
+    ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "v1" })])));
+    ok(s.write(tab1, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("CyOld"), ballot("a", "Cy"))));
+
+    const resumeToken = s.resumeOf(tab1);
+    s.deliver(s.rooms.leave(tab1, false));
+    s.join("Cy", "CyNew", "cy-3", resumeToken, true);
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("CyOld"))).toEqual(ballot("a", "Cy"));
+
+    s.deliver(s.rooms.leave(tab2, true));
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("CyOld"))).toBeUndefined();
   });
 });
 

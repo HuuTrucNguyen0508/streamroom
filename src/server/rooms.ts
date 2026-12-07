@@ -257,11 +257,13 @@ export class Rooms {
     let replacedResume: string | null = null;
     let spendOnJoin: string | null = null;
     let departedId: MemberId | undefined;
+    let previousVoter: string | null = null;
 
     if (resume !== null && room) {
       const stale = room.members.find((m) => m.resume === resume || m.previousResume === resume);
       if (stale) {
         // Half-open socket from the same client: drop the old presence first.
+        previousVoter = stale.voter;
         buckets = stale.buckets;
         inheritHost = room.hostId === stale.id;
         mayPassLock = true;
@@ -286,6 +288,7 @@ export class Rooms {
         buckets = gone.buckets;
         if (sameRoom) {
           departedId = gone.id;
+          previousVoter = gone.voter;
           // Like a half-open socket's replacement: a host whose drop handed host on takes it back.
           if (keep) { keptId = gone.id; inheritHost = gone.wasHost; }
         }
@@ -341,6 +344,9 @@ export class Rooms {
       const hostChanged = room.hostId !== member.id;
       room.hostId = member.id;
       if (hostChanged && room.members.length > 1) effects.push(...this.broadcastRoom(room, member.id));
+    }
+    if (previousVoter !== null && previousVoter !== member.voter) {
+      effects.push(...this.withdrawOpenBallots(room, [previousVoter], now, conn));
     }
 
     effects.push({ kind: "send", to: conn, msg: {
@@ -598,7 +604,7 @@ export class Rooms {
   }
 
   /** Remove departed voters' ballots from open votes as a server-authored DeleteSet update. */
-  private withdrawOpenBallots(room: Room, candidates: Iterable<string>, now: number): Effect[] {
+  private withdrawOpenBallots(room: Room, candidates: Iterable<string>, now: number, except?: ConnId): Effect[] {
     if (room.members.length === 0) return [];
     const gone: string[] = [];
     for (const voter of candidates) if (!this.voterActive(room, voter, now)) gone.push(voter);
@@ -622,7 +628,9 @@ export class Rooms {
       if (!delta) return [];
       room.board.encoded = Y.encodeStateAsUpdate(doc);
       const update = toBase64(delta);
-      return room.members.map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update } }));
+      return room.members
+        .filter((m) => m.conn !== except)
+        .map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update } }));
     } finally {
       doc.destroy();
     }
