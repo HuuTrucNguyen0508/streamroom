@@ -20,6 +20,16 @@ function result(vote: BoardVote): string {
   return `A tie between ${top.map((o) => o.text).join(" and ")}.`;
 }
 
+/** What the inline uncertain-vote notice says, reconciled against what currently counts. */
+function uncertainMessage(vote: BoardVote): string {
+  if (vote.choice !== null) {
+    const picked = vote.options.find((o) => o.id === vote.choice)?.text;
+    if (picked) return `Your vote counts for “${picked}”. Your earlier change couldn't be confirmed.`;
+    return "Your earlier vote change couldn't be confirmed.";
+  }
+  return "Your vote may not have counted. Vote again.";
+}
+
 /** Counts without your own ballot: what friends did, which is what's worth reading out. */
 function othersKey(vote: BoardVote): string {
   return `${vote.closed}|${vote.options.map((o) => o.voters.length - (vote.choice === o.id ? 1 : 0)).join(",")}`;
@@ -332,7 +342,7 @@ function Vote({ vote, uncertain, canRun, call, refused, onClose, onRemove, onTak
       )}
       {!vote.closed && uncertain && (
         <p class="vote-uncertain" role="status" data-testid="vote-uncertain">
-          <span>Your vote may not have counted. Vote again.</span>
+          <span>{uncertainMessage(vote)}</span>
           <button type="button" class="btn btn-ghost btn-sm" onClick={() => call.board.dismissUncertainVote(vote.id)}>Dismiss</button>
         </p>
       )}

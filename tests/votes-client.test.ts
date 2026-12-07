@@ -574,7 +574,109 @@ describe("voting", () => {
     }
     expect(only(tab1.board).choice).toBe(tacos);
     expect(tab1.board.uncertainVotes).toEqual([vote.id]);
-    expect(tab1.notices).toEqual(["Your vote may not have counted. Vote again."]);
+    expect(tab1.notices).toEqual(["Your vote counts for “Tacos”. Your earlier change couldn't be confirmed."]);
+
+    // Once a sibling tab picks the intended option (Pizza), the uncertain notice clears automatically.
+    tab2.board.castVote(vote.id, pizza);
+    settle();
+    expect(only(tab1.board).choice).toBe(pizza);
+    expect(tab1.board.uncertainVotes).toEqual([]);
+  });
+
+  it("shows no uncertain-cast notice when the authoritative ballot already has the intended option under a newer ver", () => {
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+
+    // Tab1 tries to cast Pizza, but the send is lost before reaching the server.
+    r.hold(tab1);
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+    expect(tab1.held).toHaveLength(1);
+    r.drop(tab1);
+    tab1.held = null;
+
+    // Tab2 sets Tacos and then Pizza (so Pizza now counts with a newer ver than tab1's lost cast).
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+    tab2.board.castVote(vote.id, pizza);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: ["Dee"], Tacos: [] });
+
+    // Tab1 reconnects: Pizza already counts, so no uncertain-vote notice or banner fires.
+    r.rejoin(tab1);
+    settle();
+    expect(only(tab1.board).choice).toBe(pizza);
+    expect(tab1.board.uncertainVotes).toEqual([]);
+    expect(tab1.notices).toEqual([]);
+  });
+
+  it("withdraws the prior counted ballot when a take-back was queued behind a dropped uncertain cast", () => {
+    const { r, ada, cy, vote, pizza, tacos } = pizzaVote();
+
+    // Cy votes Tacos, which counts, then reloads into a fresh Board with the same voter key.
+    cy.board.castVote(vote.id, tacos);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: ["Cy"] });
+    r.drop(cy);
+    const reloaded = r.arrive("Cy", "Cy");
+    expect(only(reloaded.board).choice).toBe(tacos);
+
+    // Reloaded tab changes to Pizza, the send is lost, then user takes back the vote offline.
+    r.hold(reloaded);
+    reloaded.board.castVote(vote.id, pizza);
+    settle();
+    expect(reloaded.held).toHaveLength(1);
+    r.drop(reloaded);
+    reloaded.held = null;
+    expect(reloaded.board.castVote(vote.id, null)).toBeNull();
+
+    // On rejoin, the take-back retargets to Tacos (what Pizza was replacing) and withdraws it cleanly.
+    r.rejoin(reloaded);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: [] });
+    expect(tally(only(reloaded.board))).toEqual({ Pizza: [], Tacos: [] });
+    expect(only(reloaded.board).choice).toBeNull();
+    expect(reloaded.board.uncertainVotes).toEqual([]);
+    expect(reloaded.notices).toEqual([]);
+  });
+
+  it.each([true, false])("keeps another tab's newer ballot when a take-back behind a dropped cast retargets (had prior ballot: %s)", (hadPrior) => {
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+
+    if (hadPrior) {
+      tab1.board.castVote(vote.id, tacos);
+      settle();
+      expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+    }
+
+    // Tab1 casts Pizza, the send is lost, then Tab1 queues a take-back while offline.
+    r.hold(tab1);
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+    expect(tab1.held).toHaveLength(1);
+    r.drop(tab1);
+    tab1.held = null;
+    expect(tab1.board.castVote(vote.id, null)).toBeNull();
+
+    // Meanwhile Tab2 casts a newer choice (Pizza -> Tacos if prior was Tacos, or Tacos if none).
+    if (hadPrior) {
+      tab2.board.castVote(vote.id, pizza);
+      settle();
+    }
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+    expect(tally(only(ada.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+
+    // On rejoin, Tab2's newer Tacos ballot has a different ver from what Tab1 saw, so it stays and Tab1 is told.
+    r.rejoin(tab1);
+    settle();
+    for (const p of [ada, tab1, tab2]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+    }
+    expect(tab1.notices).toEqual(["Your vote wasn't taken back because another tab changed it."]);
   });
 
   it("refuses an offline vote on a vote that closed meanwhile, and says so", () => {

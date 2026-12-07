@@ -118,7 +118,7 @@ type Action =
   | { kind: "move"; id: string; text: string; before: string | undefined; after: string | undefined }
   | { kind: "notes"; base: string; splice: TextSplice; attempted?: string; splitGroup?: number }
   | { kind: "vote"; id: string; question: string; options: VoteOptionSpec[] }
-  | { kind: "ballot"; vote: string; option: string | null; ver?: string; identity?: string; expectedVer?: string }
+  | { kind: "ballot"; vote: string; option: string | null; ver?: string; replacedVer?: string | null; identity?: string; expectedVer?: string | null }
   | { kind: "close"; vote: string; identity?: string }
   | { kind: "unvote"; vote: string; identity?: string };
 
@@ -201,6 +201,7 @@ export class Board {
   private itemDrafts: BoardDraft[] = [];
   private voteDrafts: VoteDraft[] = [];
   private uncertainVoteIds: string[] = [];
+  private uncertainIntended = new Map<string, string>();
   private ackedItemText = new Map<string, { tv: string; text: string }>();
   private ownItemTv = new Map<string, string>();
   private draftId = 0;
@@ -237,6 +238,7 @@ export class Board {
   }
 
   dismissUncertainVote(id: string): void {
+    this.uncertainIntended.delete(id);
     const next = this.uncertainVoteIds.filter((vote) => vote !== id);
     if (next.length === this.uncertainVoteIds.length) return;
     this.uncertainVoteIds = next;
@@ -408,6 +410,7 @@ export class Board {
     this.ackedItemText.clear();
     if (drop) {
       this.uncertainVoteIds = [];
+      this.uncertainIntended.clear();
       this.ownItemTv.clear();
     } else {
       for (const id of [...this.ownItemTv.keys()]) {
@@ -450,8 +453,17 @@ export class Board {
       }
     } else if (uncertainKind === "ballot") {
       const cast = inFlight[0] as Extract<Action, { kind: "ballot" }>;
+      const current = this.ownBallot(cast.vote);
       const superseded = later.some(({ action }) => action.kind === "ballot" && action.vote === cast.vote);
-      if (!superseded && this.ownBallotVer(cast.vote) !== cast.ver) {
+      if (cast.ver !== undefined && current?.ver !== cast.ver) {
+        for (const entry of later) {
+          if (entry.action.kind === "ballot" && entry.action.option === null
+            && entry.action.vote === cast.vote && entry.action.expectedVer === cast.ver) {
+            entry.action = { ...entry.action, expectedVer: cast.replacedVer ?? null };
+          }
+        }
+      }
+      if (!superseded && current?.ver !== cast.ver && current?.option !== cast.option) {
         const vote = this.findVoteIn(this.doc, cast.vote);
         if (!vote) {
           uncertainNotice = "Your vote may not have counted. That vote was removed.";
@@ -459,7 +471,15 @@ export class Board {
           uncertainNotice = "Your vote may not have counted. That vote has closed.";
         } else {
           if (!this.uncertainVoteIds.includes(cast.vote)) this.uncertainVoteIds = [...this.uncertainVoteIds, cast.vote];
-          uncertainNotice = "Your vote may not have counted. Vote again.";
+          if (cast.option !== null) this.uncertainIntended.set(cast.vote, cast.option);
+          if (current !== null) {
+            const picked = this.voteOptionText(vote, current.option);
+            uncertainNotice = picked
+              ? `Your vote counts for “${picked}”. Your earlier change couldn't be confirmed.`
+              : "Your earlier vote change couldn't be confirmed.";
+          } else {
+            uncertainNotice = "Your vote may not have counted. Vote again.";
+          }
         }
       }
     } else if (uncertainKind === "add" || uncertainKind === "text") {
@@ -628,12 +648,21 @@ export class Board {
     return undefined;
   }
 
-  private ownBallotVer(voteId: string, doc = this.doc): string | null {
+  private ownBallot(voteId: string, doc = this.doc): { option: string; ver: string } | null {
     const me = this.voter();
     if (me === null) return null;
     const map = this.findVoteIn(doc, voteId);
     const current = map?.get(BALLOT_PREFIX + me) as Partial<Ballot> | undefined;
-    return typeof current?.ver === "string" ? current.ver : null;
+    return typeof current?.option === "string" && typeof current.ver === "string"
+      ? { option: current.option, ver: current.ver }
+      : null;
+  }
+
+  private voteOptionText(vote: Y.Map<unknown>, optionId: string): string | null {
+    const options = vote.get("options");
+    if (!Array.isArray(options)) return null;
+    const found = options.find((o: Partial<VoteOptionSpec>) => o?.id === optionId) as Partial<VoteOptionSpec> | undefined;
+    return typeof found?.text === "string" ? oneLine(found.text).slice(0, MAX_VOTE_OPTION) : null;
   }
 
   private itemLabel(id: string, fallback: string): string {
@@ -943,8 +972,13 @@ export class Board {
     }
     this.snapshot = { items: this.ordered().map((o) => o.item), notes: this.doc.getText("notes").toString(), votes };
     if (this.uncertainVoteIds.length > 0) {
-      const open = new Set(votes.filter((v) => !v.closed).map((v) => v.id));
-      this.uncertainVoteIds = this.uncertainVoteIds.filter((id) => open.has(id));
+      const byId = new Map(votes.map((v) => [v.id, v]));
+      this.uncertainVoteIds = this.uncertainVoteIds.filter((id) => {
+        const vote = byId.get(id);
+        const keep = vote !== undefined && !vote.closed && vote.choice !== this.uncertainIntended.get(id);
+        if (!keep) this.uncertainIntended.delete(id);
+        return keep;
+      });
     }
   }
 
@@ -1007,17 +1041,15 @@ export class Board {
   castVote(vote: string, option: string | null): BoardRefusal | null {
     const map = this.findVoteMap(vote);
     const identity = map ? voteIdentity(map) : undefined;
+    const me = this.voter();
+    const current = map && me !== null ? map.get(BALLOT_PREFIX + me) as Partial<Ballot> | undefined : undefined;
+    const prevVer = typeof current?.ver === "string" ? current.ver : null;
     const action: Action = option === null
-      ? (() => {
-          const me = this.voter();
-          const current = map && me !== null ? map.get(BALLOT_PREFIX + me) as Partial<Ballot> | undefined : undefined;
-          return current && typeof current.ver === "string"
-            ? { kind: "ballot", vote, option: null, identity, expectedVer: current.ver }
-            : { kind: "ballot", vote, option: null, identity };
-        })()
-      : { kind: "ballot", vote, option, ver: randomId(9), identity };
+      ? { kind: "ballot", vote, option: null, identity, ...(prevVer !== null ? { expectedVer: prevVer } : {}) }
+      : { kind: "ballot", vote, option, ver: randomId(9), replacedVer: prevVer, identity };
     const refusal = this.edit(action);
     if (refusal === null && this.uncertainVoteIds.includes(vote)) {
+      this.uncertainIntended.delete(vote);
       this.uncertainVoteIds = this.uncertainVoteIds.filter((id) => id !== vote);
       this.options.changed(false);
     }
