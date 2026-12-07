@@ -922,4 +922,61 @@ describe("Rooms board", () => {
       ]);
     }
   });
+
+  it("strips tv/tvBase when an accepted update changes row text without a fresh tv", () => {
+    const { rooms } = setup();
+    join(rooms, "a");
+    join(rooms, "b");
+
+    const ada = client();
+    ada.doc.clientID = 100_000;
+    ada.doc.getArray("items").push([row("one", { text: "Ada's text", tv: "ver_aaaa1111", tvBase: [] })]);
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Legacy tab writes text without changing tv.
+    const legacy = client(join(rooms, "probe").board);
+    rooms.leave("probe", true);
+    legacy.doc.clientID = 200_000;
+    legacy.updates.length = 0;
+    legacy.doc.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy text");
+    const legacyEffects = sendBoard(rooms, "b", legacy.updates.pop()!, 1, 0);
+    expect(sent(legacyEffects, "b")).toMatchObject([
+      { t: "board" },
+      { t: "board-reply", seq: 1, code: "ok" },
+    ]);
+    const afterLegacy = client(join(rooms, "probe2").board).doc.getArray("items").toJSON();
+    rooms.leave("probe2", true);
+    expect(afterLegacy).toEqual([
+      { id: "one", text: "Legacy text", done: false, doneBy: null, by: "Ada", pos: "V" },
+    ]);
+
+    // Re-version the row, then change text while reusing the exact same tv string.
+    const modern = client(join(rooms, "probe3").board);
+    rooms.leave("probe3", true);
+    modern.doc.clientID = 300_000;
+    modern.updates.length = 0;
+    modern.doc.transact(() => {
+      const m = modern.doc.getArray<Y.Map<unknown>>("items").get(0);
+      m.set("text", "Modern text");
+      m.set("tv", "ver_bbbb2222");
+      m.set("tvBase", []);
+    });
+    expect(sent(sendBoard(rooms, "a", modern.updates.pop()!, 2, 0), "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+
+    modern.doc.transact(() => {
+      const m = modern.doc.getArray<Y.Map<unknown>>("items").get(0);
+      m.set("text", "Reused tv text");
+      m.set("tv", "ver_bbbb2222");
+      m.set("tvBase", []);
+    });
+    expect(sent(sendBoard(rooms, "a", modern.updates.pop()!, 3, 0), "a")).toMatchObject([
+      { t: "board" },
+      { t: "board-reply", seq: 3, code: "ok" },
+    ]);
+    const afterReuse = client(join(rooms, "probe4").board).doc.getArray("items").toJSON();
+    rooms.leave("probe4", true);
+    expect(afterReuse).toEqual([
+      { id: "one", text: "Reused tv text", done: false, doneBy: null, by: "Ada", pos: "V" },
+    ]);
+  });
 });

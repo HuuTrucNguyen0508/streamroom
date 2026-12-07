@@ -1170,6 +1170,201 @@ describe("Board sync", () => {
     expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
   });
 
+  it("strips stale tv metadata and keeps Ada's draft when a legacy tab wins a concurrent rename directly", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = 100_000;
+    ada.board.addItem("Bring snacks");
+    settle();
+    const snacks = ada.board.content.items[0]!;
+
+    // Snapshot before Ada's rename so a stale (pre-tv) tab can send a concurrent text-only write.
+    const legacy = new Y.Doc();
+    legacy.clientID = 200_000;
+    Y.applyUpdate(legacy, Y.encodeStateAsUpdate((ada.board as unknown as { doc: Y.Doc }).doc));
+    const legacyConn = "legacy-direct";
+    r.rooms.join(legacyConn, ROOM, "OldTab", state, null);
+
+    // Ada renames and gets ACKed.
+    ada.board.setItemText(snacks.id, "Ada's crisps");
+    settle();
+    expect(ada.board.unsent).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Ada's crisps");
+
+    // Stale tab writes ONLY `text` (no `tv`/`tvBase`) and wins LWW.
+    let legacyUpdate: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyUpdate = u; });
+    legacy.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy chips");
+    const effects = r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 1, update: toBase64(legacyUpdate!) });
+    for (const e of effects) {
+      if (e.kind === "send" && e.to === ada.conn && e.msg.t === "board") ada.board.receive(e.msg.update);
+    }
+    legacy.destroy();
+
+    // Server cleared tv/tvBase, Ada sees Legacy chips and keeps her acked rename as a draft.
+    const fresh = r.arrive("Fresh");
+    const freshRow = (fresh.board as unknown as { doc: Y.Doc }).doc.getArray<Y.Map<unknown>>("items").get(0);
+    expect(freshRow.get("text")).toBe("Legacy chips");
+    expect(freshRow.has("tv")).toBe(false);
+    expect(freshRow.has("tvBase")).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Legacy chips");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it.each([false, true])("does not let a later modern rename inherit stale tv after a legacy overwrite while author is offline (compacted: %s)", (compact) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const cy = r.arrive("Cy");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = 100_000;
+    ada.board.addItem("Bring snacks");
+    settle();
+    const snacks = ada.board.content.items[0]!;
+
+    // Capture pre-rename state for a stale tab before Ada renames.
+    const legacy = new Y.Doc();
+    legacy.clientID = 200_000;
+    Y.applyUpdate(legacy, Y.encodeStateAsUpdate((ada.board as unknown as { doc: Y.Doc }).doc));
+    const legacyConn = "legacy-offline";
+    r.rooms.join(legacyConn, ROOM, "OldTab", state, null);
+
+    ada.board.setItemText(snacks.id, "Ada's crisps");
+    settle();
+    expect(ada.board.unsent).toBe(false);
+    r.drop(ada);
+
+    // Stale tab overwrites text only; server clears tv/tvBase and relays to Cy.
+    let legacyUpdate: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyUpdate = u; });
+    legacy.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy chips");
+    const effects = r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 1, update: toBase64(legacyUpdate!) });
+    for (const e of effects) {
+      if (e.kind === "send" && e.to === cy.conn && e.msg.t === "board") cy.board.receive(e.msg.update);
+    }
+    legacy.destroy();
+    expect(cy.board.content.items[0]!.text).toBe("Legacy chips");
+
+    // Cy (modern) renames the legacy text before Ada reconnects; Cy must not inherit Ada's tv.
+    cy.board.setItemText(snacks.id, "Cy's popcorn");
+    settle();
+    expect(cy.board.content.items[0]!.text).toBe("Cy's popcorn");
+    const cyRow = (cy.board as unknown as { doc: Y.Doc }).doc.getArray<Y.Map<unknown>>("items").get(0);
+    expect(cyRow.get("tvBase")).toEqual([]);
+
+    if (compact) {
+      const seed = new Y.Doc();
+      const compactRow = new Y.Map();
+      for (const [key, value] of Object.entries({
+        id: "c-legacy-off", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+      })) compactRow.set(key, value);
+      seed.getArray("items").push([compactRow]);
+      const seeder = r.arrive("Seed");
+      r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+      seed.destroy();
+    }
+
+    r.rejoin(ada);
+    settle();
+    expect(ada.board.content.items.find((i) => i.id === snacks.id)!.text).toBe("Cy's popcorn");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it("clears orphaned tv and keeps Ada's draft when a modern rename loses text to a legacy write on an unversioned row", () => {
+    const r = room();
+    const legacyConn = "legacy-seed";
+    r.rooms.join(legacyConn, ROOM, "OldTab", state, null);
+    const legacy = new Y.Doc();
+    legacy.clientID = 200_000;
+    let legacyAdd: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyAdd = u; });
+    const legacyRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({ id: "unver-1", text: "Original", done: false, doneBy: null, by: "OldTab", pos: "00w" })) {
+      legacyRow.set(k, v);
+    }
+    legacy.getArray("items").push([legacyRow]);
+    r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 1, update: toBase64(legacyAdd!) });
+
+    const ada = r.arrive("Ada");
+    const cy = r.arrive("Cy");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = 100_000;
+
+    // Ada holds a concurrent rename while the legacy tab renames first.
+    ada.heldUpdates = [];
+    ada.board.setItemText("unver-1", "Ada's crisps");
+    settle();
+
+    let legacyRename: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyRename = u; });
+    legacy.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy chips");
+    const legacyEffects = r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 2, update: toBase64(legacyRename!) });
+    for (const e of legacyEffects) {
+      if (e.kind === "send" && e.msg.t === "board") {
+        if (e.to === ada.conn) ada.board.receive(e.msg.update);
+        if (e.to === cy.conn) cy.board.receive(e.msg.update);
+      }
+    }
+    legacy.destroy();
+
+    // Release Ada's rename: Ada loses text to legacy (100k < 200k), server strips Ada's orphan tv.
+    const held = ada.heldUpdates.splice(0);
+    ada.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(ada, u);
+    settle();
+
+    const fresh = r.arrive("Fresh");
+    const freshRow = (fresh.board as unknown as { doc: Y.Doc }).doc.getArray<Y.Map<unknown>>("items").get(0);
+    expect(freshRow.get("text")).toBe("Legacy chips");
+    expect(freshRow.has("tv")).toBe(false);
+    expect(freshRow.has("tvBase")).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Legacy chips");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it("detects a conflict when replaying an offline rename onto an unversioned row changed by a legacy tab", () => {
+    const r = room();
+    const legacyConn = "legacy-replay";
+    r.rooms.join(legacyConn, ROOM, "OldTab", state, null);
+    const legacy = new Y.Doc();
+    let legacyUpdate: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyUpdate = u; });
+    const legacyRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({ id: "unver-2", text: "Original", done: false, doneBy: null, by: "OldTab", pos: "00w" })) {
+      legacyRow.set(k, v);
+    }
+    legacy.getArray("items").push([legacyRow]);
+    r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 1, update: toBase64(legacyUpdate!) });
+
+    const ada = r.arrive("Ada");
+    r.drop(ada);
+    ada.board.setItemText("unver-2", "Ada's crisps");
+
+    // Legacy tab renames the unversioned row while Ada is offline, then compaction forces replay.
+    legacy.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy chips");
+    r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 2, update: toBase64(legacyUpdate!) });
+    legacy.destroy();
+
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c-unver-replay", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+
+    r.rejoin(ada);
+    settle();
+    expect(ada.board.content.items.find((i) => i.id === "unver-2")!.text).toBe("Legacy chips");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
   it.each(["lost-reply", "reconnect-resend", "compaction-away"] as const)(
     "does not create a false draft for a sequential rename after %s",
     (mode) => {

@@ -521,7 +521,7 @@ export class Rooms {
     }
     const candidate = applied(board.encoded, bytes);
     if (candidate === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
-    const { doc: next, grown, polls, before } = candidate;
+    const { doc: next, grown, polls, before, beforeItems } = candidate;
     try {
       const introduced: number[] = [];
       for (const client of grown) {
@@ -535,6 +535,7 @@ export class Rooms {
       if (deletedTarget === "item") return refuse({ code: "board_invalid", message: "That checklist item was removed." });
       const problem = boardCheck(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id });
       if (problem) return refuse(problem);
+      const followUp = stripMismatchedTextVersions(next, beforeItems, before);
       let encoded = Y.encodeStateAsUpdate(next);
       let compactClient: number | null = null;
       const items = next.getArray<Y.Map<unknown>>("items");
@@ -566,9 +567,11 @@ export class Rooms {
           })),
         ];
       }
+      const relay = followUp ? toBase64(Y.mergeUpdates([bytes, followUp])) : update;
       return [
         ...expired,
-        ...room.members.filter((m) => m !== member).map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update } })),
+        ...room.members.filter((m) => m !== member).map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update: relay } })),
+        ...(followUp ? [{ kind: "send", to: conn, msg: { t: "board", update: toBase64(followUp) } } satisfies Effect] : []),
         { kind: "send", to: conn, msg: { t: "board-reply", seq, code: "ok" } },
       ];
     } finally {
@@ -795,16 +798,84 @@ function deletedTargetAfterApply(doc: Y.Doc, decoded: ReturnType<typeof Y.decode
   return null;
 }
 
+/** Snapshot each live checklist row's text and version token before applying an update. */
+function readItemTextVersions(doc: Y.Doc): Map<string, { text: string; tv: string | null }> {
+  const out = new Map<string, { text: string; tv: string | null }>();
+  for (let part = doc.getArray<unknown>("items")._start; part; part = part.right) {
+    if (part.deleted || !(part.content instanceof Y.ContentType)) continue;
+    const map = part.content.type;
+    if (!(map instanceof Y.Map)) continue;
+    const id = map.get("id");
+    const text = map.get("text");
+    if (typeof id !== "string" || typeof text !== "string") continue;
+    const tv = map.get("tv");
+    out.set(id, { text, tv: typeof tv === "string" ? tv : null });
+  }
+  return out;
+}
+
+/**
+ * Keep checklist version metadata bound to the text it describes. When a mixed-version write leaves
+ * a row's winning `text` and winning `tv`/`tvBase` from different writes, or changes `text` while
+ * keeping the same `tv`, delete `tv` and `tvBase` in a server-authored DeleteSet so no client treats
+ * the row as the old version or inherits stale ancestry.
+ */
+function stripMismatchedTextVersions(
+  doc: Y.Doc,
+  beforeItems: Map<string, { text: string; tv: string | null }>,
+  before: Map<number, number>,
+): Uint8Array | null {
+  const mismatched: Y.Map<unknown>[] = [];
+  const isNew = (item: Y.Item | undefined): boolean =>
+    item !== undefined && item.id.clock + item.length > (before.get(item.id.client) ?? 0);
+  for (let part = doc.getArray<unknown>("items")._start; part; part = part.right) {
+    if (part.deleted || !(part.content instanceof Y.ContentType)) continue;
+    const map = part.content.type;
+    if (!(map instanceof Y.Map) || (!map.has("tv") && !map.has("tvBase"))) continue;
+    const id = map.get("id");
+    const text = map.get("text");
+    const tv = map.get("tv");
+    if (typeof id !== "string" || typeof text !== "string" || typeof tv !== "string") continue;
+    const textNew = isNew(map._map.get("text"));
+    const tvNew = isNew(map._map.get("tv"));
+    const tvBaseNew = isNew(map._map.get("tvBase"));
+    const prev = beforeItems.get(id);
+    const sameTvDifferentText = prev !== undefined && prev.tv === tv && prev.text !== text;
+    if (textNew !== tvNew || tvNew !== tvBaseNew || sameTvDifferentText) {
+      mismatched.push(map);
+    }
+  }
+  if (mismatched.length === 0) return null;
+  let delta: Uint8Array | undefined;
+  const capture = (u: Uint8Array) => { delta = u; };
+  doc.on("update", capture);
+  doc.transact(() => {
+    for (const map of mismatched) {
+      map.delete("tv");
+      map.delete("tvBase");
+    }
+  });
+  doc.off("update", capture);
+  return delta ?? null;
+}
+
 /**
  * A copy of the board with the update applied, the clientIDs whose clock grew, the votes as they
  * were before it, and the pre-apply state vector.
  */
-function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: number[]; polls: PollRecord[]; before: Map<number, number> } | null {
+function applied(board: Uint8Array, bytes: Uint8Array): {
+  doc: Y.Doc;
+  grown: number[];
+  polls: PollRecord[];
+  before: Map<number, number>;
+  beforeItems: Map<string, { text: string; tv: string | null }>;
+} | null {
   const next = new Y.Doc();
   try {
     Y.applyUpdate(next, board);
     // The stored board passed these checks when it was accepted.
     const polls = readPolls(next);
+    const beforeItems = readItemTextVersions(next);
     const before = Y.decodeStateVector(Y.encodeStateVector(next));
     Y.applyUpdate(next, bytes);
     const after = Y.decodeStateVector(Y.encodeStateVector(next));
@@ -812,7 +883,7 @@ function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: num
     for (const [client, clock] of after) {
       if (clock > (before.get(client) ?? 0)) grown.push(client);
     }
-    return { doc: next, grown, polls: Array.isArray(polls) ? polls : [], before };
+    return { doc: next, grown, polls: Array.isArray(polls) ? polls : [], before, beforeItems };
   } catch {
     next.destroy();
     return null;

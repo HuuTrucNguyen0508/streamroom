@@ -636,8 +636,8 @@ export class Board {
   private classifyAckedText(id: string, acked: { tv: string; text: string }): "same" | "sequential" | "concurrent" | "gone" {
     const current = this.itemTextState(id);
     if (current === null) return "gone";
-    if (current.tv === acked.tv) return "same";
-    if (current.tvBase.includes(acked.tv) || current.text === acked.text) return "sequential";
+    if (current.tv === acked.tv) return current.text === acked.text ? "same" : "concurrent";
+    if ((current.tv !== null && current.tvBase.includes(acked.tv)) || current.text === acked.text) return "sequential";
     return "concurrent";
   }
 
@@ -1115,9 +1115,9 @@ export class Board {
     if (action.kind === "text") {
       const current = this.itemTextState(action.id, this.staging);
       if (current === null) return "item_gone";
-      const diverged = action.baseTv !== undefined
+      const diverged = action.baseTv != null
         ? current.tv !== action.baseTv
-        : (action.base !== undefined && current.text !== action.base);
+        : action.base !== undefined && (current.tv !== null || current.text !== action.base);
       if (diverged && current.text !== action.text) return "item_conflict";
       return this.record(action);
     }
@@ -1261,9 +1261,11 @@ export class Board {
           const prevTv = row.map.get("tv");
           const rawBase = row.map.get("tvBase");
           const prevBase = Array.isArray(rawBase) ? rawBase.filter((v): v is string => typeof v === "string") : [];
-          const nextBase = typeof prevTv === "string" && prevTv !== this.ownItemTv.get(action.id)
-            ? [prevTv, ...prevBase.filter((v) => v !== prevTv)].slice(0, MAX_TEXT_ANCESTRY)
-            : prevBase.slice(0, MAX_TEXT_ANCESTRY);
+          const nextBase = typeof prevTv === "string"
+            ? prevTv !== this.ownItemTv.get(action.id)
+              ? [prevTv, ...prevBase.filter((v) => v !== prevTv)].slice(0, MAX_TEXT_ANCESTRY)
+              : prevBase.slice(0, MAX_TEXT_ANCESTRY)
+            : [];
           row.map.set("text", action.text);
           row.map.set("tv", action.tv);
           row.map.set("tvBase", nextBase);
