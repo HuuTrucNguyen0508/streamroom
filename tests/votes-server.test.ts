@@ -222,7 +222,7 @@ describe("vote authorship on the server", () => {
   });
 
   it("lets only the starter or the host remove an open vote, and anyone remove a closed one", () => {
-    const { s, ben, cy } = started();
+    const { s, ada, ben, cy } = started();
     refused(s.write(cy, (doc) => votes(doc).delete(0, 1)), "Only the person who started a vote, or the host, can remove it while it's open.");
     // A copy that looks the same is still a removal: friends' ballots in flight would land in the original.
     refused(s.write(cy, (doc) => {
@@ -230,6 +230,13 @@ describe("vote authorship on the server", () => {
       votes(doc).delete(0, 1);
       votes(doc).insert(0, [copy]);
     }));
+    // Nor a fresh vote under the same id that names the copier as its starter and drops the ballots.
+    ok(s.write(ada, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Ada"), { option: "a", name: "Ada" })));
+    refused(s.write(cy, (doc) => {
+      votes(doc).delete(0, 1);
+      votes(doc).insert(0, [newVote("Cy", "Cy")]);
+    }), "Only the person who started a vote, or the host, can remove it while it's open.");
+    expect(find(s.doc(ada), "v1").get("by")).toBe("Ben");
     ok(s.write(ben, (doc) => { find(doc, "v1").set("closed", true); find(doc, "v1").set("closedBy", "Ben"); }));
     ok(s.write(cy, (doc) => votes(doc).delete(0, 1)));
     expect(votes(s.doc(ben)).length).toBe(0);

@@ -269,9 +269,12 @@ describe("voting", () => {
   it("refuses a vote that reaches the server after the vote closed, and keeps the voter's other edits", () => {
     const { r, ada, ben, cy, vote, tacos } = pizzaVote();
     cy.board.addItem("Bring snacks");
+    ada.board.startVote("Which game next?", ["Chess", "Go"]);
     settle();
+    const game = ada.board.content.votes[0]!;
     r.hold(cy);
     cy.board.castVote(vote.id, tacos);
+    cy.board.castVote(game.id, option(game, "Go"));
     cy.board.setDone(cy.board.content.items[0]!.id, true);
     settle();
     ben.board.closeVote(vote.id);
@@ -279,7 +282,10 @@ describe("voting", () => {
     r.release(cy);
     settle();
     for (const p of [ada, ben, cy]) {
-      expect(only(p.board)).toMatchObject({ closed: true, total: 0 });
+      const [latest, first] = p.board.content.votes;
+      expect(first).toMatchObject({ closed: true, total: 0 });
+      // A vote change goes alone, so the refused one takes nothing else with it.
+      expect(tally(latest!)).toEqual({ Chess: [], Go: ["Cy"] });
       expect(p.board.content.items[0]!.done).toBe(true);
     }
     expect(cy.notices).toEqual(["Couldn't share your vote. That vote has closed."]);
