@@ -19,6 +19,7 @@ import {
   MAX_BOARD_UPDATE_STRUCTS,
   MAX_ITEM_TEXT,
   MAX_NOTES,
+  MAX_TEXT_ANCESTRY,
   fromBase64,
   toBase64,
 } from "../src/shared/board.ts";
@@ -882,5 +883,43 @@ describe("Rooms board", () => {
     expect(sent(sendBoard(rooms, "b", emptyOriginFlood(777_003, MAX_BOARD_UPDATE_STRUCTS + 1), 3, 0), "b")[0])
       .toMatchObject({ t: "board-reply", seq: 3, code: "board_invalid" });
     expect(boardText(join(rooms, "c").board)).toBe("a".repeat(MAX_NOTES));
+  });
+
+  it("validates checklist tv/tvBase ancestry fields and preserves them across compaction", () => {
+    const { rooms } = setup();
+    join(rooms, "a");
+
+    // Valid tv and tvBase are accepted and preserved through compaction.
+    const good = client();
+    good.doc.getArray("items").push([
+      row("one", { tv: "ver_aaaa1111", tvBase: ["ver_00000000"], pos: "V".repeat(BOARD_COMPACT_POSITION) }),
+    ]);
+    expect(sent(sendBoard(rooms, "a", good.updates[0]!, 1, 0), "a")).toMatchObject([
+      { t: "board-snapshot", generation: 1 },
+    ]);
+    const after = join(rooms, "b");
+    expect(client(after.board).doc.getArray("items").toJSON()).toEqual([
+      { id: "one", text: "one", done: false, doneBy: null, by: "Ada", pos: "00w", tv: "ver_aaaa1111", tvBase: ["ver_00000000"] },
+    ]);
+
+    // Malformed tv/tvBase shapes are rejected.
+    const badCases: Record<string, unknown>[] = [
+      { tv: "ver_aaaa1111" }, // missing tvBase
+      { tvBase: [] }, // missing tv
+      { tv: "short", tvBase: [] }, // tv too short
+      { tv: "bad spaces!!", tvBase: [] }, // invalid characters
+      { tv: "ver_aaaa1111", tvBase: "ver_00000000" }, // tvBase not array
+      { tv: "ver_aaaa1111", tvBase: ["short"] }, // invalid ancestor entry
+      { tv: "ver_aaaa1111", tvBase: Array.from({ length: MAX_TEXT_ANCESTRY + 1 }, (_, i) => `ver_${String(i).padStart(8, "0")}`) }, // too many ancestors
+    ];
+    let seq = 2;
+    for (const fields of badCases) {
+      const bad = client(after.board);
+      bad.updates.length = 0;
+      bad.doc.getArray("items").push([row(`bad-${seq}`, fields)]);
+      expect(sent(sendBoard(rooms, "a", bad.updates[0]!, seq++, 1), "a")).toMatchObject([
+        { t: "board-reply", code: "board_invalid" },
+      ]);
+    }
   });
 });

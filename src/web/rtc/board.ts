@@ -12,6 +12,7 @@ import {
   MAX_BOARD_UPDATE_STRUCTS,
   MAX_ITEM_TEXT,
   MAX_NOTES,
+  MAX_TEXT_ANCESTRY,
   fromBase64,
   orderKey,
   toBase64,
@@ -110,8 +111,8 @@ export const BOARD_SAVING_MS = 2_000;
 export const MAX_BOARD_PENDING_BYTES = 1024 * 1024;
 
 type Action =
-  | { kind: "add"; item: BoardItem }
-  | { kind: "text"; id: string; text: string; base?: string }
+  | { kind: "add"; item: BoardItem; tv?: string }
+  | { kind: "text"; id: string; text: string; tv: string; base?: string; baseTv?: string | null }
   | { kind: "tick"; id: string; done: boolean; doneBy: string | null }
   | { kind: "remove"; id: string }
   | { kind: "move"; id: string; text: string; before: string | undefined; after: string | undefined }
@@ -200,7 +201,8 @@ export class Board {
   private itemDrafts: BoardDraft[] = [];
   private voteDrafts: VoteDraft[] = [];
   private uncertainVoteIds: string[] = [];
-  private ackedItemText = new Map<string, { client: number; clock: number; text: string }>();
+  private ackedItemText = new Map<string, { tv: string; text: string }>();
+  private ownItemTv = new Map<string, string>();
   private draftId = 0;
   private splitSeq = 0;
 
@@ -319,7 +321,7 @@ export class Board {
         notes.unobserve(observe);
         doc.off("update", changed);
       }
-      this.checkAckedItemOverwrites(bytes);
+      this.checkAckedItemOverwrites();
     } catch (err) {
       console.warn("board: unreadable update", err);
     }
@@ -391,8 +393,7 @@ export class Board {
     const later = drop ? [] : this.queue.slice(handled);
     const refusedBatch = handled > 0 && settled && settled.code !== "ok" ? this.queue.slice(0, handled).map((q) => q.action) : [];
     const refused = refusedBatch.at(-1);
-    const prevAcked = drop ? new Map<string, { client: number; clock: number; text: string }>() : new Map(this.ackedItemText);
-    const prevGeneration = this.generation;
+    const prevAcked = drop ? new Map<string, { tv: string; text: string }>() : new Map(this.ackedItemText);
     this.clearTimer();
     this.doc.destroy();
     this.staging.destroy();
@@ -405,7 +406,14 @@ export class Board {
     this.batch = null;
     this.retrying = false;
     this.ackedItemText.clear();
-    if (drop) this.uncertainVoteIds = [];
+    if (drop) {
+      this.uncertainVoteIds = [];
+      this.ownItemTv.clear();
+    } else {
+      for (const id of [...this.ownItemTv.keys()]) {
+        if (!this.hasItem(id)) this.ownItemTv.delete(id);
+      }
+    }
     let draft: Extract<Action, { kind: "notes" }> | undefined;
     const failedSplitGroups = new Set<number>();
     const lostItems = new Map<string, string>();
@@ -455,21 +463,25 @@ export class Board {
         }
       }
     } else if (uncertainKind === "add" || uncertainKind === "text") {
-      const uncertainTexts = new Map<string, string>();
+      const uncertainTexts = new Map<string, { text: string; tv?: string }>();
       for (const action of inFlight) {
         if (action.kind === "add" && !this.hasItem(action.item.id)) {
-          if (action.item.text.trim().length > 0) uncertainTexts.set(action.item.id, action.item.text);
+          if (action.item.text.trim().length > 0) uncertainTexts.set(action.item.id, { text: action.item.text });
         } else if (action.kind === "text") {
-          if (action.text.trim().length > 0) uncertainTexts.set(action.id, action.text);
+          if (action.text.trim().length > 0) uncertainTexts.set(action.id, { text: action.text, tv: action.tv });
           else uncertainTexts.delete(action.id);
         } else if (action.kind === "remove") {
           uncertainTexts.delete(action.id);
         }
       }
       let kept = false;
-      for (const [id, text] of uncertainTexts) {
-        if (this.itemText(id) !== text) {
-          lostItems.set(id, text);
+      for (const [id, entry] of uncertainTexts) {
+        const landed = entry.tv !== undefined
+          ? this.classifyAckedText(id, { tv: entry.tv, text: entry.text }) === "same"
+            || this.classifyAckedText(id, { tv: entry.tv, text: entry.text }) === "sequential"
+          : this.itemText(id) === entry.text;
+        if (!landed) {
+          lostItems.set(id, entry.text);
           kept = true;
         }
       }
@@ -484,11 +496,10 @@ export class Board {
       if (action.kind === "text" || action.kind === "remove") laterTouchedItems.add(action.id);
     }
     for (const [id, acked] of prevAcked) {
-      const current = this.itemText(id);
-      if (current === acked.text) {
-        const item = this.itemTextStruct(id);
-        if (item) this.ackedItemText.set(id, { client: item.id.client, clock: item.id.clock, text: acked.text });
-      } else if (current !== null && snapshot.generation > prevGeneration && this.online && !laterTouchedItems.has(id)) {
+      const status = this.classifyAckedText(id, acked);
+      if (status === "same") {
+        this.ackedItemText.set(id, acked);
+      } else if (status === "concurrent" && !laterTouchedItems.has(id) && acked.text.trim().length > 0) {
         overwrittenItems.set(id, acked.text);
       }
     }
@@ -567,28 +578,38 @@ export class Board {
       const extra = lostMoves.length > 0 ? ` ${moveLostNotice(lostMoves[0]!)}` : "";
       this.options.notice(`Some board changes conflicted with the shared board.${extra}`);
     } else if (settledOk.length > 0) {
-      this.checkSettledTargets(settledOk);
+      this.checkSettledTargets(settledOk, true);
+      return;
     }
+    if (settledOk.length > 0) this.checkSettledTargets(settledOk, false);
   }
 
-  private itemTextStruct(id: string, doc = this.doc): Y.Item | null {
+  private itemTextState(id: string, doc = this.doc): { text: string; tv: string | null; tvBase: string[] } | null {
     for (const map of doc.getArray<unknown>("items")) {
       if (map instanceof Y.Map && map.get("id") === id) {
-        const item = map._map.get("text");
-        return item && !item.deleted ? item : null;
+        const text = map.get("text");
+        if (typeof text !== "string") return null;
+        const rawTv = map.get("tv");
+        const rawBase = map.get("tvBase");
+        const tv = typeof rawTv === "string" ? rawTv : null;
+        const tvBase = Array.isArray(rawBase) ? rawBase.filter((v): v is string => typeof v === "string") : [];
+        return { text, tv, tvBase };
       }
     }
     return null;
   }
 
   private itemText(id: string, doc = this.doc): string | null {
-    for (const map of doc.getArray<unknown>("items")) {
-      if (map instanceof Y.Map && map.get("id") === id) {
-        const text = map.get("text");
-        return typeof text === "string" ? text : null;
-      }
-    }
-    return null;
+    return this.itemTextState(id, doc)?.text ?? null;
+  }
+
+  /** Classify a previously authored rename against the current row's text version ancestry. */
+  private classifyAckedText(id: string, acked: { tv: string; text: string }): "same" | "sequential" | "concurrent" | "gone" {
+    const current = this.itemTextState(id);
+    if (current === null) return "gone";
+    if (current.tv === acked.tv) return "same";
+    if (current.tvBase.includes(acked.tv) || current.text === acked.text) return "sequential";
+    return "concurrent";
   }
 
   private hasItem(id: string, doc = this.doc): boolean {
@@ -694,32 +715,20 @@ export class Board {
   }
 
   /** Keep authored checklist text as a draft when a concurrent remote update overwrites it after ACK. */
-  private checkAckedItemOverwrites(bytes: Uint8Array): void {
+  private checkAckedItemOverwrites(): void {
     if (this.ackedItemText.size === 0) return;
-    const changed: [string, { client: number; clock: number; text: string }, string | null][] = [];
-    for (const [id, acked] of this.ackedItemText) {
-      const current = this.itemText(id);
-      if (current !== acked.text) changed.push([id, acked, current]);
-    }
-    if (changed.length === 0) return;
-    let ds: { clients: Map<number, { clock: number; len: number }[]> } | null = null;
-    try {
-      ds = Y.decodeUpdate(bytes).ds;
-    } catch {
-      return;
-    }
     const queuedItems = new Set<string>();
     for (const { action } of this.queue) {
       if (action.kind === "text" || action.kind === "remove") queuedItems.add(action.id);
     }
     const overwritten: string[] = [];
-    for (const [id, acked, current] of changed) {
+    for (const [id, acked] of [...this.ackedItemText]) {
+      const status = this.classifyAckedText(id, acked);
+      if (status === "same") continue;
       this.ackedItemText.delete(id);
-      if (current === null || queuedItems.has(id)) continue;
-      // A sequential edit deletes our acked Yjs item in its DeleteSet; a concurrent LWW overwrite does not.
-      const ranges = ds.clients.get(acked.client);
-      const sequential = ranges?.some((r) => acked.clock >= r.clock && acked.clock < r.clock + r.len) ?? false;
-      if (!sequential && acked.text.trim().length > 0) overwritten.push(acked.text);
+      if (status === "concurrent" && !queuedItems.has(id) && acked.text.trim().length > 0) {
+        overwritten.push(acked.text);
+      }
     }
     if (overwritten.length > 0) {
       for (const text of overwritten) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
@@ -728,7 +737,7 @@ export class Board {
   }
 
   /** Report edits whose target vanished or changed concurrently right before an `ok` reply arrived. */
-  private checkSettledTargets(actions: Action[]): void {
+  private checkSettledTargets(actions: Action[], notify = true): void {
     const selfRemovedItems = new Set<string>();
     const queuedTexts = new Set<string>();
     for (const a of actions) if (a.kind === "remove") selfRemovedItems.add(a.id);
@@ -738,7 +747,7 @@ export class Board {
     }
     const queuedBallots = new Set<string>();
     for (const { action } of this.queue) if (action.kind === "ballot" && action.option !== null) queuedBallots.add(action.vote);
-    const settledTexts = new Map<string, string>();
+    const settledTexts = new Map<string, { tv: string; text: string }>();
     const lostItems = new Map<string, string>();
     const overwrittenItems = new Map<string, string>();
     const lostMoves: string[] = [];
@@ -747,7 +756,7 @@ export class Board {
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i]!;
       if (action.kind === "text" && !selfRemovedItems.has(action.id)) {
-        settledTexts.set(action.id, action.text);
+        settledTexts.set(action.id, { tv: action.tv, text: action.text });
       } else if (action.kind === "remove") {
         settledTexts.delete(action.id);
       } else if (action.kind === "move" && this.hasItem(action.id)) {
@@ -766,29 +775,32 @@ export class Board {
         }
       }
     }
-    for (const [id, text] of settledTexts) {
+    for (const [id, settled] of settledTexts) {
       if (queuedTexts.has(id)) continue;
-      const current = this.itemText(id);
-      if (current === null) {
-        if (text.trim().length > 0) lostItems.set(id, text);
-      } else if (current !== text) {
-        if (text.trim().length > 0) overwrittenItems.set(id, text);
-      } else if (text.trim().length > 0) {
-        const item = this.itemTextStruct(id);
-        if (item) this.ackedItemText.set(id, { client: item.id.client, clock: item.id.clock, text });
+      const status = this.classifyAckedText(id, settled);
+      if (status === "gone") {
+        this.ackedItemText.delete(id);
+        if (settled.text.trim().length > 0) lostItems.set(id, settled.text);
+      } else if (status === "same") {
+        if (settled.text.trim().length > 0) this.ackedItemText.set(id, settled);
+      } else if (status === "sequential") {
+        this.ackedItemText.delete(id);
+      } else {
+        this.ackedItemText.delete(id);
+        if (settled.text.trim().length > 0) overwrittenItems.set(id, settled.text);
       }
     }
     if (lostItems.size > 0) {
       for (const text of lostItems.values()) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
-      this.options.notice("That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft.");
+      if (notify) this.options.notice("That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft.");
     } else if (overwrittenItems.size > 0) {
       for (const text of overwrittenItems.values()) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
-      this.options.notice("A friend edited that item at the same time. Your text is saved in Unshared checklist draft.");
-    } else if (lostMoves.length > 0) {
+      if (notify) this.options.notice("A friend edited that item at the same time. Your text is saved in Unshared checklist draft.");
+    } else if (notify && lostMoves.length > 0) {
       this.options.notice(moveLostNotice(lostMoves[0]!));
-    } else if (ballotChanged) {
+    } else if (notify && ballotChanged) {
       this.options.notice(REFUSALS.ballot_changed);
-    } else if (lostBallot) {
+    } else if (notify && lostBallot) {
       this.options.notice("Couldn't share your vote. That vote was removed.");
     }
   }
@@ -944,15 +956,19 @@ export class Board {
     if (text.length === 0) return "empty";
     if (text.length > MAX_ITEM_TEXT) return "item_too_long";
     const item = { id: randomId(9), text, done: false, doneBy: null, by: this.who() };
-    return this.edit({ kind: "add", item });
+    return this.edit({ kind: "add", item, tv: randomId(9) });
   }
 
   setItemText(id: string, raw: string): BoardRefusal | null {
     const text = oneLine(raw);
     if (text.length > MAX_ITEM_TEXT) return "item_too_long";
+    const state = this.itemTextState(id, this.staging);
+    if (state !== null && state.text === text) return null;
     this.ackedItemText.delete(id);
-    const base = this.itemText(id) ?? undefined;
-    return this.edit({ kind: "text", id, text, base });
+    return this.edit({
+      kind: "text", id, text, tv: randomId(9),
+      ...(state ? { base: state.text, baseTv: state.tv } : {}),
+    });
   }
 
   setDone(id: string, done: boolean): BoardRefusal | null {
@@ -961,6 +977,7 @@ export class Board {
 
   remove(id: string): BoardRefusal | null {
     this.ackedItemText.delete(id);
+    this.ownItemTv.delete(id);
     return this.edit({ kind: "remove", id });
   }
 
@@ -1055,9 +1072,12 @@ export class Board {
 
   private replay(action: Action): BoardRefusal | "notes_conflict" | "item_conflict" | null {
     if (action.kind === "text") {
-      const current = this.itemText(action.id, this.staging);
+      const current = this.itemTextState(action.id, this.staging);
       if (current === null) return "item_gone";
-      if (action.base !== undefined && current !== action.base && current !== action.text) return "item_conflict";
+      const diverged = action.baseTv !== undefined
+        ? current.tv !== action.baseTv
+        : (action.base !== undefined && current.text !== action.base);
+      if (diverged && current.text !== action.text) return "item_conflict";
       return this.record(action);
     }
     if (action.kind !== "notes") return this.record(action);
@@ -1095,6 +1115,8 @@ export class Board {
     this.queue.push({ action, bytes, structs, deleteRanges });
     this.queuedBytes += bytes.byteLength;
     Y.applyUpdate(this.doc, bytes);
+    if (action.kind === "text") this.ownItemTv.set(action.id, action.tv);
+    else if (action.kind === "remove") this.ownItemTv.delete(action.id);
     return null;
   }
 
@@ -1184,7 +1206,8 @@ export class Board {
       const pos = between(list.at(-1)?.key, undefined);
       if (pos.length > MAX_BOARD_POSITION) return "order_too_long";
       const map = new Y.Map<unknown>();
-      for (const [key, value] of Object.entries({ ...action.item, pos })) map.set(key, value);
+      const tv = action.tv ?? randomId(9);
+      for (const [key, value] of Object.entries({ ...action.item, pos, tv, tvBase: [] })) map.set(key, value);
       items.push([map]);
       return null;
     }
@@ -1193,7 +1216,17 @@ export class Board {
     if (!row) return action.kind === "remove" ? null : "item_gone";
     switch (action.kind) {
       case "text":
-        if (row.item.text !== action.text) row.map.set("text", action.text);
+        if (row.item.text !== action.text) {
+          const prevTv = row.map.get("tv");
+          const rawBase = row.map.get("tvBase");
+          const prevBase = Array.isArray(rawBase) ? rawBase.filter((v): v is string => typeof v === "string") : [];
+          const nextBase = typeof prevTv === "string" && prevTv !== this.ownItemTv.get(action.id)
+            ? [prevTv, ...prevBase.filter((v) => v !== prevTv)].slice(0, MAX_TEXT_ANCESTRY)
+            : prevBase.slice(0, MAX_TEXT_ANCESTRY);
+          row.map.set("text", action.text);
+          row.map.set("tv", action.tv);
+          row.map.set("tvBase", nextBase);
+        }
         break;
       case "tick":
         if (row.item.done !== action.done || row.item.doneBy !== action.doneBy) {

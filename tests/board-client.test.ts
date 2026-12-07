@@ -1124,6 +1124,114 @@ describe("Board sync", () => {
     expect(loser.board.refusedItems).toEqual([]);
   });
 
+  it.each([false, true])("keeps Ada's acked checklist rename as a draft when a concurrent rename lands while she is offline (compacted: %s)", (compact) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = 100_000;
+    stagingOf(bo.board).clientID = 200_000;
+    ada.board.addItem("Bring snacks");
+    settle();
+    const snacks = ada.board.content.items[0]!;
+
+    // Bo starts a concurrent rename before receiving Ada's rename.
+    bo.heldUpdates = [];
+    ada.board.setItemText(snacks.id, "Ada's crisps");
+    bo.board.setItemText(snacks.id, "Bo's nachos");
+    settle();
+    expect(ada.board.unsent).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Ada's crisps");
+
+    // Ada disconnects before Bo's concurrent rename reaches the server.
+    r.drop(ada);
+    const held = bo.heldUpdates;
+    bo.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(bo, u);
+    settle();
+    expect(bo.board.content.items[0]!.text).toBe("Bo's nachos");
+
+    if (compact) {
+      const seed = new Y.Doc();
+      const compactRow = new Y.Map();
+      for (const [key, value] of Object.entries({
+        id: "c-conc-off", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+      })) compactRow.set(key, value);
+      seed.getArray("items").push([compactRow]);
+      const seeder = r.arrive("Seed");
+      r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+      seed.destroy();
+    }
+
+    r.rejoin(ada);
+    settle();
+    expect(ada.board.content.items.find((i) => i.id === snacks.id)!.text).toBe("Bo's nachos");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it.each(["lost-reply", "reconnect-resend", "compaction-away"] as const)(
+    "does not create a false draft for a sequential rename after %s",
+    (mode) => {
+      const r = room();
+      const ada = r.arrive("Ada");
+      const bo = r.arrive("Bo");
+      ada.board.addItem("Bring snacks");
+      settle();
+      const snacks = ada.board.content.items[0]!;
+
+      if (mode === "lost-reply" || mode === "reconnect-resend") {
+        ada.heldReplies = [];
+        ada.board.setItemText(snacks.id, "Ada's crisps");
+        settle();
+        expect(bo.board.content.items[0]!.text).toBe("Ada's crisps");
+        if (mode === "reconnect-resend") r.drop(ada);
+
+        // Bo sequentially renames Ada's text twice (two separate flushed updates).
+        bo.board.setItemText(snacks.id, "Bo's chips");
+        settle();
+        bo.board.setItemText(snacks.id, "Bo's chips and dip");
+        settle();
+
+        ada.heldReplies = null;
+        if (mode === "lost-reply") {
+          vi.advanceTimersByTime(BOARD_ACK_MS + BOARD_FLUSH_MS);
+        } else {
+          r.rejoin(ada);
+        }
+        settle();
+      } else {
+        // Acked rename, then Ada drops, Bo sequentially renames twice, and compaction runs while away.
+        ada.board.setItemText(snacks.id, "Ada's crisps");
+        settle();
+        expect(ada.board.unsent).toBe(false);
+        r.drop(ada);
+
+        bo.board.setItemText(snacks.id, "Bo's chips");
+        settle();
+        bo.board.setItemText(snacks.id, "Bo's chips and dip");
+        settle();
+
+        const seed = new Y.Doc();
+        const compactRow = new Y.Map();
+        for (const [key, value] of Object.entries({
+          id: "c-seq-away", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+        })) compactRow.set(key, value);
+        seed.getArray("items").push([compactRow]);
+        const seeder = r.arrive("Seed");
+        r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+        seed.destroy();
+
+        r.rejoin(ada);
+        settle();
+      }
+
+      expect(ada.board.content.items.find((i) => i.id === snacks.id)!.text).toBe("Bo's chips and dip");
+      expect(ada.board.refusedItems).toEqual([]);
+      expect(ada.notices).toEqual([]);
+    },
+  );
+
   it.each([false, true])("gives a notice when a queued move loses both anchors (compacted: %s)", (compact) => {
     const r = room();
     const ada = r.arrive("Ada");

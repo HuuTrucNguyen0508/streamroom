@@ -20,6 +20,9 @@ export const MAX_NOTES = 20_000;
 export const MAX_BOARD_POSITION = 15 * 1024;
 export const BOARD_COMPACT_POSITION = 96;
 export const BOARD_POSITION_RE = /^[0-9A-Za-z]+$/;
+/** Checklist item text version nonce and bounded ancestor trail for concurrent-rename detection. */
+export const BOARD_TEXT_VER_RE = /^[A-Za-z0-9_-]{8,32}$/;
+export const MAX_TEXT_ANCESTRY = 32;
 /** Board updates per member: a burst of this many, refilled at one per BOARD_REFILL_MS. */
 export const BOARD_BURST = 30;
 export const BOARD_REFILL_MS = 100;

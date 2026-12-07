@@ -14,6 +14,7 @@ import {
   BOARD_REFILL_MS,
   BOARD_ROOM_BURST,
   BOARD_ROOM_REFILL_MS,
+  BOARD_TEXT_VER_RE,
   BOARD_TOKEN_BYTES,
   MAX_BOARD_ITEMS,
   MAX_BOARD_NEW_CLIENTS,
@@ -25,6 +26,7 @@ import {
   MAX_BOARD_WRITERS,
   MAX_ITEM_TEXT,
   MAX_NOTES,
+  MAX_TEXT_ANCESTRY,
   boardUpdateCost,
   fromBase64,
   orderKey,
@@ -662,7 +664,9 @@ function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof 
     if (part.deleted) continue;
     if (!(part.content instanceof Y.ContentType)) return invalid;
     const item = part.content.type;
-    if (!(item instanceof Y.Map) || item.size !== 6 || item._start !== null) return invalid;
+    if (!(item instanceof Y.Map) || item._start !== null) return invalid;
+    const hasTv = item.has("tv") || item.has("tvBase");
+    if (item.size !== (hasTv ? 8 : 6)) return invalid;
     const id: unknown = item.get("id");
     const text: unknown = item.get("text");
     const pos: unknown = item.get("pos");
@@ -675,6 +679,13 @@ function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof 
       ? pos.length <= MAX_BOARD_POSITION && BOARD_POSITION_RE.test(pos)
       : typeof pos === "number" && Number.isFinite(pos);
     if (!validPosition) return invalid;
+    if (hasTv) {
+      const tv: unknown = item.get("tv");
+      const tvBase: unknown = item.get("tvBase");
+      if (typeof tv !== "string" || !BOARD_TEXT_VER_RE.test(tv)) return invalid;
+      if (!Array.isArray(tvBase) || tvBase.length > MAX_TEXT_ANCESTRY
+        || !tvBase.every((v) => typeof v === "string" && BOARD_TEXT_VER_RE.test(v))) return invalid;
+    }
     if (text.length > MAX_ITEM_TEXT) return full(`An item can be ${MAX_ITEM_TEXT} characters long.`);
     ids.add(id);
   }
@@ -817,7 +828,7 @@ function compactBoard(doc: Y.Doc): { encoded: Uint8Array; client: number } {
   const client = compact.clientID;
   compact.getArray("items").push(items.map(({ item }, index) => {
     const row = new Y.Map<unknown>();
-    for (const [field, value] of item.entries()) row.set(field, value);
+    for (const [field, value] of item.entries()) row.set(field, Array.isArray(value) ? [...value] : value);
     // Fixed-width keys leave room between neighbours and on either end.
     row.set("pos", ((index + 1) * 32).toString(36).padStart(3, "0"));
     return row;
