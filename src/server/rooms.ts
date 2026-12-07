@@ -7,6 +7,7 @@ import {
   BOARD_BURST,
   BOARD_COMPACT_BURST,
   BOARD_COMPACT_BYTES,
+  BOARD_COMPACT_GROWTH_BYTES,
   BOARD_COMPACT_POSITION,
   BOARD_COMPACT_REFILL_MS,
   BOARD_POSITION_RE,
@@ -153,7 +154,7 @@ interface Room {
   /** Tells this room apart from a later one at the same invite after it empties. */
   instance: string;
   /** The shared checklist and notes. Like chat, it lives only as long as the room has members. */
-  board: { encoded: Uint8Array; generation: number; receipts: Map<string, BoardSettlement>; owners: Map<number, string>; bucket: Bucket; compactBucket: Bucket };
+  board: { encoded: Uint8Array; compactedBytes: number; generation: number; receipts: Map<string, BoardSettlement>; owners: Map<number, string>; bucket: Bucket; compactBucket: Bucket };
 }
 
 interface Departed {
@@ -299,7 +300,7 @@ export class Rooms {
       room = {
         id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
-          encoded: Uint8Array.of(0, 0), generation: 0, receipts: new Map(), owners: new Map(),
+          encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(),
           bucket: { tokens: ROOM_BOARD_LIMIT.burst, refilledAt: now },
           compactBucket: { tokens: ROOM_COMPACT_LIMIT.burst, refilledAt: now },
         },
@@ -507,7 +508,9 @@ export class Rooms {
       let encoded = Y.encodeStateAsUpdate(next);
       let compactClient: number | null = null;
       const items = next.getArray<Y.Map<unknown>>("items");
-      const compact = encoded.byteLength >= BOARD_COMPACT_BYTES
+      const sizeTrigger = Math.max(BOARD_COMPACT_BYTES, board.compactedBytes + BOARD_COMPACT_GROWTH_BYTES);
+      const compact = encoded.byteLength >= sizeTrigger
+        || encoded.byteLength > MAX_BOARD_STATE_BYTES
         || items.toArray().some((item) => String(item.get("pos")).length >= BOARD_COMPACT_POSITION)
         || board.owners.size + introduced.length > MAX_BOARD_OWNERS;
       if (compact) {
@@ -518,8 +521,10 @@ export class Rooms {
       }
       if (encoded.byteLength > MAX_BOARD_STATE_BYTES) return refuse({ code: "board_full", message: "The board has reached its storage limit." });
       board.encoded = encoded;
-      if (compactClient !== null) board.owners = new Map([[compactClient, ""]]);
-      else for (const client of introduced) board.owners.set(client, writer);
+      if (compactClient !== null) {
+        board.owners = new Map([[compactClient, ""]]);
+        board.compactedBytes = encoded.byteLength;
+      } else for (const client of introduced) board.owners.set(client, writer);
       remember({ seq, generation, code: "ok" });
       if (compact) {
         const generation = ++board.generation;

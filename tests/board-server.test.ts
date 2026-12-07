@@ -4,6 +4,8 @@ import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { SignalingSession } from "../src/server/signaling.ts";
 import {
   BOARD_COMPACT_BURST,
+  BOARD_COMPACT_BYTES,
+  BOARD_COMPACT_GROWTH_BYTES,
   BOARD_COMPACT_POSITION,
   BOARD_COMPACT_REFILL_MS,
   BOARD_ROOM_BURST,
@@ -13,11 +15,13 @@ import {
   MAX_BOARD_OWNERS,
   MAX_BOARD_STATE_BYTES,
   MAX_BOARD_UPDATE_BYTES,
+  MAX_ITEM_TEXT,
   MAX_NOTES,
   fromBase64,
   toBase64,
 } from "../src/shared/board.ts";
 import { parseClientMessage, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
+import { BALLOT_PREFIX, MAX_VOTES, MAX_VOTE_OPTION, MAX_VOTE_OPTIONS, MAX_VOTE_QUESTION, voterKey } from "../src/shared/votes.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const state: MemberState = { muted: false, hasMic: true, share: null };
@@ -626,5 +630,133 @@ describe("Rooms board", () => {
     expect(sent(sendBoard(rooms, "b", multiClientUpdate([30_000]), 2, 1), "b")).toEqual([
       { t: "board-reply", seq: 2, code: "ok" },
     ]);
+  });
+
+  it("does not compact a large live board on every edit once compacted size exceeds 192 KiB", () => {
+    const { rooms, now } = setup();
+    const secretOf = (who: string) => `${who}${"_".repeat(22)}`.slice(0, 22);
+    const aJoin = rooms.join("a", ROOM, "Ada", state, null, false, undefined, secretOf("ada"));
+    if (!aJoin.ok) throw new Error("join failed");
+    const ada = client();
+    // Build a valid live board whose compacted size exceeds BOARD_COMPACT_BYTES (192 KiB):
+    // 20,000 3-byte notes (~60 KiB) + 100 3-byte items (~60 KiB) + 10 votes with 6 options & ballots (~80+ KiB).
+    ada.doc.getText("notes").insert(0, "字".repeat(MAX_NOTES - 50));
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    now.t += 2_000;
+    ada.doc.getArray("items").push(Array.from({ length: MAX_BOARD_ITEMS }, (_, i) => row(`item-${i}`, { text: "行".repeat(MAX_ITEM_TEXT), by: "Ada" })));
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 2, 0), "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    now.t += 2_000;
+
+    // Add 10 votes with 6 long multi-byte options each.
+    const adaKey = voterKey(ROOM, secretOf("ada"));
+    const options = Array.from({ length: MAX_VOTE_OPTIONS }, (_, o) => ({ id: `opt${o}`, text: "選".repeat(MAX_VOTE_OPTION) }));
+    for (let v = 0; v < MAX_VOTES; v++) {
+      const vote = new Y.Map<unknown>();
+      for (const [k, val] of Object.entries({
+        id: `vote-${v}`, question: "問".repeat(MAX_VOTE_QUESTION), options, creator: adaKey, by: "Ada", closed: false, closedBy: null,
+      })) vote.set(k, val);
+      ada.doc.getArray("votes").push([vote]);
+    }
+    now.t += 2_000;
+    let gen = 0;
+    let seq = 3;
+    const voteReply = sent(sendBoard(rooms, "a", ada.updates.splice(0).reduce((a, b) => toBase64(Y.mergeUpdates([fromBase64(a)!, fromBase64(b)!]))), seq++, gen), "a")[0];
+    if (voteReply?.t === "board-snapshot") {
+      gen = voteReply.generation;
+      ada.doc.destroy();
+      const fresh = client(voteReply.board);
+      ada.doc = fresh.doc;
+      ada.updates.length = 0;
+      ada.doc.on("update", (u: Uint8Array) => ada.updates.push(toBase64(u)));
+    }
+
+    // Add voters with long multi-byte names across the 10 votes so live compacted bytes exceed BOARD_COMPACT_BYTES.
+    // Close votes after adding enough ballots so ballots stay frozen even under leaving-withdraws-vote.
+    let compactedAt: number | null = null;
+    for (let vIdx = 0; vIdx < 45; vIdx++) {
+      const name = `名${vIdx}`.padEnd(32, "漢");
+      const conn = `voter-${vIdx}`;
+      const r = rooms.join(conn, ROOM, name, state, null, false, undefined, secretOf(conn));
+      if (!r.ok) throw new Error("voter join failed");
+      const joined = sent(r.effects, conn).find((m) => m.t === "joined");
+      if (joined?.t !== "joined") throw new Error("missing joined");
+      const vTab = client(joined.board);
+      const vk = voterKey(ROOM, secretOf(conn));
+      vTab.doc.transact(() => {
+        for (const vote of vTab.doc.getArray<Y.Map<unknown>>("votes").toArray()) {
+          vote.set(BALLOT_PREFIX + vk, { option: "opt0", name });
+        }
+      });
+      now.t += 200;
+      const effects = rooms.board(conn, { t: "board", seq: 1, generation: joined.boardGeneration, update: vTab.updates[0]! });
+      const msg = sent(effects, conn)[0];
+      if (msg?.t === "board-snapshot") {
+        gen = msg.generation;
+        compactedAt = fromBase64(msg.board)!.byteLength;
+      }
+      rooms.leave(conn, false);
+      if (compactedAt !== null && compactedAt > BOARD_COMPACT_BYTES) break;
+    }
+    expect(compactedAt).not.toBeNull();
+    expect(compactedAt!).toBeGreaterThan(BOARD_COMPACT_BYTES);
+    expect(compactedAt!).toBeLessThan(MAX_BOARD_STATE_BYTES);
+
+    // Freeze all votes so closed ballots remain live indefinitely.
+    const closer = rooms.join("closer", ROOM, "Ada", state, null, false, undefined, secretOf("ada"));
+    if (!closer.ok) throw new Error("closer join failed");
+    const closerJoined = sent(closer.effects, "closer").find((m) => m.t === "joined");
+    if (closerJoined?.t !== "joined") throw new Error("missing joined");
+    const closerTab = client(closerJoined.board);
+    closerTab.doc.transact(() => {
+      for (const vote of closerTab.doc.getArray<Y.Map<unknown>>("votes").toArray()) {
+        vote.set("closed", true);
+        vote.set("closedBy", "Ada");
+      }
+    });
+    now.t += 2_000;
+    const closeMsg = sent(rooms.board("closer", { t: "board", seq: 1, generation: closerJoined.boardGeneration, update: closerTab.updates[0]! }), "closer")[0];
+    expect(closeMsg).toMatchObject({ code: "ok" });
+    rooms.leave("closer", true);
+
+    // Join a fresh editor on the compacted generation (> 192 KiB live) and make more than BOARD_COMPACT_BURST
+    // consecutive small edits at the same timestamp: none should trigger compaction or board_slow_down.
+    const editorJoin = rooms.join("editor", ROOM, "Editor", state, null);
+    if (!editorJoin.ok) throw new Error("editor join failed");
+    const editorJoined = sent(editorJoin.effects, "editor").find((m) => m.t === "joined");
+    if (editorJoined?.t !== "joined") throw new Error("missing joined");
+    const editor = client(editorJoined.board);
+    const startGen = editorJoined.boardGeneration;
+
+    for (let i = 0; i < BOARD_COMPACT_BURST + 4; i++) {
+      editor.doc.getText("notes").insert(0, "a");
+      const reply = sent(rooms.board("editor", { t: "board", seq: i + 1, generation: startGen, update: editor.updates.pop()! }), "editor");
+      expect(reply).toEqual([{ t: "board-reply", seq: i + 1, code: "ok" }]);
+    }
+
+    // Once accumulated history exceeds compactedBytes + BOARD_COMPACT_GROWTH_BYTES (or hard cap), compaction triggers again.
+    let reCompacted = false;
+    let editorSeq = BOARD_COMPACT_BURST + 5;
+    let offset = 0;
+    for (let i = 0; i < 60 && !reCompacted; i++) {
+      now.t += 2_000;
+      const notes = editor.doc.getText("notes");
+      editor.doc.transact(() => {
+        for (let k = 0; k < 120; k++) {
+          const at = (offset++ * 2) % (notes.length - 1);
+          notes.delete(at, 1);
+          notes.insert(at, "音");
+        }
+      });
+      const update = toBase64(Y.mergeUpdates(editor.updates.splice(0).map((u) => fromBase64(u)!)));
+      const reply = sent(rooms.board("editor", { t: "board", seq: editorSeq++, generation: startGen, update }), "editor")[0];
+      if (reply?.t === "board-snapshot") {
+        expect(reply.generation).toBe(startGen + 1);
+        reCompacted = true;
+      } else {
+        expect(reply).toMatchObject({ t: "board-reply", code: "ok" });
+      }
+    }
+    expect(reCompacted).toBe(true);
+    expect(BOARD_COMPACT_GROWTH_BYTES).toBeGreaterThan(0);
   });
 });

@@ -4,6 +4,8 @@
 export const MAX_BOARD_STATE_BYTES = 256 * 1024;
 export const MAX_BOARD_UPDATE_BYTES = MAX_BOARD_STATE_BYTES;
 export const BOARD_COMPACT_BYTES = MAX_BOARD_STATE_BYTES * 0.75;
+/** After compaction, don't compact for size again until the encoded board grows by at least this much. */
+export const BOARD_COMPACT_GROWTH_BYTES = 32 * 1024;
 export const BOARD_TOKEN_BYTES = 16 * 1024;
 export const BOARD_MAX_UPDATE_BASE64 = Math.ceil(MAX_BOARD_UPDATE_BYTES / 3) * 4;
 export const MAX_BOARD_WRITERS = 256;
