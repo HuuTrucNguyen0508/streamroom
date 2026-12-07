@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { MAX_ITEM_TEXT, MAX_NOTES } from "../../shared/board.ts";
 import { REFUSALS, boardMarkdown, mapIndex, rebaseSplice, textSplice, type BoardItem, type BoardRefusal, type NotesChange } from "../rtc/board.ts";
 import type { Call, CallView } from "../rtc/call.ts";
+import { BoardVotes } from "./BoardVotes.tsx";
 import { useSidePanelFit } from "./hooks.ts";
 import { ArrowDownIcon, ArrowUpIcon, CloseIcon, DownloadIcon, PlusIcon } from "./icons.tsx";
 
@@ -36,7 +37,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const [said, setSaid] = useState<{ text: string; n: number } | null>(null);
   const say = (text: string) => setSaid((s) => ({ text, n: (s?.n ?? 0) + 1 }));
   const refused = (why: BoardRefusal | null) => { if (why) say(REFUSALS[why]); return why !== null; };
-  const { items, notes, refusedNotes } = view.board;
+  const { items, notes, refusedNotes, votes } = view.board;
   const done = items.filter((i) => i.done).length;
 
   useEffect(() => {
@@ -223,6 +224,8 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
       </header>
 
       <div class="board-body">
+        <BoardVotes call={call} votes={votes} isHost={view.isHost} refused={refused} say={say} />
+
         <section class="board-section" aria-labelledby="board-checklist">
           <div class="board-section-head">
             <h3 id="board-checklist" class="board-heading">Checklist</h3>
