@@ -23,6 +23,7 @@ import {
   MAX_BOARD_OWNERS,
   MAX_BOARD_POSITION,
   MAX_BOARD_SPLIT_PIECES,
+  MAX_BOARD_STAGED_BYTES,
   MAX_BOARD_STATE_BYTES,
   MAX_BOARD_UPDATE_BYTES,
   MAX_BOARD_UPDATE_DELETE_RANGES,
@@ -155,7 +156,7 @@ interface StagedSplit {
   count: number;
   bytes: number;
   structs: number;
-  pieces: { seq: number; bytes: Uint8Array; decoded: ReturnType<typeof Y.decodeUpdate> }[];
+  pieces: { seq: number; bytes: Uint8Array }[];
   updatedAt: number;
 }
 
@@ -531,33 +532,63 @@ export class Rooms {
     if (receipt) remember(receipt);
     const match = receipt?.seq === seq && receipt.generation === generation ? receipt : null;
     const sameGeneration = generation === board.generation;
+    const existingStage = board.staged.get(writer);
+    const lastStagedSeq = existingStage?.pieces.at(-1)?.seq ?? 0;
+    const validSplit = split === undefined || (
+      BOARD_SPLIT_ID_RE.test(split.id)
+      && Number.isSafeInteger(split.index) && split.index >= 0
+      && Number.isSafeInteger(split.count) && split.count >= 2 && split.count <= MAX_BOARD_SPLIT_PIECES
+      && split.index < split.count
+    );
+    const stagedDuplicate = sameGeneration && validSplit && split !== undefined && existingStage !== undefined
+      && existingStage.id === split.id
+      && existingStage.generation === generation
+      && existingStage.count === split.count
+      && split.index < existingStage.pieces.length
+      && existingStage.pieces[split.index]?.seq === seq;
+    const stagedNext = sameGeneration && validSplit && split !== undefined && existingStage !== undefined
+      && existingStage.id === split.id
+      && existingStage.generation === generation
+      && existingStage.count === split.count
+      && split.index === existingStage.pieces.length
+      && seq > lastStagedSeq;
     const duplicateOk = sameGeneration && match?.code === "ok";
     const replay = !sameGeneration || seq <= (receipt?.seq ?? 0);
-    const cost = duplicateOk
+    const missingStage = sameGeneration && !replay && validSplit && split !== undefined && split.index > 0 && !existingStage;
+    const snapshotCost = Math.max(1, Math.ceil(board.encoded.byteLength / BOARD_TOKEN_BYTES));
+    const cost = duplicateOk || stagedDuplicate
       ? 1
-      : replay
-        ? Math.max(1, Math.ceil(board.encoded.byteLength / BOARD_TOKEN_BYTES))
+      : replay || missingStage
+        ? snapshotCost
         : boardUpdateCost(update);
     refill(member.buckets.board, LIMITS.board, now);
     refill(board.bucket, ROOM_BOARD_LIMIT, now);
     if (member.buckets.board.tokens < cost || board.bucket.tokens < cost) {
+      if (stagedDuplicate || stagedNext) existingStage!.updatedAt = now;
       return reply({ t: "board-reply", seq, code: "board_slow_down" });
     }
     member.buckets.board.tokens -= cost;
     board.bucket.tokens -= cost;
+    if (stagedDuplicate) {
+      existingStage!.updatedAt = now;
+      return reply({ t: "board-reply", seq, code: "ok" });
+    }
     if (duplicateOk) {
       return reply(okReply());
     }
     if (match && match.code !== "ok") {
       return reply({ t: "board-reply", seq, code: match.code, message: match.message, ...snapshot() });
     }
-    if (replay) return reply({ t: "board-reply", seq, code: "board_stale", ...snapshot() });
+    if (replay || missingStage) return reply({ t: "board-reply", seq, code: "board_stale", ...snapshot() });
 
     const refuse = (problem: BoardRejection): Effect[] => {
       board.staged.delete(writer);
       remember({ seq, generation, ...problem });
       return reply({ t: "board-reply", seq, ...problem, ...snapshot() });
     };
+    if (!validSplit || (existingStage !== undefined && seq <= lastStagedSeq)) {
+      return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+    }
     const bytes = fromBase64(update);
     const decoded = bytes ? decodeAllowedUpdate(bytes, board.owners, writer) : null;
     if (!bytes || !decoded) {
@@ -568,26 +599,24 @@ export class Rooms {
     let batchDecoded: ReturnType<typeof Y.decodeUpdate>[] = [decoded];
     let staged: StagedSplit | undefined;
     if (split !== undefined) {
-      if (!BOARD_SPLIT_ID_RE.test(split.id)
-        || !Number.isSafeInteger(split.index) || split.index < 0
-        || !Number.isSafeInteger(split.count) || split.count < 2 || split.count > MAX_BOARD_SPLIT_PIECES
-        || split.index >= split.count) {
-        return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
-      }
       if (split.index === 0) {
+        let roomStagedBytes = 0;
+        for (const [w, s] of board.staged) if (w !== writer) roomStagedBytes += s.bytes;
+        if (roomStagedBytes + bytes.byteLength > MAX_BOARD_STAGED_BYTES) {
+          return reply({ t: "board-reply", seq, code: "board_slow_down" });
+        }
         board.staged.set(writer, {
           id: split.id,
           generation,
           count: split.count,
           bytes: bytes.byteLength,
           structs: decoded.structs.length,
-          pieces: [{ seq, bytes, decoded }],
+          pieces: [{ seq, bytes }],
           updatedAt: now,
         });
-        remember({ seq, generation, code: "ok" });
         return reply({ t: "board-reply", seq, code: "ok" });
       }
-      staged = board.staged.get(writer);
+      staged = existingStage;
       if (!staged
         || staged.id !== split.id
         || staged.generation !== generation
@@ -598,15 +627,20 @@ export class Rooms {
         return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
       }
       if (split.index < split.count - 1) {
-        staged.pieces.push({ seq, bytes, decoded });
+        let roomStagedBytes = 0;
+        for (const s of board.staged.values()) roomStagedBytes += s.bytes;
+        if (roomStagedBytes + bytes.byteLength > MAX_BOARD_STAGED_BYTES) {
+          staged.updatedAt = now;
+          return reply({ t: "board-reply", seq, code: "board_slow_down" });
+        }
+        staged.pieces.push({ seq, bytes });
         staged.bytes += bytes.byteLength;
         staged.structs += decoded.structs.length;
         staged.updatedAt = now;
-        remember({ seq, generation, code: "ok" });
         return reply({ t: "board-reply", seq, code: "ok" });
       }
       batchBytes = [...staged.pieces.map((p) => p.bytes), bytes];
-      batchDecoded = [...staged.pieces.map((p) => p.decoded), decoded];
+      batchDecoded = [...staged.pieces.map((p) => Y.decodeUpdate(p.bytes)), decoded];
     } else {
       board.staged.delete(writer);
     }

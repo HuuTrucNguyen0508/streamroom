@@ -3,11 +3,13 @@ import { describe, expect, it } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { SignalingSession } from "../src/server/signaling.ts";
 import {
+  BOARD_BURST,
   BOARD_COMPACT_BURST,
   BOARD_COMPACT_BYTES,
   BOARD_COMPACT_GROWTH_BYTES,
   BOARD_COMPACT_POSITION,
   BOARD_COMPACT_REFILL_MS,
+  BOARD_REFILL_MS,
   BOARD_ROOM_BURST,
   BOARD_SPLIT_TIMEOUT_MS,
   BOARD_TOKEN_BYTES,
@@ -15,6 +17,7 @@ import {
   MAX_BOARD_NEW_CLIENTS,
   MAX_BOARD_OWNERS,
   MAX_BOARD_SPLIT_PIECES,
+  MAX_BOARD_STAGED_BYTES,
   MAX_BOARD_STATE_BYTES,
   MAX_BOARD_UPDATE_BYTES,
   MAX_BOARD_UPDATE_DELETE_RANGES,
@@ -1019,7 +1022,7 @@ describe("Rooms board", () => {
     expect(boardText(join(rooms, "p2").board)).toBe("replaced");
     rooms.leave("p2", true);
 
-    // Timeout drops a staged split so a late second piece is refused without touching the board.
+    // Timeout drops a staged split so a late second piece gets a recoverable board_stale without touching the board.
     const tDoc = client(join(rooms, "p3").board);
     rooms.leave("p3", true);
     tDoc.updates.length = 0;
@@ -1032,31 +1035,35 @@ describe("Rooms board", () => {
     now.t += BOARD_SPLIT_TIMEOUT_MS + 1;
     rooms.sweep();
     expect(sent(rooms.board("a", { t: "board", seq: 5, generation: 0, update: tp1, split: { id: "grp_timeout", index: 1, count: 2 } }), "a"))
-      .toMatchObject([{ t: "board-reply", seq: 5, code: "board_invalid" }]);
+      .toMatchObject([{ t: "board-reply", seq: 5, code: "board_stale", settled: { seq: 3, generation: 0, code: "ok" } }]);
     expect(boardText(join(rooms, "p4").board)).toBe("replaced");
     rooms.leave("p4", true);
 
-    // Leave drops a staged split; reconnecting and sending index 1 directly is refused.
+    // Leave drops a staged split; reconnecting reports no fake settled receipt for the discarded piece,
+    // and sending index 1 directly gets a recoverable board_stale.
     const writer = "AAAAAAAAAAAAAAAAAAAA99";
     join(rooms, "c1", null, writer);
     expect(sent(rooms.board("c1", { t: "board", seq: 1, generation: 0, update: tp0, split: { id: "grp_leave1", index: 0, count: 2 } }), "c1"))
       .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
     rooms.leave("c1");
-    join(rooms, "c2", null, writer);
+    const c2Joined = join(rooms, "c2", null, writer);
+    expect(c2Joined.boardSettled).toBeNull();
     expect(sent(rooms.board("c2", { t: "board", seq: 2, generation: 0, update: tp1, split: { id: "grp_leave1", index: 1, count: 2 } }), "c2"))
-      .toMatchObject([{ t: "board-reply", seq: 2, code: "board_invalid" }]);
+      .toMatchObject([{ t: "board-reply", seq: 2, code: "board_stale", settled: null }]);
     rooms.leave("c2", true);
     expect(boardText(join(rooms, "p5").board)).toBe("replaced");
     rooms.leave("p5", true);
 
-    // Compaction clears staged splits from other writers.
+    // Compaction clears staged splits from other writers without overwriting their real prior receipt.
     expect(sent(rooms.board("a", { t: "board", seq: 6, generation: 0, update: tp0, split: { id: "grp_compact", index: 0, count: 2 } }), "a"))
       .toEqual([{ t: "board-reply", seq: 6, code: "ok" }]);
     const compactor = client();
     compactor.doc.getArray("items").push([row("c-split", { pos: "V".repeat(BOARD_COMPACT_POSITION) })]);
-    expect(sent(sendBoard(rooms, "b", compactor.updates.pop()!, 1, 0), "b")).toMatchObject([{ t: "board-snapshot", generation: 1 }]);
+    const compactEffects = sendBoard(rooms, "b", compactor.updates.pop()!, 1, 0);
+    expect(sent(compactEffects, "b")).toMatchObject([{ t: "board-snapshot", generation: 1 }]);
+    expect(sent(compactEffects, "a")).toMatchObject([{ t: "board-snapshot", generation: 1, settled: { seq: 3, generation: 0, code: "ok" } }]);
     expect(sent(rooms.board("a", { t: "board", seq: 7, generation: 1, update: tp1, split: { id: "grp_compact", index: 1, count: 2 } }), "a"))
-      .toMatchObject([{ t: "board-reply", seq: 7, code: "board_invalid" }]);
+      .toMatchObject([{ t: "board-reply", seq: 7, code: "board_stale" }]);
     expect(boardText(join(rooms, "p6").board)).toBe("replaced");
     rooms.leave("p6", true);
 
@@ -1064,5 +1071,93 @@ describe("Rooms board", () => {
     expect(sent(rooms.board("b", {
       t: "board", seq: 2, generation: 1, update: tp0, split: { id: "grp_toomany", index: 0, count: MAX_BOARD_SPLIT_PIECES + 1 },
     }), "b")).toMatchObject([{ t: "board-reply", seq: 2, code: "board_invalid" }]);
+  });
+
+  it("deduplicates still-staged retries, refreshes timeout on retries and slow_down, requires increasing seq, and caps staged memory", () => {
+    const now = { t: 0 };
+    const rooms = new Rooms({ now: () => now.t, maxMembers: 10 });
+    const aWriter = "AAAAAAAAAAAAAAAAAAAA01";
+    join(rooms, "a", null, aWriter);
+    join(rooms, "b");
+
+    // Commit seq 1 so Ada has a real prior receipt.
+    const seed = client();
+    seed.doc.getText("notes").insert(0, "hello world");
+    expect(sent(sendBoard(rooms, "a", seed.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    const ada = client(join(rooms, "p0").board);
+    rooms.leave("p0", true);
+    ada.updates.length = 0;
+    ada.doc.getText("notes").delete(6, 5);
+    const piece0 = ada.updates.pop()!;
+    ada.doc.transact(() => {
+      ada.doc.getText("notes").delete(0, 6);
+      ada.doc.getText("notes").insert(0, "done");
+    });
+    const piece1 = ada.updates.pop()!;
+
+    // Stage piece 0 (seq 2). Prior receipt remains seq 1.
+    expect(sent(rooms.board("a", { t: "board", seq: 2, generation: 0, update: piece0, split: { id: "grp_retry1", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    // Retry piece 0 at 10 s: deduplicated against board.staged and refreshes updatedAt.
+    now.t += 10_000;
+    expect(sent(rooms.board("a", { t: "board", seq: 2, generation: 0, update: piece0, split: { id: "grp_retry1", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    // Another 10 s (20 s since initial stage, 10 s since retry): still alive!
+    now.t += 10_000;
+    rooms.sweep();
+    // Advancing with non-increasing seq is refused as board_invalid (and clears the stage).
+    expect(sent(rooms.board("a", { t: "board", seq: 2, generation: 0, update: piece1, split: { id: "grp_retry1", index: 1, count: 2 } }), "a"))
+      .toMatchObject([{ t: "board-reply", seq: 2, code: "board_invalid" }]);
+
+    // Stage a new group (seq 3), let it expire (>15 s), then retry piece 0 (seq 3):
+    // because seq 3 was NOT recorded as a committed ok receipt, piece 0 re-stages cleanly and piece 1 commits!
+    expect(sent(rooms.board("a", { t: "board", seq: 3, generation: 0, update: piece0, split: { id: "grp_retry2", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+    now.t += BOARD_SPLIT_TIMEOUT_MS + 1;
+    rooms.sweep();
+    expect(sent(rooms.board("a", { t: "board", seq: 3, generation: 0, update: piece0, split: { id: "grp_retry2", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+
+    // Drain Ada's board bucket with a large staged attempt on a separate group? Instead drain via benign no-op?
+    // Drain Ada's bucket with repeated retries of piece 0 (each costs 1 token) so piece 1 hits board_slow_down.
+    now.t += 10_000;
+    for (let i = 0; i < BOARD_BURST; i++) {
+      rooms.board("a", { t: "board", seq: 3, generation: 0, update: piece0, split: { id: "grp_retry2", index: 0, count: 2 } });
+    }
+    expect(sent(rooms.board("a", { t: "board", seq: 4, generation: 0, update: piece1, split: { id: "grp_retry2", index: 1, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 4, code: "board_slow_down" }]);
+    // Wait 10 s (past 15 s since initial re-stage if slow_down hadn't refreshed updatedAt), then commit piece 1.
+    now.t += 10_000;
+    rooms.sweep();
+    expect(sent(rooms.board("a", { t: "board", seq: 4, generation: 0, update: piece1, split: { id: "grp_retry2", index: 1, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 4, code: "ok" }]);
+    expect(boardText(join(rooms, "p1").board)).toBe("done");
+    rooms.leave("p1", true);
+
+    // Room-wide staging cap: 3 members each trying to stage ~240 KiB cannot exceed MAX_BOARD_STAGED_BYTES (512 KiB).
+    const bigDoc = new Y.Doc();
+    bigDoc.getText("notes").insert(0, "x".repeat(MAX_BOARD_UPDATE_BYTES - 1024));
+    const bigPiece = toBase64(Y.encodeStateAsUpdate(bigDoc));
+    bigDoc.destroy();
+    expect(fromBase64(bigPiece)!.byteLength * 2).toBeLessThanOrEqual(MAX_BOARD_STAGED_BYTES);
+    expect(fromBase64(bigPiece)!.byteLength * 3).toBeGreaterThan(MAX_BOARD_STAGED_BYTES);
+
+    join(rooms, "m1");
+    join(rooms, "m2");
+    join(rooms, "m3");
+    now.t += BOARD_REFILL_MS * BOARD_BURST;
+    expect(sent(rooms.board("m1", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m1", index: 0, count: 2 } }), "m1"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    expect(sent(rooms.board("m2", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m2", index: 0, count: 2 } }), "m2"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    expect(sent(rooms.board("m3", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m3", index: 0, count: 2 } }), "m3"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "board_slow_down" }]);
+
+    // After timeout + sweep drops m1 and m2's staged splits, m3 can stage normally.
+    now.t += BOARD_SPLIT_TIMEOUT_MS + 1;
+    rooms.sweep();
+    expect(sent(rooms.board("m3", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m3", index: 0, count: 2 } }), "m3"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
   });
 });

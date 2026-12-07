@@ -1,7 +1,7 @@
 import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_UPDATE_DELETE_RANGES, MAX_BOARD_UPDATE_STRUCTS, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { BOARD_COMPACT_POSITION, BOARD_SPLIT_TIMEOUT_MS, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_UPDATE_DELETE_RANGES, MAX_BOARD_UPDATE_STRUCTS, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, compositionSplice, mapIndex, mapSplice, type NotesChange } from "../src/web/rtc/board.ts";
 
@@ -961,6 +961,61 @@ describe("Board sync", () => {
     expect(ada.board.content.notes).toBe("Replaced cleanly");
     expect(bo.board.content.notes).toBe("Replaced cleanly");
     expect(r.arrive("Fresh").board.content.notes).toBe("Replaced cleanly");
+    expect(ada.board.refusedNotes).toEqual([]);
+    expect(ada.notices).toEqual([]);
+  });
+
+  it("recovers automatically when a >15 s stall between split pieces expires server staging", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes("Recovered after stall")).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    const piece0 = ada.heldUpdates.shift()!;
+    expect(piece0.split).toMatchObject({ index: 0 });
+    // Deliver piece 0 so it stages on the server and queues piece 1.
+    r.deliverUpdate(ada, piece0);
+    vi.advanceTimersByTime(5);
+    expect(ada.heldUpdates).toHaveLength(1);
+    expect(ada.heldUpdates[0]!.split).toMatchObject({ index: 1 });
+
+    // Stall past BOARD_SPLIT_TIMEOUT_MS on a live socket, then deliver piece 1 and let recovery finish.
+    serverTime += BOARD_SPLIT_TIMEOUT_MS + 1000;
+    const held = ada.heldUpdates;
+    ada.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(ada, u);
+    for (let i = 0; i < 10 && ada.board.unsent; i++) {
+      serverTime += 1000;
+      settle();
+    }
+
+    expect(ada.board.content.notes).toBe("Recovered after stall");
+    expect(bo.board.content.notes).toBe("Recovered after stall");
+    expect(r.arrive("Fresh").board.content.notes).toBe("Recovered after stall");
     expect(ada.board.refusedNotes).toEqual([]);
     expect(ada.notices).toEqual([]);
   });
