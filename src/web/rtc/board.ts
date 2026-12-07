@@ -115,7 +115,7 @@ type Action =
   | { kind: "tick"; id: string; done: boolean; doneBy: string | null }
   | { kind: "remove"; id: string }
   | { kind: "move"; id: string; text: string; before: string | undefined; after: string | undefined }
-  | { kind: "notes"; base: string; splice: TextSplice }
+  | { kind: "notes"; base: string; splice: TextSplice; attempted?: string; splitGroup?: number }
   | { kind: "vote"; id: string; question: string; options: VoteOptionSpec[] }
   | { kind: "ballot"; vote: string; option: string | null; ver?: string; identity?: string; expectedVer?: string }
   | { kind: "close"; vote: string; identity?: string }
@@ -202,6 +202,7 @@ export class Board {
   private uncertainVoteIds: string[] = [];
   private ackedItemText = new Map<string, { client: number; clock: number; text: string }>();
   private draftId = 0;
+  private splitSeq = 0;
 
   constructor(private readonly options: BoardOptions) {}
 
@@ -406,12 +407,15 @@ export class Board {
     this.ackedItemText.clear();
     if (drop) this.uncertainVoteIds = [];
     let draft: Extract<Action, { kind: "notes" }> | undefined;
+    const failedSplitGroups = new Set<number>();
     const lostItems = new Map<string, string>();
     const overwrittenItems = new Map<string, string>();
     const lostVotes: Extract<Action, { kind: "vote" }>[] = [];
     for (const action of refusedBatch) {
-      if (action.kind === "notes") draft = action;
-      else if (action.kind === "vote") lostVotes.push(action);
+      if (action.kind === "notes") {
+        draft = action;
+        if (action.splitGroup !== undefined) failedSplitGroups.add(action.splitGroup);
+      } else if (action.kind === "vote") lostVotes.push(action);
       else if (action.kind === "add") {
         if (action.item.text.trim().length > 0) lostItems.set(action.item.id, action.item.text);
       } else if (action.kind === "text") {
@@ -425,7 +429,10 @@ export class Board {
     let uncertainNotice: string | null = null;
     if (uncertainKind === "notes") {
       const last = inFlight.at(-1);
-      if (last?.kind === "notes") draft = last;
+      if (last?.kind === "notes") {
+        draft = last;
+        if (last.splitGroup !== undefined) failedSplitGroups.add(last.splitGroup);
+      }
       uncertainNotice = "Couldn't confirm your notes edit. Review it in your unshared drafts.";
     } else if (uncertainKind === "vote") {
       const vote = inFlight[0] as Extract<Action, { kind: "vote" }>;
@@ -492,9 +499,13 @@ export class Board {
     let itemConflicts = 0;
     let itemOverwrites = 0;
     for (const { action } of later) {
+      if (action.kind === "notes" && action.splitGroup !== undefined && failedSplitGroups.has(action.splitGroup)) continue;
       const why = this.replay(action);
       if (why === null) continue;
-      if (action.kind === "notes") draft = action;
+      if (action.kind === "notes") {
+        draft = action;
+        if (action.splitGroup !== undefined) failedSplitGroups.add(action.splitGroup);
+      }
       if (action.kind === "text" && why === "item_gone") {
         if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
         itemConflicts++;
@@ -794,7 +805,7 @@ export class Board {
   private keepDraft(action: Action): void {
     if (action.kind === "notes") {
       const { start, removed, inserted } = action.splice;
-      const text = action.base.slice(0, start) + inserted + action.base.slice(start + removed);
+      const text = action.attempted ?? (action.base.slice(0, start) + inserted + action.base.slice(start + removed));
       this.drafts = [...this.drafts, { id: ++this.draftId, text }];
     }
   }
@@ -1025,8 +1036,16 @@ export class Board {
   }
 
   private edit(action: Action): BoardRefusal | null {
+    const queued = this.queue.length;
     const refusal = this.record(action);
-    if (refusal) return refusal;
+    if (refusal) {
+      if (this.queue.length !== queued) this.refresh();
+      if (action.kind === "notes") {
+        this.keepDraft(action);
+        this.options.changed(false);
+      }
+      return refusal;
+    }
     this.refresh();
     this.trackPending();
     this.schedule(BOARD_FLUSH_MS);
@@ -1045,7 +1064,11 @@ export class Board {
     const base = this.staging.getText("notes").toString();
     const splice = rebaseSplice(action.base, base, action.splice);
     if (splice === null) return "notes_conflict";
-    return this.record({ kind: "notes", base, splice });
+    return this.record({
+      kind: "notes", base, splice,
+      ...(action.attempted !== undefined ? { attempted: action.attempted } : {}),
+      ...(action.splitGroup !== undefined ? { splitGroup: action.splitGroup } : {}),
+    });
   }
 
   private record(action: Action): BoardRefusal | null {
@@ -1065,13 +1088,7 @@ export class Board {
       this.staging = new Y.Doc();
       Y.applyUpdate(this.staging, Y.encodeStateAsUpdate(this.doc));
       if (action.kind === "notes" && action.splice.removed > 1 && deleteRanges > MAX_BOARD_UPDATE_DELETE_RANGES) {
-        const { start, removed, inserted } = action.splice;
-        const firstHalf = Math.floor(removed / 2);
-        const secondHalf = removed - firstHalf;
-        const afterSecond = action.base.slice(0, start + firstHalf) + action.base.slice(start + removed);
-        const err1 = this.record({ kind: "notes", base: action.base, splice: { start: start + firstHalf, removed: secondHalf, inserted: "" } });
-        if (err1) return err1;
-        return this.record({ kind: "notes", base: afterSecond, splice: { start, removed: firstHalf, inserted } });
+        return this.recordSplitNotes(action);
       }
       return "sync_pending";
     }
@@ -1081,17 +1098,83 @@ export class Board {
     return null;
   }
 
+  private recordSplitNotes(action: Extract<Action, { kind: "notes" }>): BoardRefusal | null {
+    const notesLen = this.doc.getText("notes").length;
+    const finalLen = notesLen - action.splice.removed + action.splice.inserted.length;
+    if (finalLen > MAX_NOTES && finalLen > notesLen) return "notes_too_long";
+    const attempted = action.attempted
+      ?? (action.base.slice(0, action.splice.start) + action.splice.inserted + action.base.slice(action.splice.start + action.splice.removed));
+    const splitGroup = action.splitGroup ?? ++this.splitSeq;
+    const makeScratch = (encoded: Uint8Array): Y.Doc => {
+      const d = new Y.Doc();
+      Y.applyUpdate(d, encoded);
+      return d;
+    };
+    const pieces: QueuedUpdate[] = [];
+    let addedBytes = 0;
+    const state = { doc: makeScratch(Y.encodeStateAsUpdate(this.doc)) };
+    let committed = false;
+    const splitIntoTwo = (piece: Extract<Action, { kind: "notes" }>): BoardRefusal | null => {
+      const { start, removed, inserted } = piece.splice;
+      const firstHalf = Math.floor(removed / 2);
+      const secondHalf = removed - firstHalf;
+      const afterSecond = piece.base.slice(0, start + firstHalf) + piece.base.slice(start + removed);
+      const err1 = collect({
+        kind: "notes", base: piece.base,
+        splice: { start: start + firstHalf, removed: secondHalf, inserted: "" },
+        attempted, splitGroup,
+      });
+      if (err1) return err1;
+      return collect({
+        kind: "notes", base: afterSecond,
+        splice: { start, removed: firstHalf, inserted },
+        attempted, splitGroup,
+      });
+    };
+    const collect = (piece: Extract<Action, { kind: "notes" }>): BoardRefusal | null => {
+      const snap = Y.encodeStateAsUpdate(state.doc);
+      let bytes: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { bytes = u; };
+      state.doc.on("update", capture);
+      const refusal = state.doc.transact(() => applyNotesOn(state.doc, piece));
+      state.doc.off("update", capture);
+      if (!bytes) return refusal;
+      const { structs, deleteRanges } = updateComplexity(bytes);
+      if (bytes.byteLength <= MAX_BOARD_UPDATE_BYTES
+        && structs <= MAX_BOARD_UPDATE_STRUCTS
+        && deleteRanges <= MAX_BOARD_UPDATE_DELETE_RANGES) {
+        if (this.queuedBytes + addedBytes + bytes.byteLength > MAX_BOARD_PENDING_BYTES) return "sync_pending";
+        pieces.push({ action: piece, bytes, structs, deleteRanges });
+        addedBytes += bytes.byteLength;
+        return null;
+      }
+      if (piece.splice.removed > 1 && deleteRanges > MAX_BOARD_UPDATE_DELETE_RANGES) {
+        state.doc.destroy();
+        state.doc = makeScratch(snap);
+        return splitIntoTwo(piece);
+      }
+      return "sync_pending";
+    };
+    try {
+      const err = splitIntoTwo(action);
+      if (err) return err;
+      for (const entry of pieces) {
+        this.queue.push(entry);
+        this.queuedBytes += entry.bytes.byteLength;
+        Y.applyUpdate(this.doc, entry.bytes);
+      }
+      this.staging.destroy();
+      this.staging = state.doc;
+      committed = true;
+      return null;
+    } finally {
+      if (!committed) state.doc.destroy();
+    }
+  }
+
   private applyAction(action: Action): BoardRefusal | null {
     if (isVoteAction(action)) return this.applyVote(action);
-    if (action.kind === "notes") {
-      const notes = this.staging.getText("notes");
-      const { start, removed, inserted } = action.splice;
-      const length = notes.length - removed + inserted.length;
-      if (length > MAX_NOTES && length > notes.length) return "notes_too_long";
-      if (removed) notes.delete(start, removed);
-      if (inserted) notes.insert(start, inserted);
-      return null;
-    }
+    if (action.kind === "notes") return applyNotesOn(this.staging, action);
 
     const items = this.staging.getArray<Y.Map<unknown>>("items");
     const list = this.ordered(this.staging);
@@ -1296,6 +1379,16 @@ function markdownText(text: string): string {
     return `${fence} ${plain} ${fence}`;
   }
   return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
+}
+
+function applyNotesOn(doc: Y.Doc, action: Extract<Action, { kind: "notes" }>): BoardRefusal | null {
+  const notes = doc.getText("notes");
+  const { start, removed, inserted } = action.splice;
+  const length = notes.length - removed + inserted.length;
+  if (length > MAX_NOTES && length > notes.length) return "notes_too_long";
+  if (removed) notes.delete(start, removed);
+  if (inserted) notes.insert(start, inserted);
+  return null;
 }
 
 function updateComplexity(bytes: Uint8Array): { structs: number; deleteRanges: number } {

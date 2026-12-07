@@ -711,6 +711,182 @@ describe("Board sync", () => {
     expect(ada.board.pending).toBe(true);
   });
 
+  it("keeps split notes edits atomic when the pending budget refuses a later piece", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    // Build > 2048 non-contiguous Yjs note fragments so clearing or replacing must split.
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      const fx = r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+      expect(fx.some((e) => e.kind === "send" && e.to === seed.conn && e.msg.t === "board-reply" && e.msg.code === "ok")).toBe(true);
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const original = "a".repeat(count);
+    expect(ada.board.content.notes).toBe(original);
+
+    // Go offline and fill Ada's queue close to MAX_BOARD_PENDING_BYTES using checklist edits, leaving
+    // room for the first half of a split clear/paste (~6 KiB) but not the whole split (~12 KiB).
+    r.drop(ada);
+    expect(ada.board.addItem("filler")).toBeNull();
+    const itemId = ada.board.content.items[0]!.id;
+    const queuedOf = () => (ada.board as unknown as { queuedBytes: number }).queuedBytes;
+    const queueLenOf = () => (ada.board as unknown as { queue: unknown[] }).queue.length;
+    for (let i = 0; queuedOf() < MAX_BOARD_PENDING_BYTES - 7_500; i++) {
+      const ch = String.fromCharCode(0x4e00 + (i % 1000));
+      expect(ada.board.setItemText(itemId, ch.repeat(MAX_ITEM_TEXT))).toBeNull();
+    }
+    const queueBefore = queueLenOf();
+    const bytesBefore = queuedOf();
+
+    // Attempt a split replacement over the >2048 fragments: must fail atomically with a draft.
+    const attempted = "fresh replacement text";
+    expect(ada.board.editNotes(attempted)).toBe("sync_pending");
+    expect(ada.board.content.notes).toBe(original);
+    expect(queueLenOf()).toBe(queueBefore);
+    expect(queuedOf()).toBe(bytesBefore);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([attempted]);
+
+    // Also attempt a split clear: must fail atomically with an empty-text draft and intact notes.
+    expect(ada.board.editNotes("")).toBe("sync_pending");
+    expect(ada.board.content.notes).toBe(original);
+    expect(queueLenOf()).toBe(queueBefore);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([attempted, ""]);
+
+    // Reconnect and drain: a fresh reader must still see the full untouched notes.
+    r.rejoin(ada);
+    for (let i = 0; i < 40 && ada.board.unsent; i++) {
+      serverTime += 5_000;
+      settle();
+    }
+    expect(ada.board.unsent).toBe(false);
+    const fresh = r.arrive("Fresh");
+    expect(fresh.board.content.notes).toBe(original);
+    expect(ada.board.content.notes).toBe(original);
+  });
+
+  it("restores the full attempted text as a draft when the server refuses a later piece of a split notes edit", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const replacement = "R".repeat(18_000);
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes(replacement)).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    const firstPiece = ada.heldUpdates.shift()!;
+
+    // Deliver piece 1 (pure delete of half the fragments); server accepts it.
+    serverTime += 1000;
+    r.deliverUpdate(ada, firstPiece);
+    // Meanwhile Bo inserts enough text that piece 2's insert pushes notes over MAX_NOTES.
+    bo.board.editNotes(bo.board.content.notes + "B".repeat(3_000));
+    serverTime += 1000;
+    settle();
+
+    // Release piece 2: server refuses with board_full, and Ada gets the full attempted text as a draft.
+    const rest = ada.heldUpdates.splice(0);
+    ada.heldUpdates = null;
+    for (const u of rest) {
+      serverTime += 1000;
+      r.deliverUpdate(ada, u);
+    }
+    settle();
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([replacement]);
+    expect(ada.notices[0]).toContain("Couldn't share your notes edit.");
+  });
+
+  it("drops remaining pieces and keeps the full attempted draft when the first piece of a split notes edit is refused", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 5200;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const original = "a".repeat(count);
+    const replacement = "final full text";
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes(replacement)).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    const first = ada.heldUpdates.shift()!;
+
+    // Simulate the server refusing piece 1 (e.g., board_full) while pieces 2..4 are still queued.
+    ada.heldUpdates = null;
+    const snap = r.arrive("Snap");
+    ada.board.reply({
+      t: "board-reply",
+      seq: first.seq,
+      code: "board_full",
+      message: "The board has reached its storage limit.",
+      board: toBase64(Y.encodeStateAsUpdate((snap.board as unknown as { doc: Y.Doc }).doc)),
+      generation: 0,
+      settled: { seq: first.seq, generation: 0, code: "board_full", message: "The board has reached its storage limit." },
+    });
+    settle();
+
+    expect(ada.board.unsent).toBe(false);
+    expect(ada.board.content.notes).toBe(original);
+    expect(r.arrive("Fresh").board.content.notes).toBe(original);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([replacement]);
+  });
+
   it("holds updates back instead of going over the server's rate limit", () => {
     const r = room();
     const ada = r.arrive("Ada");
