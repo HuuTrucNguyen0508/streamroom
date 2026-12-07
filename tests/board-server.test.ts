@@ -9,6 +9,8 @@ import {
   BOARD_COMPACT_GROWTH_BYTES,
   BOARD_COMPACT_POSITION,
   BOARD_COMPACT_REFILL_MS,
+  BOARD_POSITION_RE,
+  BOARD_PROTOCOL_VERSION,
   BOARD_REFILL_MS,
   BOARD_ROOM_BURST,
   BOARD_SPLIT_TIMEOUT_MS,
@@ -147,6 +149,10 @@ describe("board messages", () => {
     const boardWriter = "BBBBBBBBBBBBBBBBBBBBBB";
     expect(parseClientMessage(JSON.stringify({ ...join, boardWriter }))).toEqual({ ...join, boardWriter });
     expect(parseClientMessage(JSON.stringify({ ...join, boardWriter: "short" }))).toBeNull();
+    expect(parseClientMessage(JSON.stringify({ ...join, boardVersion: BOARD_PROTOCOL_VERSION }))).toEqual({ ...join, boardVersion: BOARD_PROTOCOL_VERSION });
+    for (const bad of [0, -1, 1.5, "2", null, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(parseClientMessage(JSON.stringify({ ...join, boardVersion: bad }))).toBeNull();
+    }
   });
 
   it("accepts a base64 update up to the size limit", () => {
@@ -1159,5 +1165,51 @@ describe("Rooms board", () => {
     rooms.sweep();
     expect(sent(rooms.board("m3", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m3", index: 0, count: 2 } }), "m3"))
       .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+  });
+
+  it("advertises split staging on join and refuses board writes from pre-v2 clients with board_upgrade", () => {
+    const { rooms } = setup();
+    const modern = new SignalingSession(rooms, "modern", ROOM);
+    const legacy = new SignalingSession(rooms, "legacy", ROOM);
+
+    const modernJoined = sent(modern.receive(JSON.stringify({
+      t: "join", room: ROOM, name: "Ada", resume: null, state, boardVersion: BOARD_PROTOCOL_VERSION,
+    })), "modern").find((m) => m.t === "joined");
+    expect(modernJoined).toMatchObject({ t: "joined", boardSplitStaging: true });
+
+    // Legacy client omits boardVersion: joins and reads normally, including live broadcasts.
+    const legacyJoined = sent(legacy.receive(JSON.stringify({
+      t: "join", room: ROOM, name: "Old", resume: null, state,
+    })), "legacy").find((m) => m.t === "joined");
+    expect(legacyJoined).toMatchObject({ t: "joined", boardSplitStaging: true });
+
+    const ada = client();
+    ada.doc.getText("notes").insert(0, "shared notes");
+    const adaUpdate = ada.updates.pop()!;
+    const adaEffects = modern.receive(JSON.stringify({ t: "board", seq: 1, generation: 0, update: adaUpdate }));
+    expect(sent(adaEffects, "modern")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    expect(sent(adaEffects, "legacy")).toEqual([{ t: "board", update: adaUpdate }]);
+
+    // Legacy client tries to write to the board: refused with board_upgrade and board stays intact.
+    const oldDoc = client(adaUpdate);
+    oldDoc.updates.length = 0;
+    oldDoc.doc.getText("notes").delete(0, 6);
+    const oldWrite = oldDoc.updates.pop()!;
+    const refused = legacy.receive(JSON.stringify({ t: "board", seq: 1, generation: 0, update: oldWrite }));
+    expect(sent(refused, "legacy")).toMatchObject([{
+      t: "board-reply",
+      seq: 1,
+      code: "board_upgrade",
+      message: "Refresh the page to keep editing the board.",
+      generation: 0,
+      settled: { seq: 1, generation: 0, code: "board_upgrade", message: "Refresh the page to keep editing the board." },
+    }]);
+    expect(sent(refused, "modern")).toEqual([]);
+    expect(boardText(join(rooms, "check").board)).toBe("shared notes");
+    rooms.leave("check", true);
+
+    // Retrying the same seq returns the cached board_upgrade refusal without looping or mutating.
+    const retried = legacy.receive(JSON.stringify({ t: "board", seq: 1, generation: 0, update: oldWrite }));
+    expect(sent(retried, "legacy")).toMatchObject([{ t: "board-reply", seq: 1, code: "board_upgrade" }]);
   });
 });

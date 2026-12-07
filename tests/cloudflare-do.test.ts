@@ -2,7 +2,7 @@ import * as Y from "yjs";
 import WebSocket from "ws";
 import { unstable_startWorker } from "wrangler";
 import { describe, expect, it } from "vitest";
-import { fromBase64, toBase64 } from "../src/shared/board.ts";
+import { BOARD_PROTOCOL_VERSION, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { randomId, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 import { voterKey } from "../src/shared/votes.ts";
 
@@ -86,11 +86,12 @@ describe("Cloudflare Durable Object board WebSocket", () => {
       const ada = await connect(wsUrl);
       openClients.push(ada);
       ada.ws.send(JSON.stringify({
-        t: "join", room, name: "Ada", resume: null, state, boardWriter: adaWriter, voter: adaSecret,
+        t: "join", room, name: "Ada", resume: null, state, boardWriter: adaWriter, voter: adaSecret, boardVersion: BOARD_PROTOCOL_VERSION,
       }));
       const adaJoined = await nextOf(ada, "joined");
       expect(adaJoined.boardGeneration).toBe(0);
       expect(adaJoined.boardSettled).toBeNull();
+      expect(adaJoined.boardSplitStaging).toBe(true);
 
       const ben = await connect(wsUrl);
       openClients.push(ben);
@@ -130,7 +131,7 @@ describe("Cloudflare Durable Object board WebSocket", () => {
       const adaBack = await connect(wsUrl);
       openClients.push(adaBack);
       adaBack.ws.send(JSON.stringify({
-        t: "join", room, name: "Ada", resume: adaJoined.resume, keep: true, state, boardWriter: adaWriter, voter: adaSecret,
+        t: "join", room, name: "Ada", resume: adaJoined.resume, keep: true, state, boardWriter: adaWriter, voter: adaSecret, boardVersion: BOARD_PROTOCOL_VERSION,
       }));
       const reJoined = await nextOf(adaBack, "joined");
       expect(reJoined.boardEpoch).toBe(adaJoined.boardEpoch);

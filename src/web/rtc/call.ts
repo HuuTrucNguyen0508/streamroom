@@ -35,6 +35,7 @@ import { FileTransfers, downloadKey, type TransfersView } from "./transfers.ts";
 import { DRAW_LABEL, Draw } from "./draw.ts";
 import { Glass } from "./glass.ts";
 import { TokenBucket } from "./bucket.ts";
+import { BOARD_PROTOCOL_VERSION } from "../../shared/board.ts";
 import { Board, type BoardContent } from "./board.ts";
 import { voterKey } from "../../shared/votes.ts";
 
@@ -481,7 +482,7 @@ export class Call {
     this.drops = 0;
     if (!(await this.loadIceServers())) console.warn("could not load ICE servers; using what this tab had");
     // A live tab asks to keep its member id; a fresh page (no selfId yet) never does.
-    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, ...(this.selfId !== null ? { keep: true as const } : {}) });
+    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, boardVersion: BOARD_PROTOCOL_VERSION, ...(this.selfId !== null ? { keep: true as const } : {}) });
   }
 
   /**
@@ -596,6 +597,7 @@ export class Call {
         if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && typeof msg.boardGeneration === "number") {
           if (this.board.joined(msg.boardEpoch, {
             board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled,
+            splitStaging: msg.boardSplitStaging === true,
             ...(typeof msg.boardBallotRev === "number" ? { ballotRev: msg.boardBallotRev } : {}),
           })) this.boardUnseen = false;
         }

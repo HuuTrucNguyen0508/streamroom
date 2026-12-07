@@ -52,6 +52,7 @@ function room() {
     deliver(r.effects.filter((e) => e !== joined));
     p.board.joined(joined.msg.boardEpoch, {
       board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled,
+      splitStaging: joined.msg.boardSplitStaging === true,
       ...(joined.msg.boardBallotRev !== undefined ? { ballotRev: joined.msg.boardBallotRev } : {}),
     });
   };

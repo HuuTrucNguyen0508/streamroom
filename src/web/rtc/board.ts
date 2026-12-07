@@ -72,7 +72,7 @@ export interface BoardContent {
 
 /** Why a local edit was refused. */
 export type BoardRefusal =
-  | "empty" | "too_many_items" | "item_too_long" | "item_gone" | "move_lost" | "notes_too_long" | "order_too_long" | "sync_pending"
+  | "empty" | "too_many_items" | "item_too_long" | "item_gone" | "move_lost" | "notes_too_long" | "order_too_long" | "sync_pending" | "split_unsupported"
   | "no_question" | "vote_too_long" | "vote_options" | "too_many_votes" | "vote_closed" | "vote_gone" | "ballot_changed" | "not_yours" | "no_voter";
 
 export const REFUSALS: Record<BoardRefusal, string> = {
@@ -84,6 +84,7 @@ export const REFUSALS: Record<BoardRefusal, string> = {
   notes_too_long: `Notes can be ${MAX_NOTES.toLocaleString("en")} characters long.`,
   order_too_long: "The checklist has reached its ordering limit here.",
   sync_pending: "Too many changes are waiting to sync. Try again once they're shared.",
+  split_unsupported: "This room's server doesn't support large notes edits yet. Your text is saved in Unshared notes draft.",
   no_question: "Ask a question before starting the vote.",
   vote_too_long: `A question can be ${MAX_VOTE_QUESTION} characters long, and an option ${MAX_VOTE_OPTION}.`,
   vote_options: `A vote needs ${MIN_VOTE_OPTIONS} to ${MAX_VOTE_OPTIONS} different options.`,
@@ -250,6 +251,7 @@ export class Board {
   private ackedItemText = new Map<string, { tv: string; text: string }>();
   private ownItemTv = new Map<string, string>();
   private ballotRev: number | null = null;
+  private splitStaging = false;
   private draftId = 0;
 
   constructor(private readonly options: BoardOptions) {}
@@ -318,10 +320,11 @@ export class Board {
   }
 
   /** A new epoch is a new room. A new generation is the same board with fresh Yjs history. */
-  joined(epoch: string, snapshot: BoardSnapshot): boolean {
+  joined(epoch: string, snapshot: BoardSnapshot & { splitStaging?: boolean }): boolean {
     this.clearTimer();
     this.retrying = false;
     this.online = true;
+    this.splitStaging = snapshot.splitStaging === true;
     const first = this.epoch === null;
     const reset = epoch !== this.epoch;
     const settled = this.settledFor(this.batch, snapshot.settled);
@@ -331,6 +334,8 @@ export class Board {
     const hasIncompleteSplit = head?.kind === "notes" && head.splitGroup !== undefined
       && (head.splitIndex !== 0 || this.batch !== null)
       && !(this.batch !== null && head.splitIndex === (head.splitCount ?? 0) - 1 && settled?.code === "ok");
+    const hasUnsupportedSplit = !this.splitStaging
+      && this.queue.some((q) => q.action.kind === "notes" && q.action.splitGroup !== undefined);
     if (reset) {
       const lostEdits = !first && this.queue.length > 0;
       this.epoch = epoch;
@@ -340,6 +345,7 @@ export class Board {
       || (settled !== null && settled.code !== "ok")
       || hasUncertainBallot
       || hasIncompleteSplit
+      || hasUnsupportedSplit
       || (this.queue.length > 0 && this.needsTargetRebase(snapshot))) {
       this.rebase(snapshot);
     } else {
@@ -591,6 +597,7 @@ export class Board {
     let singleVoteConflict: { action: VoteAction; why: BoardRefusal } | null = null;
     let itemConflicts = 0;
     let itemOverwrites = 0;
+    let splitUnsupported = false;
     const seenSplitGroups = new Set<string>(failedSplitGroups);
     for (const action of replayActions) {
       if (action.kind === "notes" && action.splitGroup !== undefined) {
@@ -601,13 +608,17 @@ export class Board {
           : action;
         const why = this.replay(whole);
         if (why === null) continue;
+        if (why === "split_unsupported") splitUnsupported = true;
         draft = whole;
         conflicts++;
         continue;
       }
       const why = this.replay(action);
       if (why === null) continue;
-      if (action.kind === "notes") draft = action;
+      if (action.kind === "notes") {
+        if (why === "split_unsupported") splitUnsupported = true;
+        draft = action;
+      }
       if (action.kind === "text" && why === "item_gone") {
         if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
         itemConflicts++;
@@ -665,6 +676,8 @@ export class Board {
           ? REFUSALS.ballot_changed
           : `Couldn't share ${VOTE_EDITS[singleVoteConflict.action.kind]}. ${REFUSALS[singleVoteConflict.why]}`
         : "Some of your vote changes didn't count: those votes closed or were removed while you were away.");
+    } else if (splitUnsupported && conflicts === 1) {
+      this.options.notice(REFUSALS.split_unsupported);
     } else if (conflicts) {
       const extra = lostMoves.length > 0 ? ` ${moveLostNotice(lostMoves[0]!)}` : "";
       this.options.notice(`Some board changes conflicted with the shared board.${extra}`);
@@ -1272,6 +1285,7 @@ export class Board {
     const notesLen = this.doc.getText("notes").length;
     const finalLen = notesLen - action.splice.removed + action.splice.inserted.length;
     if (finalLen > MAX_NOTES && finalLen > notesLen) return "notes_too_long";
+    if (!this.splitStaging) return "split_unsupported";
     const attempted = action.attempted
       ?? (action.base.slice(0, action.splice.start) + action.splice.inserted + action.base.slice(action.splice.start + action.splice.removed));
     const splitGroup = randomId(9);

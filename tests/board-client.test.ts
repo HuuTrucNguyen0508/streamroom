@@ -1,9 +1,9 @@
 import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_COMPACT_POSITION, BOARD_SPLIT_TIMEOUT_MS, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_UPDATE_DELETE_RANGES, MAX_BOARD_UPDATE_STRUCTS, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { BOARD_COMPACT_POSITION, BOARD_PROTOCOL_VERSION, BOARD_SPLIT_TIMEOUT_MS, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_UPDATE_DELETE_RANGES, MAX_BOARD_UPDATE_STRUCTS, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
-import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, compositionSplice, mapIndex, mapSplice, type NotesChange } from "../src/web/rtc/board.ts";
+import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, REFUSALS, Board, boardMarkdown, compositionSplice, mapIndex, mapSplice, type NotesChange } from "../src/web/rtc/board.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const state: MemberState = { muted: false, hasMic: true, share: null };
@@ -51,6 +51,7 @@ function room(now = Date.now) {
     deliver(r.effects.filter((e) => e !== joined));
     p.board.joined(joined.msg.boardEpoch, {
       board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled,
+      splitStaging: joined.msg.boardSplitStaging === true,
       ...(joined.msg.boardBallotRev !== undefined ? { ballotRev: joined.msg.boardBallotRev } : {}),
     });
   };
@@ -1018,6 +1019,112 @@ describe("Board sync", () => {
     expect(r.arrive("Fresh").board.content.notes).toBe("Recovered after stall");
     expect(ada.board.refusedNotes).toEqual([]);
     expect(ada.notices).toEqual([]);
+  });
+
+  it("keeps a split notes edit as a draft instead of sending pieces to an old server without split staging", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    // Connect a new Board to a simulated old server (joined omits boardSplitStaging).
+    const sentToOld: BoardUpdate[] = [];
+    const oldNotices: string[] = [];
+    const newClient = new Board({
+      send: (u) => { sentToOld.push(u); },
+      changed: () => {},
+      notice: (m) => { oldNotices.push(m); },
+      name: () => "Ada",
+    });
+    const initial = r.rooms.join("probe-old", ROOM, "Probe", state, null);
+    const joinedMsg = initial.effects.find((e) => e.kind === "send" && e.to === "probe-old" && e.msg.t === "joined");
+    if (joinedMsg?.kind !== "send" || joinedMsg.msg.t !== "joined") throw new Error("join failed");
+    r.rooms.leave("probe-old", true);
+    newClient.joined(joinedMsg.msg.boardEpoch, {
+      board: joinedMsg.msg.board, generation: joinedMsg.msg.boardGeneration, settled: null,
+    });
+
+    // Sol's repro: replacing 2,600 fragmented chars with 18,000 chars must stay a draft and send nothing.
+    const bigReplacement = "R".repeat(18_000);
+    expect(newClient.editNotes(bigReplacement)).toBe("split_unsupported");
+    settle();
+    expect(sentToOld).toEqual([]);
+    expect(newClient.content.notes).toBe("a".repeat(count));
+    expect(newClient.refusedNotes.map((d) => d.text)).toEqual([bigReplacement]);
+    expect(newClient.unsent).toBe(false);
+
+    // Also verify: a queued offline split from a new server turns into a draft with notice if rejoining an old server.
+    const ada = r.arrive("Ada");
+    r.drop(ada);
+    expect(ada.board.editNotes(bigReplacement)).toBeNull();
+    ada.sent.length = 0;
+    ada.board.joined(joinedMsg.msg.boardEpoch, {
+      board: joinedMsg.msg.board, generation: joinedMsg.msg.boardGeneration, settled: null,
+    });
+    settle();
+    expect(ada.sent).toEqual([]);
+    expect(ada.board.content.notes).toBe("a".repeat(count));
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([bigReplacement]);
+    expect(ada.notices).toEqual([REFUSALS.split_unsupported]);
+    expect(ada.board.unsent).toBe(false);
+  });
+
+  it("handles a board_upgrade refusal cleanly without data loss or a retry loop", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    ada.board.editNotes("original");
+    settle();
+
+    // Simulate an old client (boardVersion = 1) connecting to the new server and trying to edit notes.
+    const oldSent: BoardUpdate[] = [];
+    const oldNotices: string[] = [];
+    const oldBoard = new Board({
+      send: (u) => {
+        oldSent.push(u);
+        for (const e of r.rooms.board("old-conn", u)) {
+          if (e.kind === "send" && e.to === "old-conn" && e.msg.t === "board-reply") oldBoard.reply(e.msg);
+        }
+      },
+      changed: () => {},
+      notice: (m) => { oldNotices.push(m); },
+      name: () => "Old",
+    });
+    const joinRes = r.rooms.join("old-conn", ROOM, "Old", state, null, false, oldBoard.writerId, undefined, 1);
+    const joinedMsg = joinRes.effects.find((e) => e.kind === "send" && e.to === "old-conn" && e.msg.t === "joined");
+    if (joinedMsg?.kind !== "send" || joinedMsg.msg.t !== "joined") throw new Error("join failed");
+    oldBoard.joined(joinedMsg.msg.boardEpoch, {
+      board: joinedMsg.msg.board, generation: joinedMsg.msg.boardGeneration, settled: null,
+      splitStaging: joinedMsg.msg.boardSplitStaging === true,
+    });
+    expect(BOARD_PROTOCOL_VERSION).toBeGreaterThan(1);
+
+    expect(oldBoard.editNotes("old tab edit")).toBeNull();
+    settle();
+    settle();
+    expect(oldSent).toHaveLength(1);
+    expect(oldBoard.unsent).toBe(false);
+    expect(oldBoard.content.notes).toBe("original");
+    expect(ada.board.content.notes).toBe("original");
+    expect(oldBoard.refusedNotes.map((d) => d.text)).toEqual(["old tab edit"]);
+    expect(oldNotices).toEqual(["Couldn't share your notes edit. Refresh the page to keep editing the board."]);
   });
 
   it("restarts an interrupted split notes replacement cleanly after disconnecting mid-split", () => {

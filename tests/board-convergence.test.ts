@@ -91,6 +91,7 @@ describe("multi-tab board convergence (seeded)", () => {
         board: joined.msg.board,
         generation: joined.msg.boardGeneration,
         settled: joined.msg.boardSettled,
+        splitStaging: joined.msg.boardSplitStaging === true,
         ...(joined.msg.boardBallotRev !== undefined ? { ballotRev: joined.msg.boardBallotRev } : {}),
       });
     };

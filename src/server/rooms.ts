@@ -11,6 +11,7 @@ import {
   BOARD_COMPACT_POSITION,
   BOARD_COMPACT_REFILL_MS,
   BOARD_POSITION_RE,
+  BOARD_PROTOCOL_VERSION,
   BOARD_REFILL_MS,
   BOARD_ROOM_BURST,
   BOARD_ROOM_REFILL_MS,
@@ -86,6 +87,7 @@ interface Member {
   previousResume: string | null;
   buckets: Buckets;
   boardWriter: string;
+  boardVersion: number;
   /** The key this member's ballots are stored under, derived from the secret they joined with. */
   voter: string | null;
 }
@@ -267,7 +269,7 @@ export class Rooms {
    * target's per-join session, so ones still on their way to the old presence are dropped.
    * `voterSecret` stays with the browser across tabs and reloads; ballots are keyed by a hash of it.
    */
-  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string): JoinOutcome {
+  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string, boardVersion = BOARD_PROTOCOL_VERSION): JoinOutcome {
     const expired = this.pruneDeparted();
     const now = this.now();
     let connState = this.connBuckets.get(conn);
@@ -363,7 +365,7 @@ export class Rooms {
     const memberBuckets = buckets ?? fullBuckets(now);
     connState.member = memberBuckets;
     const member: Member = {
-      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter,
+      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter, boardVersion,
       voter: voterSecret === undefined ? null : voterKey(roomId, voterSecret),
     };
     for (const other of room.members) {
@@ -386,6 +388,7 @@ export class Rooms {
       t: "joined", you: member.id, resume: member.resume, room: snapshot(room), chat: room.chat.map((c) => c.entry),
       board: toBase64(room.board.encoded), boardEpoch: room.instance,
       boardGeneration: room.board.generation, boardSettled: room.board.receipts.get(boardWriter) ?? null,
+      boardSplitStaging: true,
       ...(rev !== undefined ? { boardBallotRev: rev } : {}),
     } });
     return { ok: true, memberId: member.id, effects };
@@ -554,11 +557,12 @@ export class Rooms {
       && seq > lastStagedSeq;
     const duplicateOk = sameGeneration && match?.code === "ok";
     const replay = !sameGeneration || seq <= (receipt?.seq ?? 0);
-    const missingStage = sameGeneration && !replay && validSplit && split !== undefined && split.index > 0 && !existingStage;
+    const outdated = !duplicateOk && !replay && member.boardVersion < BOARD_PROTOCOL_VERSION;
+    const missingStage = sameGeneration && !replay && !outdated && validSplit && split !== undefined && split.index > 0 && !existingStage;
     const snapshotCost = Math.max(1, Math.ceil(board.encoded.byteLength / BOARD_TOKEN_BYTES));
     const cost = duplicateOk || stagedDuplicate
       ? 1
-      : replay || missingStage
+      : replay || outdated || missingStage
         ? snapshotCost
         : boardUpdateCost(update);
     refill(member.buckets.board, LIMITS.board, now);
@@ -579,13 +583,17 @@ export class Rooms {
     if (match && match.code !== "ok") {
       return reply({ t: "board-reply", seq, code: match.code, message: match.message, ...snapshot() });
     }
-    if (replay || missingStage) return reply({ t: "board-reply", seq, code: "board_stale", ...snapshot() });
+    if (replay) return reply({ t: "board-reply", seq, code: "board_stale", ...snapshot() });
 
     const refuse = (problem: BoardRejection): Effect[] => {
       board.staged.delete(writer);
       remember({ seq, generation, ...problem });
       return reply({ t: "board-reply", seq, ...problem, ...snapshot() });
     };
+    if (outdated) {
+      return refuse({ code: "board_upgrade", message: "Refresh the page to keep editing the board." });
+    }
+    if (missingStage) return reply({ t: "board-reply", seq, code: "board_stale", ...snapshot() });
     if (!validSplit || (existingStage !== undefined && seq <= lastStagedSeq)) {
       return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
     }

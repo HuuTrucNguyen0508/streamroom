@@ -147,7 +147,7 @@ export type ClientMessage =
    * and screen pins still point at it. A reload never sends it: its files and links are gone.
    */
   /** `voter`: the browser's voter secret, shared by its tabs; see `voterKey`. */
-  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string; voter?: string }
+  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string; voter?: string; boardVersion?: number }
   | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
@@ -166,7 +166,7 @@ export interface BoardSplit {
 }
 /** One base64 Yjs update with a sequence number local to the tab. */
 export type BoardUpdate = { t: "board"; seq: number; generation: number; update: string; split?: BoardSplit };
-export type BoardRejection = { code: "board_full" | "board_invalid"; message: string };
+export type BoardRejection = { code: "board_full" | "board_invalid" | "board_upgrade"; message: string };
 /** The last batch settled for this writer, in the generation it was sent from. */
 export type BoardSettlement = Pick<BoardUpdate, "seq" | "generation"> & ({ code: "ok" } | BoardRejection);
 /** The current Yjs history and the receiving tab's last settled batch. */
@@ -182,7 +182,7 @@ export type ServerMessage =
    * `board`: the room's whole board as one update. `boardEpoch` names this room's lifetime: a room
    * that emptied and started again at the same invite has a new one, and a board of its own.
    */
-  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null; boardBallotRev?: number }
+  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null; boardSplitStaging?: true; boardBallotRev?: number }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
   /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
@@ -330,11 +330,12 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const name = cleanName(v.name);
       const state = parseState(v.state);
       if (!isRoomId(v.room) || name === null || state === null) return null;
-      const { boardWriter, voter } = v;
+      const { boardWriter, voter, boardVersion } = v;
       if (boardWriter !== undefined && (typeof boardWriter !== "string" || !ID_128_RE.test(boardWriter))) return null;
       if (voter !== undefined && (typeof voter !== "string" || !ID_128_RE.test(voter))) return null;
+      if (boardVersion !== undefined && (typeof boardVersion !== "number" || !Number.isSafeInteger(boardVersion) || boardVersion < 1)) return null;
       const resume = typeof v.resume === "string" && TOKEN_RE.test(v.resume) ? v.resume : null;
-      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}), ...(voter ? { voter } : {}) };
+      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}), ...(voter ? { voter } : {}), ...(boardVersion !== undefined ? { boardVersion } : {}) };
     }
     case "signal": {
       const data = parseSignal(v.data);
