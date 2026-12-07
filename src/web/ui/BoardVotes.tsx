@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { MAX_VOTES, MAX_VOTE_OPTION, MAX_VOTE_OPTIONS, MAX_VOTE_QUESTION, MIN_VOTE_OPTIONS } from "../../shared/votes.ts";
-import { leaders, type BoardRefusal, type BoardVote } from "../rtc/board.ts";
+import { leaders, type BoardRefusal, type BoardVote, type VoteDraft } from "../rtc/board.ts";
 import type { Call } from "../rtc/call.ts";
 import { CloseIcon, PlusIcon } from "./icons.tsx";
 
@@ -28,19 +28,40 @@ function othersKey(vote: BoardVote): string {
 /** True while an IME is composing, so Enter picks a candidate instead of submitting. */
 const composingKey = (e: KeyboardEvent, composing: boolean) => composing || e.isComposing || e.keyCode === 229;
 
-export function BoardVotes({ call, votes, isHost, refused, say }: {
+interface VoteFormState {
+  key: number;
+  draftId: number | null;
+  question: string;
+  options: { key: number; text: string }[];
+}
+
+export function BoardVotes({ call, votes, refusedVotes, isHost, refused, say }: {
   call: Call;
   votes: BoardVote[];
+  refusedVotes: readonly VoteDraft[];
   isHost: boolean;
   refused: (why: BoardRefusal | null) => boolean;
   say: (text: string) => void;
 }) {
   const sectionRef = useRef<HTMLElement>(null);
   const startRef = useRef<HTMLButtonElement>(null);
-  const [form, setForm] = useState<number[] | null>(null);
+  const [form, setForm] = useState<VoteFormState | null>(null);
   const nextOption = useRef(0);
+  const nextFormKey = useRef(0);
   const composing = useRef(false);
   const open = votes.filter((v) => !v.closed).length;
+
+  // Restore a server-refused or uncertain vote submission back into the form so its question and options aren't lost.
+  const pendingDraft = refusedVotes[0] ?? null;
+  useEffect(() => {
+    if (form !== null || pendingDraft === null) return;
+    setForm({
+      key: ++nextFormKey.current,
+      draftId: pendingDraft.id,
+      question: pendingDraft.question,
+      options: pendingDraft.options.map((text) => ({ key: nextOption.current++, text })),
+    });
+  }, [form, pendingDraft]);
 
   // Friends' votes, closes and removals, read out politely and at most once per ANNOUNCE_MS.
   const [heard, setHeard] = useState<{ text: string; n: number } | null>(null);
@@ -102,13 +123,19 @@ export function BoardVotes({ call, votes, isHost, refused, say }: {
       refused("too_many_votes");
       return;
     }
-    nextOption.current = MIN_VOTE_OPTIONS;
-    setForm(Array.from({ length: MIN_VOTE_OPTIONS }, (_, i) => i));
+    setForm({
+      key: ++nextFormKey.current,
+      draftId: null,
+      question: "",
+      options: Array.from({ length: MIN_VOTE_OPTIONS }, () => ({ key: nextOption.current++, text: "" })),
+    });
     requestAnimationFrame(() => sectionRef.current?.querySelector<HTMLInputElement>(".vote-form-question")?.focus());
   };
 
   const hideForm = () => {
+    const draftId = form?.draftId ?? null;
     setForm(null);
+    if (draftId !== null) call.board.dismissRefusedVote(draftId);
     requestAnimationFrame(() => startRef.current?.focus());
   };
 
@@ -118,7 +145,9 @@ export function BoardVotes({ call, votes, isHost, refused, say }: {
     const options = data.getAll("option").map(String);
     if (refused(call.board.startVote(question, options))) return;
     const started = call.board.content.votes[0];
+    const draftId = form?.draftId ?? null;
     setForm(null);
+    if (draftId !== null) call.board.dismissRefusedVote(draftId);
     say(started ? ending(`Started the vote ${quoted(started)}`) : "Started the vote.");
     requestAnimationFrame(() => {
       const first = started && sectionRef.current?.querySelector<HTMLElement>(`[data-vote="${CSS.escape(started.id)}"] .vote-radio`);
@@ -158,6 +187,7 @@ export function BoardVotes({ call, votes, isHost, refused, say }: {
       )}
       {form ? (
         <form
+          key={form.key}
           class="vote-form"
           aria-label="New vote"
           data-testid="vote-form"
@@ -178,6 +208,7 @@ export function BoardVotes({ call, votes, isHost, refused, say }: {
           <input
             name="question"
             class="board-add-input vote-form-question"
+            defaultValue={form.question}
             maxLength={MAX_VOTE_QUESTION}
             placeholder="Ask the room something"
             aria-label="Question"
@@ -185,11 +216,12 @@ export function BoardVotes({ call, votes, isHost, refused, say }: {
             autocomplete="off"
             data-testid="vote-question"
           />
-          {form.map((key, i) => (
-            <div class="vote-form-option" key={key}>
+          {form.options.map((opt, i) => (
+            <div class="vote-form-option" key={opt.key}>
               <input
                 name="option"
                 class="board-add-input"
+                defaultValue={opt.text}
                 maxLength={MAX_VOTE_OPTION}
                 placeholder={`Option ${i + 1}`}
                 aria-label={`Option ${i + 1}`}
@@ -197,13 +229,13 @@ export function BoardVotes({ call, votes, isHost, refused, say }: {
                 autocomplete="off"
                 data-testid="vote-option"
               />
-              {form.length > MIN_VOTE_OPTIONS && (
+              {form.options.length > MIN_VOTE_OPTIONS && (
                 <button
                   type="button"
                   class="btn btn-ghost board-tool"
                   aria-label={`Remove option ${i + 1}`}
                   onClick={() => {
-                    setForm(form.filter((k) => k !== key));
+                    setForm({ ...form, options: form.options.filter((o) => o.key !== opt.key) });
                     requestAnimationFrame(() => sectionRef.current?.querySelectorAll<HTMLInputElement>(".vote-form-option input")[Math.max(0, i - 1)]?.focus());
                   }}
                 >
@@ -213,13 +245,13 @@ export function BoardVotes({ call, votes, isHost, refused, say }: {
             </div>
           ))}
           <div class="vote-form-actions">
-            {form.length < MAX_VOTE_OPTIONS && (
+            {form.options.length < MAX_VOTE_OPTIONS && (
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
                 data-testid="vote-add-option"
                 onClick={() => {
-                  setForm([...form, nextOption.current++]);
+                  setForm({ ...form, options: [...form.options, { key: nextOption.current++, text: "" }] });
                   requestAnimationFrame(() => [...(sectionRef.current?.querySelectorAll<HTMLInputElement>(".vote-form-option input") ?? [])].at(-1)?.focus());
                 }}
               >

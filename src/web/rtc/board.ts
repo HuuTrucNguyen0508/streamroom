@@ -146,6 +146,12 @@ export interface BoardDraft {
   text: string;
 }
 
+export interface VoteDraft {
+  id: number;
+  question: string;
+  options: string[];
+}
+
 /** Vote changes go one to a batch; checklist edits batch per row so one removed row drops nothing else. */
 function batchKind(action: Action): string {
   if (action.kind === "notes") return action.splice.inserted.length > action.splice.removed ? "grow-notes" : "notes";
@@ -188,6 +194,7 @@ export class Board {
   private readonly notesListeners = new Set<(change: NotesChange) => void>();
   private drafts: BoardDraft[] = [];
   private itemDrafts: BoardDraft[] = [];
+  private voteDrafts: VoteDraft[] = [];
   private draftId = 0;
 
   constructor(private readonly options: BoardOptions) {}
@@ -212,6 +219,10 @@ export class Board {
     return this.itemDrafts;
   }
 
+  get refusedVotes(): readonly VoteDraft[] {
+    return this.voteDrafts;
+  }
+
   dismissRefusedNotes(id: number): void {
     this.drafts = this.drafts.filter((draft) => draft.id !== id);
     this.options.changed(false);
@@ -219,6 +230,11 @@ export class Board {
 
   dismissRefusedItem(id: number): void {
     this.itemDrafts = this.itemDrafts.filter((draft) => draft.id !== id);
+    this.options.changed(false);
+  }
+
+  dismissRefusedVote(id: number): void {
+    this.voteDrafts = this.voteDrafts.filter((draft) => draft.id !== id);
     this.options.changed(false);
   }
 
@@ -352,6 +368,8 @@ export class Board {
     let draft = refused?.kind === "notes" ? refused : undefined;
     const lostItems = new Map<string, string>();
     if (refused?.kind === "text" && refused.text.trim().length > 0) lostItems.set(refused.id, refused.text);
+    const lostVotes: Extract<Action, { kind: "vote" }>[] = [];
+    if (refused?.kind === "vote" && settled && settled.code !== "ok") lostVotes.push(refused);
     const lostMoves: string[] = [];
     let conflicts = 0;
     let voteConflicts = 0;
@@ -367,6 +385,7 @@ export class Board {
       } else if (action.kind === "move" && why === "move_lost") {
         lostMoves.push(this.itemLabel(action.id, action.text));
       } else if (isVoteAction(action)) {
+        if (action.kind === "vote") lostVotes.push(action);
         voteConflicts++;
         singleVoteConflict = voteConflicts === 1 && why !== "notes_conflict" ? { action, why } : null;
       }
@@ -376,6 +395,7 @@ export class Board {
     for (const { action } of later) if (action.kind === "remove") lostItems.delete(action.id);
     if (draft) this.keepDraft(draft);
     for (const text of lostItems.values()) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
+    for (const vote of lostVotes) this.keepVoteDraft(vote);
     this.trackPending();
     this.refresh();
     this.notesChanged(before.notes, this.snapshot.notes);
@@ -545,6 +565,14 @@ export class Board {
       const text = action.base.slice(0, start) + inserted + action.base.slice(start + removed);
       this.drafts = [...this.drafts, { id: ++this.draftId, text }];
     }
+  }
+
+  private keepVoteDraft(action: Extract<Action, { kind: "vote" }>): void {
+    this.voteDrafts = [...this.voteDrafts, {
+      id: ++this.draftId,
+      question: action.question,
+      options: action.options.map((o) => o.text),
+    }];
   }
 
   close(): void {

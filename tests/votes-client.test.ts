@@ -145,6 +145,9 @@ describe("starting a vote", () => {
     r.release(ben);
     settle();
     expect(ben.notices).toEqual([`Couldn't share your new vote. The board holds up to ${MAX_VOTES} votes.`]);
+    expect(ben.board.refusedVotes).toEqual([expect.objectContaining({ question: "Ben's tenth?", options: ["yes", "no"] })]);
+    ben.board.dismissRefusedVote(ben.board.refusedVotes[0]!.id);
+    expect(ben.board.refusedVotes).toEqual([]);
     for (const p of [ada, ben]) {
       expect(p.board.content.votes).toHaveLength(MAX_VOTES);
       expect(p.board.content.votes[0]!.question).toBe("Ada's tenth?");
