@@ -146,7 +146,8 @@ export type ClientMessage =
    * `keep`: a live tab reconnecting after a drop asks to keep its member id, so friends' file cards
    * and screen pins still point at it. A reload never sends it: its files and links are gone.
    */
-  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string }
+  /** `voter`: the browser's voter secret, shared by its tabs; see `voterKey`. */
+  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string; voter?: string }
   | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
@@ -323,10 +324,11 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const name = cleanName(v.name);
       const state = parseState(v.state);
       if (!isRoomId(v.room) || name === null || state === null) return null;
-      const { boardWriter } = v;
+      const { boardWriter, voter } = v;
       if (boardWriter !== undefined && (typeof boardWriter !== "string" || !ID_128_RE.test(boardWriter))) return null;
+      if (voter !== undefined && (typeof voter !== "string" || !ID_128_RE.test(voter))) return null;
       const resume = typeof v.resume === "string" && TOKEN_RE.test(v.resume) ? v.resume : null;
-      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}) };
+      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}), ...(voter ? { voter } : {}) };
     }
     case "signal": {
       const data = parseSignal(v.data);

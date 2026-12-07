@@ -35,7 +35,7 @@ export class SignalingSession {
     }
     switch (msg.t) {
       case "join": {
-        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume, msg.keep === true, msg.boardWriter);
+        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume, msg.keep === true, msg.boardWriter, msg.voter);
         if (result.ok) return result.effects;
         const message = result.error === "full"
           ? "Every seat in this room is taken."

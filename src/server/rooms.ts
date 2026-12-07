@@ -51,6 +51,8 @@ import {
   type ServerMessage,
   type SignalData,
 } from "../shared/protocol.ts";
+import { voterKey } from "../shared/votes.ts";
+import { readPolls, voteChangeProblem, type PollRecord } from "./votes.ts";
 
 /** Opaque handle the transport uses for one socket. */
 export type ConnId = string;
@@ -74,6 +76,8 @@ interface Member {
   previousResume: string | null;
   buckets: Buckets;
   boardWriter: string;
+  /** The key this member's ballots are stored under, derived from the secret they joined with. */
+  voter: string | null;
 }
 
 /** Tokens left, and when they were last topped up. */
@@ -226,8 +230,9 @@ export class Rooms {
    * and pass a lock it was already inside of. With `keep` (a live tab, not a reload), it gets its old
    * member id back, so friends' file cards and screen pins still point at it. Signals carry the
    * target's per-join session, so ones still on their way to the old presence are dropped.
+   * `voterSecret` stays with the browser across tabs and reloads; ballots are keyed by a hash of it.
    */
-  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`): JoinOutcome {
+  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string): JoinOutcome {
     this.pruneDeparted();
     const now = this.now();
     let connState = this.connBuckets.get(conn);
@@ -320,6 +325,7 @@ export class Rooms {
     connState.member = memberBuckets;
     const member: Member = {
       id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter,
+      voter: voterSecret === undefined ? null : voterKey(roomId, voterSecret),
     };
     for (const other of room.members) {
       effects.push({ kind: "send", to: other.conn, msg: { t: "member-joined", member: publicInfo(member) } });
@@ -487,7 +493,7 @@ export class Rooms {
     }
     const candidate = applied(board.encoded, bytes);
     if (candidate === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
-    const { doc: next, grown } = candidate;
+    const { doc: next, grown, polls } = candidate;
     try {
       const introduced: number[] = [];
       for (const client of grown) {
@@ -496,7 +502,7 @@ export class Rooms {
         if (owner === undefined) introduced.push(client);
       }
       if (introduced.length > MAX_BOARD_NEW_CLIENTS) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
-      const problem = boardProblem(next);
+      const problem = boardProblem(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id });
       if (problem) return refuse(problem);
       let encoded = Y.encodeStateAsUpdate(next);
       let compactClient: number | null = null;
@@ -543,11 +549,11 @@ export class Rooms {
   }
 }
 
-function boardProblem(doc: Y.Doc): BoardRejection | null {
+function boardProblem(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof voteChangeProblem>[2]): BoardRejection | null {
   const invalid = { code: "board_invalid", message: "The board couldn't apply that change." } as const;
   const full = (message: string) => ({ code: "board_full", message } as const);
   if (doc.store.pendingStructs || doc.store.pendingDs) return invalid;
-  for (const root of doc.share.keys()) if (root !== "items" && root !== "notes") return invalid;
+  for (const root of doc.share.keys()) if (root !== "items" && root !== "notes" && root !== "votes") return invalid;
 
   // Root types are inferred on the receiver, so also check the kinds of data they contain.
   const items = doc.getArray<unknown>("items");
@@ -582,7 +588,9 @@ function boardProblem(doc: Y.Doc): BoardRejection | null {
     ids.add(id);
   }
 
-  return null;
+  const polls = readPolls(doc);
+  if (!Array.isArray(polls)) return polls;
+  return voteChangeProblem(before, polls, author);
 }
 
 /** Reject GC/Skip structs, structs under another writer's Yjs clientID, or too many new clientIDs. */
@@ -606,11 +614,16 @@ function updateAllowed(bytes: Uint8Array, owners: Map<number, string>, writer: s
   return true;
 }
 
-/** A copy of the board with the update applied and the clientIDs whose clock grew, or null when malformed. */
-function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: number[] } | null {
+/**
+ * A copy of the board with the update applied, the clientIDs whose clock grew, and the votes as they
+ * were before it, or null when malformed.
+ */
+function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: number[]; polls: PollRecord[] } | null {
   const next = new Y.Doc();
   try {
     Y.applyUpdate(next, board);
+    // The stored board passed these checks when it was accepted.
+    const polls = readPolls(next);
     const before = Y.decodeStateVector(Y.encodeStateVector(next));
     Y.applyUpdate(next, bytes);
     const after = Y.decodeStateVector(Y.encodeStateVector(next));
@@ -618,7 +631,7 @@ function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: num
     for (const [client, clock] of after) {
       if (clock > (before.get(client) ?? 0)) grown.push(client);
     }
-    return { doc: next, grown };
+    return { doc: next, grown, polls: Array.isArray(polls) ? polls : [] };
   } catch {
     next.destroy();
     return null;
@@ -640,6 +653,15 @@ function compactBoard(doc: Y.Doc): { encoded: Uint8Array; client: number } {
     return row;
   }));
   compact.getText("notes").insert(0, doc.getText("notes").toString());
+  // Votes keep their order, fields and ballots. Their Yjs items are new, so in-flight changes rebase.
+  const votes = doc.getArray<Y.Map<unknown>>("votes").toArray();
+  if (votes.length > 0) {
+    compact.getArray("votes").push(votes.map((vote) => {
+      const copy = new Y.Map<unknown>();
+      for (const [field, value] of vote.entries()) copy.set(field, value);
+      return copy;
+    }));
+  }
   const encoded = Y.encodeStateAsUpdate(compact);
   compact.destroy();
   return { encoded, client };
