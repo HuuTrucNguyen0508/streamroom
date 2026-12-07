@@ -52,7 +52,7 @@ import {
   type ServerMessage,
   type SignalData,
 } from "../shared/protocol.ts";
-import { voterKey } from "../shared/votes.ts";
+import { BALLOT_PREFIX, voterKey } from "../shared/votes.ts";
 import { readPolls, voteChangeProblem, type PollRecord } from "./votes.ts";
 
 /** Opaque handle the transport uses for one socket. */
@@ -166,6 +166,9 @@ interface Departed {
   instance: string;
   /** They held host when they dropped; coming back under their id gives it back. */
   wasHost: boolean;
+  /** True after an unclean drop: open-vote ballots stay until the resume grace expires. */
+  away: boolean;
+  voter: string | null;
   buckets: Buckets;
   roomId: RoomId;
   expiresAt: number;
@@ -234,15 +237,15 @@ export class Rooms {
    * `voterSecret` stays with the browser across tabs and reloads; ballots are keyed by a hash of it.
    */
   join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string): JoinOutcome {
-    this.pruneDeparted();
+    const expired = this.pruneDeparted();
     const now = this.now();
     let connState = this.connBuckets.get(conn);
     if (!connState) {
       connState = { join: { tokens: JOIN_LIMIT.burst, refilledAt: now } };
       this.connBuckets.set(conn, connState);
     }
-    if (!take(connState.join, JOIN_LIMIT, now)) return { ok: false, error: "slow_down", effects: [] };
-    const effects: Effect[] = [];
+    if (!take(connState.join, JOIN_LIMIT, now)) return { ok: false, error: "slow_down", effects: expired };
+    const effects: Effect[] = [...expired];
     const connBuckets = connState.member;
     if (this.byConn.has(conn)) effects.push(...this.leaveMember(conn));
 
@@ -351,7 +354,12 @@ export class Rooms {
   /** Socket closed or member left. Passes host to the longest-present member; deletes empty rooms. */
   leave(conn: ConnId, deliberate = false): Effect[] {
     this.connBuckets.delete(conn);
-    return this.leaveMember(conn, deliberate);
+    return [...this.pruneDeparted(), ...this.leaveMember(conn, deliberate)];
+  }
+
+  /** Expire away departures whose resume grace ended and withdraw their open-vote ballots. */
+  sweep(): Effect[] {
+    return this.pruneDeparted();
   }
 
   private leaveMember(conn: ConnId, deliberate = false): Effect[] {
@@ -361,11 +369,15 @@ export class Rooms {
     this.byConn.delete(conn);
     room.members = room.members.filter((m) => m !== member);
     const wasHost = room.hostId === member.id;
+    const now = this.now();
     // A client whose `joined` was lost still holds the previous token, so it resumes this departure too.
     const tokens = member.previousResume ? [member.resume, member.previousResume] : [member.resume];
     // When hosts drop one after another, host goes back to the first of them, whoever returns first.
-    const claimed = [...this.departed.values()].some((d) => d.wasHost && d.roomId === room.id && d.instance === room.instance && d.expiresAt > this.now());
-    const record: Departed = { tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate && !claimed, buckets: member.buckets, roomId: room.id, expiresAt: this.now() + this.resumeGraceMs };
+    const claimed = [...this.departed.values()].some((d) => d.wasHost && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
+    const record: Departed = {
+      tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate && !claimed,
+      away: !deliberate, voter: member.voter, buckets: member.buckets, roomId: room.id, expiresAt: now + this.resumeGraceMs,
+    };
     for (const token of tokens) this.departed.set(token, record);
 
     if (room.members.length === 0) {
@@ -376,6 +388,9 @@ export class Rooms {
     if (wasHost) {
       room.hostId = room.members[0]!.id;
       effects.push(...this.broadcastRoom(room));
+    }
+    if (deliberate && member.voter !== null) {
+      effects.push(...this.withdrawOpenBallots(room, [member.voter], now));
     }
     return effects;
   }
@@ -439,13 +454,14 @@ export class Rooms {
 
   /** Validate against a copy, then commit the entire batch or keep the current board. */
   board(conn: ConnId, { seq, generation, update }: BoardUpdate): Effect[] {
+    const expired = this.pruneDeparted();
     const entry = this.byConn.get(conn);
-    if (!entry) return [notJoined(conn)];
+    if (!entry) return [...expired, notJoined(conn)];
     const { room, member } = entry;
     const { board } = room;
     const { receipts } = board;
     const writer = member.boardWriter;
-    const reply = (msg: BoardReply): Effect[] => [{ kind: "send", to: conn, msg }];
+    const reply = (msg: BoardReply): Effect[] => [...expired, { kind: "send", to: conn, msg }];
     const snapshot = (): BoardSnapshot => ({
       board: toBase64(board.encoded), generation: board.generation, settled: receipts.get(writer) ?? null,
     });
@@ -530,13 +546,17 @@ export class Rooms {
       if (compact) {
         const generation = ++board.generation;
         const update = toBase64(encoded);
-        return room.members.map((m): Effect => ({
-          kind: "send", to: m.conn, msg: { t: "board-snapshot", board: update, generation, settled: receipts.get(m.boardWriter) ?? null },
-        }));
+        return [
+          ...expired,
+          ...room.members.map((m): Effect => ({
+            kind: "send", to: m.conn, msg: { t: "board-snapshot", board: update, generation, settled: receipts.get(m.boardWriter) ?? null },
+          })),
+        ];
       }
       return [
+        ...expired,
         ...room.members.filter((m) => m !== member).map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update } })),
-        ...reply({ t: "board-reply", seq, code: "ok" }),
+        { kind: "send", to: conn, msg: { t: "board-reply", seq, code: "ok" } },
       ];
     } finally {
       next.destroy();
@@ -549,9 +569,61 @@ export class Rooms {
       .map((m) => ({ kind: "send", to: m.conn, msg: { t: "room", hostId: room.hostId, locked: room.locked } }));
   }
 
-  private pruneDeparted(): void {
+  private pruneDeparted(): Effect[] {
     const now = this.now();
-    for (const [token, d] of this.departed) if (d.expiresAt <= now) this.departed.delete(token);
+    const expired = new Map<Room, Set<string>>();
+    for (const [token, d] of this.departed) {
+      if (d.expiresAt > now) continue;
+      this.departed.delete(token);
+      if (!d.away || d.voter === null) continue;
+      const room = this.rooms.get(d.roomId);
+      if (!room || room.instance !== d.instance) continue;
+      const voters = expired.get(room) ?? new Set<string>();
+      voters.add(d.voter);
+      expired.set(room, voters);
+    }
+    const effects: Effect[] = [];
+    for (const [room, voters] of expired) effects.push(...this.withdrawOpenBallots(room, voters, now));
+    return effects;
+  }
+
+  private voterActive(room: Room, voter: string, now: number): boolean {
+    if (room.members.some((m) => m.voter === voter)) return true;
+    for (const d of this.departed.values()) {
+      if (d.away && d.roomId === room.id && d.instance === room.instance && d.voter === voter && d.expiresAt > now) return true;
+    }
+    return false;
+  }
+
+  /** Remove departed voters' ballots from open votes as a server-authored DeleteSet update. */
+  private withdrawOpenBallots(room: Room, candidates: Iterable<string>, now: number): Effect[] {
+    if (room.members.length === 0) return [];
+    const gone: string[] = [];
+    for (const voter of candidates) if (!this.voterActive(room, voter, now)) gone.push(voter);
+    if (gone.length === 0) return [];
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, room.board.encoded);
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        for (const map of doc.getArray<unknown>("votes").toArray()) {
+          if (!(map instanceof Y.Map) || map.get("closed") === true) continue;
+          for (const voter of gone) {
+            const key = BALLOT_PREFIX + voter;
+            if (map.has(key)) map.delete(key);
+          }
+        }
+      });
+      doc.off("update", capture);
+      if (!delta) return [];
+      room.board.encoded = Y.encodeStateAsUpdate(doc);
+      const update = toBase64(delta);
+      return room.members.map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update } }));
+    } finally {
+      doc.destroy();
+    }
   }
 }
 

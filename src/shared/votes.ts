@@ -8,7 +8,7 @@ export const MAX_VOTE_QUESTION = 120;
 export const MIN_VOTE_OPTIONS = 2;
 export const MAX_VOTE_OPTIONS = 6;
 export const MAX_VOTE_OPTION = 60;
-/** Voters per vote. Rooms seat at most 10, so this only bounds a member who keeps changing identity. */
+/** Hard cap per vote: bounds closed votes and transient grace-window overlap while open votes drop departed voters. */
 export const MAX_VOTE_BALLOTS = 64;
 export const MAX_VOTE_ID = 64;
 export const MAX_OPTION_ID = 16;

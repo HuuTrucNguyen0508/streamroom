@@ -216,6 +216,7 @@ export class Room {
       this.forget(conn);
       close?.();
     }
+    this.apply(this.rooms.sweep());
   }
 
   private forget(conn: string): void {

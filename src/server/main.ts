@@ -40,6 +40,7 @@ interface SocketData {
 const rooms = new Rooms({ capacityOf: (id) => invites.seats(id) });
 const sockets = new Map<ConnId, ServerWebSocket<SocketData>>();
 setInterval(() => invites.prune((id) => rooms.peek(id).members > 0), 60_000).unref();
+setInterval(() => apply(rooms.sweep()), 5_000).unref();
 
 const SECURITY_HEADERS: Record<string, string> = {
   // Room IDs are secrets in the URL: never leak them through Referer.

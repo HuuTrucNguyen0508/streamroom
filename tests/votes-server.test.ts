@@ -2,7 +2,7 @@ import * as Y from "yjs";
 import { describe, expect, it } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { BOARD_COMPACT_POSITION, fromBase64, toBase64 } from "../src/shared/board.ts";
-import { parseClientMessage, type BoardReply, type MemberState, type RoomId } from "../src/shared/protocol.ts";
+import { parseClientMessage, RESUME_GRACE_MS, type BoardReply, type MemberState, type RoomId } from "../src/shared/protocol.ts";
 import { BALLOT_PREFIX, MAX_VOTES, MAX_VOTE_BALLOTS, MAX_VOTE_OPTION, MAX_VOTE_QUESTION, voterKey } from "../src/shared/votes.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
@@ -14,9 +14,9 @@ const secret = (who: string) => `${who}${"_".repeat(22)}`.slice(0, 22);
 const key = (who: string) => voterKey(ROOM, secret(who));
 
 /** Friends who write raw Yjs changes straight to a real Rooms, each keeping a copy of the board. */
-function server() {
+function server(step = 1000) {
   let t = 0;
-  const rooms = new Rooms({ now: () => (t += 1000), maxMembers: 10 });
+  const rooms = new Rooms({ now: () => (t += step), maxMembers: 10 });
   const people = new Map<string, { conn: string; doc: Y.Doc; generation: number; seq: number }>();
 
   const reset = (conn: string, board: string, generation: number) => {
@@ -39,9 +39,10 @@ function server() {
 
   return {
     rooms,
+    deliver,
+    advance(ms: number) { t += ms; },
     /** Joins as `name`, with a voter secret unless `voter` is null. */
-    join(name: string, voter: string | null = name) {
-      const conn = name.toLowerCase();
+    join(name: string, voter: string | null = name, conn = name.toLowerCase()) {
       const r = rooms.join(conn, ROOM, name, state, null, false, undefined, voter === null ? undefined : secret(voter));
       const joined = r.effects.find((e) => e.kind === "send" && e.to === conn && e.msg.t === "joined");
       if (!r.ok || joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
@@ -317,9 +318,9 @@ describe("vote shapes on the server", () => {
   });
 
   it(`holds ${MAX_VOTE_BALLOTS} ballots a vote`, () => {
-    const s = server();
+    const s = server(0);
     const ada = s.join("Ada");
-    // Only reachable by rejoining under new secrets, one ballot each.
+    // Reachable during rapid drop-and-replace within one resume grace window.
     ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada")])));
     for (let i = 0; i <= MAX_VOTE_BALLOTS; i++) {
       const name = `V${i}`;
@@ -327,8 +328,88 @@ describe("vote shapes on the server", () => {
       const reply = s.write(conn, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key(name), { option: "a", name }));
       if (i < MAX_VOTE_BALLOTS) ok(reply);
       else expect(reply).toMatchObject({ code: "board_full" });
-      s.rooms.leave(conn);
+      s.deliver(s.rooms.leave(conn));
     }
+  });
+});
+
+describe("leaving withdraws open votes", () => {
+  it("withdraws open ballots on deliberate leave while keeping closed votes frozen", () => {
+    const s = server(0);
+    const ada = s.join("Ada");
+    const ben = s.join("Ben");
+    const cy = s.join("Cy");
+    ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "open" }), newVote("Ada", "Ada", { id: "closed" })])));
+    ok(s.write(cy, (doc) => {
+      find(doc, "open").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" });
+      find(doc, "closed").set(BALLOT_PREFIX + key("Cy"), { option: "b", name: "Cy" });
+    }));
+    ok(s.write(ada, (doc) => {
+      find(doc, "closed").set("closed", true);
+      find(doc, "closed").set("closedBy", "Ada");
+    }));
+
+    s.deliver(s.rooms.leave(cy, true));
+    for (const conn of [ada, ben]) {
+      expect(find(s.doc(conn), "open").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
+      expect(find(s.doc(conn), "closed").get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "b", name: "Cy" });
+    }
+    const fresh = s.join("Dee");
+    expect(find(s.doc(fresh), "open").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
+    expect(find(s.doc(fresh), "closed").get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "b", name: "Cy" });
+  });
+
+  it("keeps an open ballot across a brief drop within resume grace, and withdraws it once grace expires", () => {
+    const s = server(0);
+    const ada = s.join("Ada");
+    const cy = s.join("Cy");
+    ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "v1" })])));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+
+    // Unclean drop: within resume grace, ballot stays.
+    s.deliver(s.rooms.leave(cy, false));
+    s.advance(RESUME_GRACE_MS - 1);
+    s.deliver(s.rooms.sweep());
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "a", name: "Cy" });
+
+    // Once grace expires, sweep withdraws it and broadcasts to everyone.
+    s.advance(2);
+    s.deliver(s.rooms.sweep());
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
+  });
+
+  it("withdraws expired away ballots before a close freezes the poll", () => {
+    const s = server(0);
+    const ada = s.join("Ada");
+    const cy = s.join("Cy");
+    ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "v1" })])));
+    ok(s.write(cy, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+
+    s.deliver(s.rooms.leave(cy, false));
+    s.advance(RESUME_GRACE_MS + 1);
+    // Even without an explicit sweep(), closing the vote prunes expired departures first.
+    ok(s.write(ada, (doc) => {
+      find(doc, "v1").set("closed", true);
+      find(doc, "v1").set("closedBy", "Ada");
+    }));
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
+    const fresh = s.join("Fresh");
+    expect(find(s.doc(fresh), "v1").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
+  });
+
+  it("keeps a multi-tab voter's open ballot until their last tab leaves", () => {
+    const s = server(0);
+    const ada = s.join("Ada");
+    const tab1 = s.join("Cy", "Cy", "cy-1");
+    const tab2 = s.join("Cy", "Cy", "cy-2");
+    ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "v1" })])));
+    ok(s.write(tab1, (doc) => find(doc, "v1").set(BALLOT_PREFIX + key("Cy"), { option: "a", name: "Cy" })));
+
+    s.deliver(s.rooms.leave(tab1, true));
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toEqual({ option: "a", name: "Cy" });
+
+    s.deliver(s.rooms.leave(tab2, true));
+    expect(find(s.doc(ada), "v1").get(BALLOT_PREFIX + key("Cy"))).toBeUndefined();
   });
 });
 
