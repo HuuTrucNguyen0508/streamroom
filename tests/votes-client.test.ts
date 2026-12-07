@@ -860,6 +860,43 @@ describe("voting", () => {
     expect(dee.notices).toEqual([]);
   });
 
+  it.each(["tab1-higher", "tab2-higher"] as const)("keeps a sibling's newer choice when this tab never learned its ballot revision (rev map evicted, %s)", (order) => {
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    // More voters than the server tracks revisions for: later voters join without a known baseline.
+    for (let i = 0; i <= MAX_BOARD_WRITERS; i++) {
+      const v = r.arrive(`V${i}`, `v${i}`);
+      v.board.castVote(vote.id, pizza);
+      settle();
+      vi.advanceTimersByTime(2_000);
+      r.drop(v);
+    }
+    vi.advanceTimersByTime(RESUME_GRACE_MS + 1);
+    r.sweep();
+
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(tab1.board).clientID = order === "tab1-higher" ? 200_000 : 100_000;
+    stagingOf(tab2.board).clientID = order === "tab1-higher" ? 100_000 : 200_000;
+    expect(tab1.board.addItem("Bring napkins")).toBeNull();
+    settle();
+
+    // Tab1's Pizza is lost in a drop; Tab2 picks Tacos meanwhile.
+    r.hold(tab1);
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+    r.drop(tab1);
+    tab1.held = null;
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+
+    r.rejoin(tab1);
+    settle();
+    const dee = (b: Board) => only(b).options.find((o) => o.voters.includes("Dee"))?.text;
+    for (const p of [ada, tab1, tab2]) expect(dee(p.board)).toBe("Tacos");
+    expect(tab1.notices).toEqual(["Your vote counts for “Tacos”. Your earlier change couldn't be confirmed."]);
+  });
+
   it("refuses an offline vote on a vote that closed meanwhile, and says so", () => {
     const { r, ada, ben, cy, vote, tacos } = pizzaVote();
     r.drop(cy);

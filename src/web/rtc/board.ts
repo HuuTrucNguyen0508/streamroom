@@ -717,9 +717,10 @@ export class Board {
     if (!batch || this.settledFor(batch, snapshot.settled)) return false;
     if (!batchActions.some((a) => a.kind === "ballot" && a.option !== null)) return false;
     if (!this.batchProvablyUnapplied(batch, snapshot, liveSnapshot)) return true;
+    // No known baseline (the server evicted this voter's revision) is as unsafe as a changed one.
     return snapshot.ballotRev === undefined
       ? !liveSnapshot
-      : this.ballotRev !== null && snapshot.ballotRev !== this.ballotRev;
+      : this.ballotRev === null || snapshot.ballotRev !== this.ballotRev;
   }
 
   private itemTextState(id: string, doc = this.doc): { text: string; tv: string | null; tvBase: string[] } | null {
