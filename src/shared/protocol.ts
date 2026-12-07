@@ -170,9 +170,9 @@ export type BoardRejection = { code: "board_full" | "board_invalid"; message: st
 /** The last batch settled for this writer, in the generation it was sent from. */
 export type BoardSettlement = Pick<BoardUpdate, "seq" | "generation"> & ({ code: "ok" } | BoardRejection);
 /** The current Yjs history and the receiving tab's last settled batch. */
-export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null };
+export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null; ballotRev?: number };
 export type BoardReply =
-  | { t: "board-reply"; seq: number; code: "ok" }
+  | { t: "board-reply"; seq: number; code: "ok"; ballotRev?: number }
   | { t: "board-reply"; seq: number; code: "board_slow_down" }
   | ({ t: "board-reply"; seq: number; code: "board_stale" } & BoardSnapshot)
   | ({ t: "board-reply"; seq: number } & BoardRejection & BoardSnapshot);
@@ -182,7 +182,7 @@ export type ServerMessage =
    * `board`: the room's whole board as one update. `boardEpoch` names this room's lifetime: a room
    * that emptied and started again at the same invite has a new one, and a board of its own.
    */
-  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null }
+  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null; boardBallotRev?: number }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
   /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */

@@ -249,6 +249,7 @@ export class Board {
   private uncertainIntended = new Map<string, string>();
   private ackedItemText = new Map<string, { tv: string; text: string }>();
   private ownItemTv = new Map<string, string>();
+  private ballotRev: number | null = null;
   private draftId = 0;
 
   constructor(private readonly options: BoardOptions) {}
@@ -324,8 +325,8 @@ export class Board {
     const first = this.epoch === null;
     const reset = epoch !== this.epoch;
     const settled = this.settledFor(this.batch, snapshot.settled);
-    const hasUncertainBallot = this.batch !== null && !settled
-      && this.queue.slice(0, this.batch.count).some((q) => q.action.kind === "ballot" && q.action.option !== null);
+    const batchActions = this.batch ? this.queue.slice(0, this.batch.count).map((q) => q.action) : [];
+    const hasUncertainBallot = this.uncertainBallot(this.batch, batchActions, snapshot, false);
     const head = this.queue[0]?.action;
     const hasIncompleteSplit = head?.kind === "notes" && head.splitGroup !== undefined
       && (head.splitIndex !== 0 || this.batch !== null)
@@ -342,6 +343,7 @@ export class Board {
       || (this.queue.length > 0 && this.needsTargetRebase(snapshot))) {
       this.rebase(snapshot);
     } else {
+      if (snapshot.ballotRev !== undefined) this.ballotRev = snapshot.ballotRev;
       this.receive(snapshot.board);
     }
     this.flush();
@@ -383,7 +385,7 @@ export class Board {
 
   receiveSnapshot(snapshot: BoardSnapshot): void {
     if (snapshot.generation <= this.generation) return;
-    this.rebase(snapshot);
+    this.rebase(snapshot, false, false, true);
     this.schedule(0);
   }
 
@@ -396,6 +398,7 @@ export class Board {
     if (reply.code === "board_slow_down") {
       this.schedule(BOARD_REFILL_MS + 10);
     } else if (reply.code === "ok") {
+      if (reply.ballotRev !== undefined) this.ballotRev = reply.ballotRev;
       const settled = this.queue.splice(0, this.batch.count);
       for (const { bytes } of settled) this.queuedBytes -= bytes.byteLength;
       this.batch = null;
@@ -409,7 +412,7 @@ export class Board {
     if (wasPending !== this.pending || wasUnsent !== this.unsent) this.options.changed(false);
   }
 
-  private rebase(snapshot: BoardSnapshot, drop = false, baseline = drop): void {
+  private rebase(snapshot: BoardSnapshot, drop = false, baseline = drop, liveSnapshot = false): void {
     const bytes = fromBase64(snapshot.board);
     if (!bytes) return;
     const doc = new Y.Doc();
@@ -425,8 +428,11 @@ export class Board {
     const receipt = snapshot.settled;
     const settled = this.settledFor(batch, receipt);
     const batchActions = batch ? this.queue.slice(0, batch.count).map((q) => q.action) : [];
-    const hasUncertainBallot = batch !== null && !settled && batchActions.some((a) => a.kind === "ballot" && a.option !== null);
-    const inFlight = batch && ((!receipt && snapshot.generation > batch.message.generation) || hasUncertainBallot)
+    const nonFinalSplit = batch?.message.split !== undefined && batch.message.split.index < batch.message.split.count - 1;
+    const knownUnapplied = this.batchProvablyUnapplied(batch, snapshot, liveSnapshot);
+    const hasUncertainBallot = this.uncertainBallot(batch, batchActions, snapshot, liveSnapshot);
+    const inFlight = batch && !settled && !nonFinalSplit
+      && ((!knownUnapplied && !receipt && snapshot.generation > batch.message.generation) || hasUncertainBallot)
       ? batchActions
       : [];
     const uncertainKind = inFlight.length > 0
@@ -465,7 +471,9 @@ export class Board {
       this.uncertainVoteIds = [];
       this.uncertainIntended.clear();
       this.ownItemTv.clear();
+      this.ballotRev = snapshot.ballotRev ?? null;
     } else {
+      if (snapshot.ballotRev !== undefined) this.ballotRev = snapshot.ballotRev;
       for (const id of [...this.ownItemTv.keys()]) {
         if (!this.hasItem(id)) this.ownItemTv.delete(id);
       }
@@ -671,6 +679,34 @@ export class Board {
     return batch && settled && settled.seq === batch.message.seq && settled.generation === batch.message.generation
       ? settled
       : null;
+  }
+
+  /** True when the server's state proves this in-flight batch could not have committed. */
+  private batchProvablyUnapplied(
+    batch: { count: number; message: BoardUpdate } | null,
+    snapshot: BoardSnapshot,
+    liveSnapshot: boolean,
+  ): boolean {
+    if (!batch) return false;
+    const { split, seq, generation } = batch.message;
+    if (split !== undefined && split.index < split.count - 1) return true;
+    const receipt = snapshot.settled;
+    if (receipt !== null && receipt.seq < seq) return true;
+    return liveSnapshot && snapshot.generation > generation;
+  }
+
+  private uncertainBallot(
+    batch: { count: number; message: BoardUpdate } | null,
+    batchActions: readonly Action[],
+    snapshot: BoardSnapshot,
+    liveSnapshot: boolean,
+  ): boolean {
+    if (!batch || this.settledFor(batch, snapshot.settled)) return false;
+    if (!batchActions.some((a) => a.kind === "ballot" && a.option !== null)) return false;
+    if (!this.batchProvablyUnapplied(batch, snapshot, liveSnapshot)) return true;
+    return snapshot.ballotRev === undefined
+      ? !liveSnapshot
+      : this.ballotRev !== null && snapshot.ballotRev !== this.ballotRev;
   }
 
   private itemTextState(id: string, doc = this.doc): { text: string; tv: string | null; tvBase: string[] } | null {

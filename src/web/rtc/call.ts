@@ -594,7 +594,10 @@ export class Call {
         for (const entry of history) this.fetchPreview(entry);
         // Older servers have no board: it stays empty, and edits stay on this tab.
         if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && typeof msg.boardGeneration === "number") {
-          if (this.board.joined(msg.boardEpoch, { board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled })) this.boardUnseen = false;
+          if (this.board.joined(msg.boardEpoch, {
+            board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled,
+            ...(typeof msg.boardBallotRev === "number" ? { ballotRev: msg.boardBallotRev } : {}),
+          })) this.boardUnseen = false;
         }
         this.phase = "in-call";
         if (rejoining && arrived > 0 && !seen) this.chatCue();

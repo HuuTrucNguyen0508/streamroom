@@ -50,7 +50,10 @@ function room() {
     if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
     p.id = joined.msg.you;
     deliver(r.effects.filter((e) => e !== joined));
-    p.board.joined(joined.msg.boardEpoch, { board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled });
+    p.board.joined(joined.msg.boardEpoch, {
+      board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled,
+      ...(joined.msg.boardBallotRev !== undefined ? { ballotRev: joined.msg.boardBallotRev } : {}),
+    });
   };
 
   return {
@@ -782,6 +785,78 @@ describe("voting", () => {
     expect(only(tab1.board).choice).toBeNull();
     expect(tab1.board.uncertainVotes).toEqual([vote.id]);
     expect(tab1.notices).toEqual(["Your vote may not have counted. Vote again."]);
+  });
+
+  it.each([
+    [true, false],
+    [false, false],
+    [true, true],
+  ] as const)("replays an in-flight vote when another member compacts the board (had prior receipt: %s, after slow_down: %s)", (hadPrior, afterSlowDown) => {
+    const { r, ada, vote, pizza } = pizzaVote();
+    const dee = r.arrive("Dee");
+    if (hadPrior) {
+      expect(dee.board.addItem("Bring napkins")).toBeNull();
+      settle();
+      expect(dee.board.unsent).toBe(false);
+    }
+
+    r.hold(dee);
+    expect(dee.board.castVote(vote.id, pizza)).toBeNull();
+    settle();
+    expect(dee.held).toHaveLength(1);
+    if (afterSlowDown) {
+      dee.board.reply({ t: "board-reply", seq: dee.held![0]!.seq, code: "board_slow_down" });
+    }
+
+    // Another member triggers compaction before the server processes Dee's cast.
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({
+      id: "c-live-vote", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(k, v);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    const compacted = r.rooms.board(seeder.conn, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+    for (const e of compacted) {
+      if (e.kind === "send" && e.msg.t === "board-snapshot") {
+        for (const p of [ada, dee]) if (p.conn === e.to) p.board.receiveSnapshot(e.msg);
+      }
+    }
+
+    // Release Dee's held gen-0 cast (server answers board_stale) and let the replayed gen-1 cast settle.
+    r.release(dee);
+    settle();
+    settle();
+    for (const p of [ada, dee]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: ["Dee"], Tacos: [] });
+    }
+    expect(only(dee.board).choice).toBe(pizza);
+    expect(dee.board.uncertainVotes).toEqual([]);
+    expect(dee.notices).toEqual([]);
+  });
+
+  it("replays a single-tab lost cast on a short drop when an older receipt proves it never landed", () => {
+    const { r, ada, vote, pizza } = pizzaVote();
+    const dee = r.arrive("Dee");
+    expect(dee.board.addItem("Bring napkins")).toBeNull();
+    settle();
+
+    r.hold(dee);
+    expect(dee.board.castVote(vote.id, pizza)).toBeNull();
+    settle();
+    expect(dee.held).toHaveLength(1);
+    r.drop(dee);
+    dee.held = null;
+
+    r.rejoin(dee);
+    settle();
+    for (const p of [ada, dee]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: ["Dee"], Tacos: [] });
+    }
+    expect(only(dee.board).choice).toBe(pizza);
+    expect(dee.board.uncertainVotes).toEqual([]);
+    expect(dee.notices).toEqual([]);
   });
 
   it("refuses an offline vote on a vote that closed meanwhile, and says so", () => {

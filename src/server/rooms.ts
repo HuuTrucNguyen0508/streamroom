@@ -179,6 +179,9 @@ interface Room {
     receipts: Map<string, BoardSettlement>;
     owners: Map<number, string>;
     staged: Map<string, StagedSplit>;
+    ballotSeq: number;
+    voterBallotRev: Map<string, number>;
+    ballotRevEvicted: boolean;
     bucket: Bucket;
     compactBucket: Bucket;
   };
@@ -334,6 +337,7 @@ export class Rooms {
         id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
           encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(), staged: new Map(),
+          ballotSeq: 0, voterBallotRev: new Map(), ballotRevEvicted: false,
           bucket: { tokens: ROOM_BOARD_LIMIT.burst, refilledAt: now },
           compactBucket: { tokens: ROOM_COMPACT_LIMIT.burst, refilledAt: now },
         },
@@ -376,10 +380,12 @@ export class Rooms {
       effects.push(...this.withdrawOpenBallots(room, [previousVoter], now, conn));
     }
 
+    const rev = ballotRevOf(room.board, member.voter);
     effects.push({ kind: "send", to: conn, msg: {
       t: "joined", you: member.id, resume: member.resume, room: snapshot(room), chat: room.chat.map((c) => c.entry),
       board: toBase64(room.board.encoded), boardEpoch: room.instance,
       boardGeneration: room.board.generation, boardSettled: room.board.receipts.get(boardWriter) ?? null,
+      ...(rev !== undefined ? { boardBallotRev: rev } : {}),
     } });
     return { ok: true, memberId: member.id, effects };
   }
@@ -498,9 +504,19 @@ export class Rooms {
     const { receipts } = board;
     const writer = member.boardWriter;
     const reply = (msg: BoardReply): Effect[] => [...expired, { kind: "send", to: conn, msg }];
-    const snapshot = (): BoardSnapshot => ({
-      board: toBase64(board.encoded), generation: board.generation, settled: receipts.get(writer) ?? null,
-    });
+    const snapshot = (): BoardSnapshot => {
+      const rev = ballotRevOf(board, member.voter);
+      return {
+        board: toBase64(board.encoded), generation: board.generation, settled: receipts.get(writer) ?? null,
+        ...(rev !== undefined ? { ballotRev: rev } : {}),
+      };
+    };
+    const okReply = (): BoardReply => {
+      const rev = ballotRevOf(board, member.voter);
+      return rev !== undefined && rev > 0
+        ? { t: "board-reply", seq, code: "ok", ballotRev: rev }
+        : { t: "board-reply", seq, code: "ok" };
+    };
     const remember = (settlement: BoardSettlement): void => {
       receipts.delete(writer);
       receipts.set(writer, settlement);
@@ -530,7 +546,7 @@ export class Rooms {
     member.buckets.board.tokens -= cost;
     board.bucket.tokens -= cost;
     if (duplicateOk) {
-      return reply({ t: "board-reply", seq, code: "ok" });
+      return reply(okReply());
     }
     if (match && match.code !== "ok") {
       return reply({ t: "board-reply", seq, code: match.code, message: match.message, ...snapshot() });
@@ -611,8 +627,8 @@ export class Rooms {
         if (deletedTarget === "vote") return refuse({ code: "board_invalid", message: "That vote was removed." });
         if (deletedTarget === "item") return refuse({ code: "board_invalid", message: "That checklist item was removed." });
       }
-      const problem = boardCheck(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id });
-      if (problem) return refuse(problem);
+      const checked = boardCheck(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id });
+      if (checked.problem) return refuse(checked.problem);
       const followUp = stripMismatchedTextVersions(next, beforeItems, before);
       let encoded = Y.encodeStateAsUpdate(next);
       let compactClient: number | null = null;
@@ -632,6 +648,9 @@ export class Rooms {
       if (encoded.byteLength > MAX_BOARD_STATE_BYTES) return refuse({ code: "board_full", message: "The board has reached its storage limit." });
       board.encoded = encoded;
       board.staged.delete(writer);
+      if (member.voter !== null && voterBallotsChanged(polls, checked.polls, member.voter)) {
+        bumpBallotRev(board, member.voter);
+      }
       if (compactClient !== null) {
         board.owners = new Map([[compactClient, ""]]);
         board.compactedBytes = encoded.byteLength;
@@ -643,9 +662,16 @@ export class Rooms {
         const update = toBase64(encoded);
         return [
           ...expired,
-          ...room.members.map((m): Effect => ({
-            kind: "send", to: m.conn, msg: { t: "board-snapshot", board: update, generation, settled: receipts.get(m.boardWriter) ?? null },
-          })),
+          ...room.members.map((m): Effect => {
+            const rev = ballotRevOf(board, m.voter);
+            return {
+              kind: "send", to: m.conn,
+              msg: {
+                t: "board-snapshot", board: update, generation, settled: receipts.get(m.boardWriter) ?? null,
+                ...(rev !== undefined ? { ballotRev: rev } : {}),
+              },
+            };
+          }),
         ];
       }
       const relay = batchBytes.length > 1 || followUp
@@ -655,7 +681,7 @@ export class Rooms {
         ...expired,
         ...room.members.filter((m) => m !== member).map((m): Effect => ({ kind: "send", to: m.conn, msg: { t: "board", update: relay } })),
         ...(followUp ? [{ kind: "send", to: conn, msg: { t: "board", update: toBase64(followUp) } } satisfies Effect] : []),
-        { kind: "send", to: conn, msg: { t: "board-reply", seq, code: "ok" } },
+        { kind: "send", to: conn, msg: okReply() },
       ];
     } finally {
       next.destroy();
@@ -706,17 +732,22 @@ export class Rooms {
       let delta: Uint8Array | undefined;
       const capture = (u: Uint8Array) => { delta = u; };
       doc.on("update", capture);
+      const withdrawn = new Set<string>();
       doc.transact(() => {
         for (const map of doc.getArray<unknown>("votes").toArray()) {
           if (!(map instanceof Y.Map) || map.get("closed") === true) continue;
           for (const voter of gone) {
             const key = BALLOT_PREFIX + voter;
-            if (map.has(key)) map.delete(key);
+            if (map.has(key)) {
+              map.delete(key);
+              withdrawn.add(voter);
+            }
           }
         }
       });
       doc.off("update", capture);
       if (!delta) return [];
+      for (const voter of withdrawn) bumpBallotRev(room.board, voter);
       room.board.encoded = Y.encodeStateAsUpdate(doc);
       const update = toBase64(delta);
       return room.members
@@ -728,9 +759,9 @@ export class Rooms {
   }
 }
 
-function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof voteChangeProblem>[2]): BoardRejection | null {
-  const invalid = { code: "board_invalid", message: "The board couldn't apply that change." } as const;
-  const full = (message: string) => ({ code: "board_full", message } as const);
+function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof voteChangeProblem>[2]): { problem: BoardRejection } | { problem: null; polls: PollRecord[] } {
+  const invalid = { problem: { code: "board_invalid", message: "The board couldn't apply that change." } as const };
+  const full = (message: string) => ({ problem: { code: "board_full", message } as const });
   if (doc.store.pendingStructs || doc.store.pendingDs) return invalid;
   for (const root of doc.share.keys()) if (root !== "items" && root !== "notes" && root !== "votes") return invalid;
 
@@ -777,8 +808,39 @@ function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof 
   }
 
   const polls = readPolls(doc);
-  if (!Array.isArray(polls)) return polls;
-  return voteChangeProblem(before, polls, author);
+  if (!Array.isArray(polls)) return { problem: polls };
+  const problem = voteChangeProblem(before, polls, author);
+  return problem ? { problem } : { problem: null, polls };
+}
+
+function voterBallotsChanged(before: readonly PollRecord[], after: readonly PollRecord[], voter: string): boolean {
+  const prev = new Map(before.map((p) => [p.ref, p.ballots.get(voter)?.ref ?? null]));
+  for (const p of after) {
+    const nextRef = p.ballots.get(voter)?.ref ?? null;
+    if ((prev.get(p.ref) ?? null) !== nextRef) return true;
+  }
+  return false;
+}
+
+function bumpBallotRev(board: Room["board"], voter: string): number {
+  const rev = ++board.ballotSeq;
+  board.voterBallotRev.delete(voter);
+  board.voterBallotRev.set(voter, rev);
+  if (board.voterBallotRev.size > MAX_BOARD_WRITERS) {
+    const oldest = board.voterBallotRev.keys().next();
+    if (!oldest.done) {
+      board.voterBallotRev.delete(oldest.value);
+      board.ballotRevEvicted = true;
+    }
+  }
+  return rev;
+}
+
+function ballotRevOf(board: Room["board"], voter: string | null): number | undefined {
+  if (voter === null) return undefined;
+  const rev = board.voterBallotRev.get(voter);
+  if (rev !== undefined) return rev;
+  return board.ballotRevEvicted ? undefined : 0;
 }
 
 /** Decode once before applying: enforce struct/delete-range caps and reject GC/Skip, spoofed, or excess clientIDs. */

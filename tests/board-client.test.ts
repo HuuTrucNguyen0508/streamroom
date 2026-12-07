@@ -49,7 +49,10 @@ function room(now = Date.now) {
     if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
     p.resume = joined.msg.resume;
     deliver(r.effects.filter((e) => e !== joined));
-    p.board.joined(joined.msg.boardEpoch, { board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled });
+    p.board.joined(joined.msg.boardEpoch, {
+      board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled,
+      ...(joined.msg.boardBallotRev !== undefined ? { ballotRev: joined.msg.boardBallotRev } : {}),
+    });
   };
 
   return {
@@ -898,6 +901,68 @@ describe("Board sync", () => {
     expect(bo.board.content.notes).toBe(expected);
     expect(ada.board.content.notes).toBe(expected);
     expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([replacement]);
+  });
+
+  it("replays a whole split notes edit on compaction while a non-final piece is in flight with no prior receipt", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    // Ada has no prior receipt; her first board write is a split notes replacement.
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes("Replaced cleanly")).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    expect(ada.heldUpdates[0]!.split).toMatchObject({ index: 0 });
+    expect(ada.heldUpdates[0]!.split!.count).toBeGreaterThan(1);
+
+    // Another member compacts the board to generation 1 while piece 0 is still in flight.
+    const compactDoc = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c-nonfinal-split", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    compactDoc.getArray("items").push([compactRow]);
+    const compactor = r.arrive("Compactor");
+    serverTime += 1000;
+    r.deliverUpdate(compactor, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(compactDoc)) });
+    compactDoc.destroy();
+
+    // Release the held gen-0 piece 0 (stale) and let the replayed gen-1 split settle.
+    const held = ada.heldUpdates;
+    ada.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(ada, u);
+    for (let i = 0; i < 10 && ada.board.unsent; i++) {
+      serverTime += 1000;
+      settle();
+    }
+
+    expect(ada.board.content.notes).toBe("Replaced cleanly");
+    expect(bo.board.content.notes).toBe("Replaced cleanly");
+    expect(r.arrive("Fresh").board.content.notes).toBe("Replaced cleanly");
+    expect(ada.board.refusedNotes).toEqual([]);
+    expect(ada.notices).toEqual([]);
   });
 
   it("restarts an interrupted split notes replacement cleanly after disconnecting mid-split", () => {
