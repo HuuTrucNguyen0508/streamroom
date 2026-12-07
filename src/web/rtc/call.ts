@@ -107,6 +107,7 @@ export interface BoardView extends BoardContent {
   /** Any queued local edit not yet acknowledged by the server. */
   unsent: boolean;
   refusedNotes: Board["refusedNotes"];
+  refusedItems: Board["refusedItems"];
   notice: string | null;
 }
 
@@ -407,6 +408,7 @@ export class Call {
         pending: this.board.pending,
         unsent: this.board.unsent,
         refusedNotes: this.board.refusedNotes,
+        refusedItems: this.board.refusedItems,
         notice: this.boardNoticeSeq === this.noticeSeq ? this.notice : null,
       },
       members: [...this.remotes.values()].map((r) => ({

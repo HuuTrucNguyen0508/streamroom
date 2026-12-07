@@ -673,7 +673,7 @@ describe("Rooms board", () => {
     // Add voters with long multi-byte names across the 10 votes so live compacted bytes exceed BOARD_COMPACT_BYTES.
     // Close votes after adding enough ballots so ballots stay frozen even under leaving-withdraws-vote.
     let compactedAt: number | null = null;
-    for (let vIdx = 0; vIdx < 45; vIdx++) {
+    for (let vIdx = 0; vIdx < 60; vIdx++) {
       const name = `名${vIdx}`.padEnd(32, "漢");
       const conn = `voter-${vIdx}`;
       const r = rooms.join(conn, ROOM, name, state, null, false, undefined, secretOf(conn));
@@ -758,5 +758,53 @@ describe("Rooms board", () => {
     }
     expect(reCompacted).toBe(true);
     expect(BOARD_COMPACT_GROWTH_BYTES).toBeGreaterThan(0);
+  });
+
+  it("refuses edits targeting already-deleted checklist rows and votes, while allowing duplicate removals", () => {
+    const { rooms } = setup();
+    const secretOf = (who: string) => `${who}${"_".repeat(22)}`.slice(0, 22);
+    const aJoin = rooms.join("a", ROOM, "Ada", state, null, false, undefined, secretOf("ada"));
+    const bJoin = rooms.join("b", ROOM, "Ben", state, null, false, undefined, secretOf("ben"));
+    if (!aJoin.ok || !bJoin.ok) throw new Error("join failed");
+
+    const ada = client();
+    const adaKey = voterKey(ROOM, secretOf("ada"));
+    const vote = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({
+      id: "v-del", question: "Q?", options: [{ id: "a", text: "A" }, { id: "b", text: "B" }],
+      creator: adaKey, by: "Ada", closed: false, closedBy: null,
+    })) vote.set(k, v);
+    ada.doc.transact(() => {
+      ada.doc.getArray("items").push([row("r-del", { text: "Original" })]);
+      ada.doc.getArray("votes").push([vote]);
+    });
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Ben gets the board, then Ada removes both the row and the vote.
+    const ben = client(sent(rooms.join("probe", ROOM, "Probe", state, null).effects, "probe").find((m) => m.t === "joined")!.board);
+    rooms.leave("probe", true);
+    ada.doc.transact(() => {
+      ada.doc.getArray("items").delete(0, 1);
+      ada.doc.getArray("votes").delete(0, 1);
+    });
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 2, 0), "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+
+    // Ben's edit to the deleted row is refused.
+    const benRow = client(toBase64(Y.encodeStateAsUpdate(ben.doc)));
+    benRow.doc.getArray<Y.Map<unknown>>("items").get(0).set("text", "Rewritten");
+    expect(sent(sendBoard(rooms, "b", benRow.updates.pop()!, 1, 0), "b")).toMatchObject([
+      { t: "board-reply", code: "board_invalid", message: "That checklist item was removed." },
+    ]);
+
+    // Ben's ballot on the deleted vote is refused.
+    const benVote = client(toBase64(Y.encodeStateAsUpdate(ben.doc)));
+    benVote.doc.getArray<Y.Map<unknown>>("votes").get(0).set(BALLOT_PREFIX + voterKey(ROOM, secretOf("ben")), { option: "a", name: "Ben" });
+    expect(sent(sendBoard(rooms, "b", benVote.updates.pop()!, 2, 0), "b")).toMatchObject([
+      { t: "board-reply", code: "board_invalid", message: "That vote was removed." },
+    ]);
+
+    // Concurrent deletion of the already-deleted row is still accepted.
+    ben.doc.getArray("items").delete(0, 1);
+    expect(sent(sendBoard(rooms, "b", ben.updates.pop()!, 3, 0), "b")).toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
   });
 });

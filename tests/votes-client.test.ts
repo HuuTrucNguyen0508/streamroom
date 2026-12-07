@@ -354,7 +354,7 @@ describe("closing and removing", () => {
     expect(cy.board.content.votes).toEqual([]);
   });
 
-  it("refuses a vote on a vote that was removed", () => {
+  it("refuses a vote on a vote that was removed, and reports it with a notice", () => {
     const { r, ada, ben, cy, vote, pizza } = pizzaVote();
     r.drop(cy);
     ben.board.removeVote(vote.id);
@@ -363,8 +363,22 @@ describe("closing and removing", () => {
     r.rejoin(cy);
     settle();
     expect(cy.board.content.votes).toEqual([]);
+    expect(cy.notices).toEqual(["Couldn't share your vote. That vote was removed."]);
     expect(cy.board.castVote(vote.id, pizza)).toBe("vote_gone");
     void ada;
+  });
+
+  it("reports a notice when an in-flight ballot arrives after the vote was removed", () => {
+    const { r, ben, cy, vote, pizza } = pizzaVote();
+    r.hold(cy);
+    cy.board.castVote(vote.id, pizza);
+    settle();
+    ben.board.removeVote(vote.id);
+    settle();
+    r.release(cy);
+    settle();
+    expect(cy.board.content.votes).toEqual([]);
+    expect(cy.notices).toEqual(["Couldn't share your vote. That vote was removed."]);
   });
 });
 

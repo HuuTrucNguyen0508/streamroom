@@ -68,13 +68,15 @@ export interface BoardContent {
 
 /** Why a local edit was refused. */
 export type BoardRefusal =
-  | "empty" | "too_many_items" | "item_too_long" | "notes_too_long" | "order_too_long" | "sync_pending"
+  | "empty" | "too_many_items" | "item_too_long" | "item_gone" | "move_lost" | "notes_too_long" | "order_too_long" | "sync_pending"
   | "no_question" | "vote_too_long" | "vote_options" | "too_many_votes" | "vote_closed" | "vote_gone" | "not_yours" | "no_voter";
 
 export const REFUSALS: Record<BoardRefusal, string> = {
   empty: "Write something before adding it.",
   too_many_items: `The checklist holds ${MAX_BOARD_ITEMS} items. Remove one to add another.`,
   item_too_long: `An item can be ${MAX_ITEM_TEXT} characters long.`,
+  item_gone: "That checklist item was removed.",
+  move_lost: "Couldn't move that item.",
   notes_too_long: `Notes can be ${MAX_NOTES.toLocaleString("en")} characters long.`,
   order_too_long: "The checklist has reached its ordering limit here.",
   sync_pending: "Too many changes are waiting to sync. Try again once they're shared.",
@@ -109,7 +111,7 @@ type Action =
   | { kind: "text"; id: string; text: string }
   | { kind: "tick"; id: string; done: boolean; doneBy: string | null }
   | { kind: "remove"; id: string }
-  | { kind: "move"; id: string; before: string | undefined; after: string | undefined }
+  | { kind: "move"; id: string; text: string; before: string | undefined; after: string | undefined }
   | { kind: "notes"; base: string; splice: TextSplice }
   | { kind: "vote"; id: string; question: string; options: VoteOptionSpec[] }
   | { kind: "ballot"; vote: string; option: string | null; identity?: string }
@@ -138,16 +140,17 @@ interface QueuedUpdate {
   bytes: Uint8Array;
 }
 
-interface NotesDraft {
+export interface BoardDraft {
   id: number;
   text: string;
 }
 
-/** Vote changes go one to a batch: a refusal (the vote closed meanwhile) then drops only that one. */
-function batchKind(action: Action): "add" | "notes" | "grow-notes" | "checklist" | "vote" {
+/** Vote changes go one to a batch; checklist edits batch per row so one removed row drops nothing else. */
+function batchKind(action: Action): string {
   if (action.kind === "notes") return action.splice.inserted.length > action.splice.removed ? "grow-notes" : "notes";
   if (isVoteAction(action)) return "vote";
-  return action.kind === "add" ? "add" : "checklist";
+  if (action.kind === "add") return "add";
+  return `item:${action.id}`;
 }
 
 export interface BoardOptions {
@@ -182,7 +185,8 @@ export class Board {
   private savingTimer: ReturnType<typeof setTimeout> | null = null;
   private snapshot: BoardContent = { items: [], notes: "", votes: [] };
   private readonly notesListeners = new Set<(change: NotesChange) => void>();
-  private drafts: NotesDraft[] = [];
+  private drafts: BoardDraft[] = [];
+  private itemDrafts: BoardDraft[] = [];
   private draftId = 0;
 
   constructor(private readonly options: BoardOptions) {}
@@ -199,13 +203,34 @@ export class Board {
     return this.queue.length > 0;
   }
 
-  get refusedNotes(): readonly NotesDraft[] {
+  get refusedNotes(): readonly BoardDraft[] {
     return this.drafts;
+  }
+
+  get refusedItems(): readonly BoardDraft[] {
+    return this.itemDrafts;
   }
 
   dismissRefusedNotes(id: number): void {
     this.drafts = this.drafts.filter((draft) => draft.id !== id);
     this.options.changed(false);
+  }
+
+  dismissRefusedItem(id: number): void {
+    this.itemDrafts = this.itemDrafts.filter((draft) => draft.id !== id);
+    this.options.changed(false);
+  }
+
+  keepNotesDraft(text: string, notice?: string): void {
+    this.drafts = [...this.drafts, { id: ++this.draftId, text }];
+    if (notice) this.options.notice(notice);
+    else this.options.changed(false);
+  }
+
+  keepItemDraft(text: string, notice?: string): void {
+    if (text.trim().length > 0) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
+    if (notice) this.options.notice(notice);
+    else this.options.changed(false);
   }
 
   /** A new epoch is a new room. A new generation is the same board with fresh Yjs history. */
@@ -220,7 +245,9 @@ export class Board {
       this.epoch = epoch;
       this.rebase(snapshot, !first, true);
       if (lostEdits) this.options.notice("The room restarted before your board changes were shared.");
-    } else if (snapshot.generation !== this.generation || (this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.code !== "ok")) {
+    } else if (snapshot.generation !== this.generation
+      || (this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.code !== "ok")
+      || (this.queue.length > 0 && this.needsTargetRebase(snapshot))) {
       this.rebase(snapshot);
     } else {
       this.receive(snapshot.board);
@@ -276,8 +303,10 @@ export class Board {
     if (reply.code === "board_slow_down") {
       this.schedule(BOARD_REFILL_MS + 10);
     } else if (reply.code === "ok") {
-      for (const { bytes } of this.queue.splice(0, this.batch.count)) this.queuedBytes -= bytes.byteLength;
+      const settled = this.queue.splice(0, this.batch.count);
+      for (const { bytes } of settled) this.queuedBytes -= bytes.byteLength;
       this.batch = null;
+      this.checkSettledTargets(settled.map((s) => s.action));
       this.trackPending();
       this.schedule(0);
     } else {
@@ -319,31 +348,159 @@ export class Board {
     this.batch = null;
     this.retrying = false;
     let draft = refused?.kind === "notes" ? refused : undefined;
+    const lostItems = new Map<string, string>();
+    if (refused?.kind === "text" && refused.text.trim().length > 0) lostItems.set(refused.id, refused.text);
+    const lostMoves: string[] = [];
     let conflicts = 0;
     let voteConflicts = 0;
+    let singleVoteConflict: { action: VoteAction; why: BoardRefusal } | null = null;
+    let itemConflicts = 0;
     for (const { action } of later) {
-      if (this.replay(action)) continue;
+      const why = this.replay(action);
+      if (why === null) continue;
       if (action.kind === "notes") draft = action;
-      if (isVoteAction(action)) voteConflicts++;
+      if (action.kind === "text" && why === "item_gone") {
+        if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
+        itemConflicts++;
+      } else if (action.kind === "move" && why === "move_lost") {
+        lostMoves.push(this.itemLabel(action.id, action.text));
+      } else if (isVoteAction(action)) {
+        voteConflicts++;
+        singleVoteConflict = voteConflicts === 1 && why !== "notes_conflict" ? { action, why } : null;
+      }
       conflicts++;
     }
+    // If the user themselves removed an item later in the same queue, don't keep a draft for it.
+    for (const { action } of later) if (action.kind === "remove") lostItems.delete(action.id);
     if (draft) this.keepDraft(draft);
+    for (const text of lostItems.values()) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
     this.trackPending();
     this.refresh();
     this.notesChanged(before.notes, this.snapshot.notes);
     const changed = before.notes !== this.snapshot.notes || JSON.stringify(before.items) !== JSON.stringify(this.snapshot.items)
       || JSON.stringify(before.votes) !== JSON.stringify(this.snapshot.votes);
     this.options.changed(!baseline && !refused && changed);
-    if (refused && settled && settled.code !== "ok") {
+    const redundantRemove = refused
+      && ((refused.kind === "remove" && !this.hasItem(refused.id)) || (refused.kind === "unvote" && !this.hasVote(refused.vote)));
+    if (refused && settled && settled.code !== "ok" && !redundantRemove) {
       const edit = refused.kind === "notes" ? "your notes edit" : isVoteAction(refused) ? VOTE_EDITS[refused.kind] : "your checklist edit";
-      const later = conflicts ? " Some later edits conflicted with the shared board." : "";
-      this.options.notice(`Couldn't share ${edit}. ${settled.message}${later}`);
+      const extra = refused.kind === "text" && lostItems.has(refused.id) ? " Your text is saved in Unshared checklist draft." : "";
+      const more = conflicts ? " Some later edits conflicted with the shared board." : "";
+      this.options.notice(`Couldn't share ${edit}. ${settled.message}${extra}${more}`);
     } else if (uncertain) {
       this.options.notice("Couldn't confirm your notes edit. Review it in your unshared drafts.");
+    } else if (lostMoves.length > 0 && conflicts === lostMoves.length) {
+      this.options.notice(moveLostNotice(lostMoves[0]!));
+    } else if (itemConflicts > 0 && conflicts === itemConflicts) {
+      this.options.notice(lostItems.size > 0
+        ? "That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft."
+        : "That checklist item was removed.");
     } else if (conflicts && conflicts === voteConflicts) {
-      this.options.notice("Some of your vote changes didn't count: those votes closed or were removed while you were away.");
+      this.options.notice(singleVoteConflict
+        ? `Couldn't share ${VOTE_EDITS[singleVoteConflict.action.kind]}. ${REFUSALS[singleVoteConflict.why]}`
+        : "Some of your vote changes didn't count: those votes closed or were removed while you were away.");
     } else if (conflicts) {
-      this.options.notice("Some board changes conflicted with the shared board.");
+      const extra = lostMoves.length > 0 ? ` ${moveLostNotice(lostMoves[0]!)}` : "";
+      this.options.notice(`Some board changes conflicted with the shared board.${extra}`);
+    }
+  }
+
+  private hasItem(id: string, doc = this.doc): boolean {
+    for (const map of doc.getArray<unknown>("items")) if (map instanceof Y.Map && map.get("id") === id) return true;
+    return false;
+  }
+
+  private hasVote(id: string, doc = this.doc): boolean {
+    for (const map of doc.getArray<unknown>("votes")) if (map instanceof Y.Map && map.get("id") === id) return true;
+    return false;
+  }
+
+  private itemLabel(id: string, fallback: string): string {
+    for (const map of this.doc.getArray<unknown>("items")) {
+      if (map instanceof Y.Map && map.get("id") === id) {
+        const text = map.get("text");
+        if (typeof text === "string" && text.trim().length > 0) return text;
+      }
+    }
+    return fallback;
+  }
+
+  /**
+   * On a same-generation reconnect with queued edits, check whether any queued target or move
+   * anchor disappeared on the server so we rebase cleanly instead of mutating tombstones.
+   */
+  private needsTargetRebase(snapshot: BoardSnapshot): boolean {
+    const bytes = fromBase64(snapshot.board);
+    if (!bytes) return false;
+    const probe = new Y.Doc();
+    try {
+      Y.applyUpdate(probe, bytes);
+      const liveItems = new Set<string>();
+      for (const map of probe.getArray<unknown>("items")) {
+        if (map instanceof Y.Map && typeof map.get("id") === "string") liveItems.add(map.get("id") as string);
+      }
+      const liveVotes = new Map<string, boolean>();
+      for (const map of probe.getArray<unknown>("votes")) {
+        if (map instanceof Y.Map && typeof map.get("id") === "string") {
+          liveVotes.set(map.get("id") as string, map.get("closed") === true);
+        }
+      }
+      const skip = this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.generation === this.batch.message.generation && snapshot.settled.code === "ok"
+        ? this.batch.count
+        : 0;
+      for (const { action } of this.queue.slice(skip)) {
+        if (action.kind === "add") {
+          liveItems.add(action.item.id);
+        } else if (action.kind === "vote") {
+          liveVotes.set(action.id, false);
+        } else if (action.kind === "text" || action.kind === "tick") {
+          if (!liveItems.has(action.id)) return true;
+        } else if (action.kind === "move") {
+          if (!liveItems.has(action.id)) return true;
+          const hasBefore = action.before !== undefined && liveItems.has(action.before);
+          const hasAfter = action.after !== undefined && liveItems.has(action.after);
+          if (!hasBefore && !hasAfter) return true;
+        } else if (action.kind === "ballot" || action.kind === "close") {
+          const closed = liveVotes.get(action.vote);
+          if (closed === undefined || (action.kind === "ballot" && closed)) return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      probe.destroy();
+    }
+  }
+
+  /** Report edits whose target vanished concurrently right before an `ok` reply arrived. */
+  private checkSettledTargets(actions: Action[]): void {
+    const selfRemovedItems = new Set<string>();
+    for (const a of actions) if (a.kind === "remove") selfRemovedItems.add(a.id);
+    for (const { action } of this.queue) if (action.kind === "remove") selfRemovedItems.add(action.id);
+    const lostItems = new Map<string, string>();
+    const lostMoves: string[] = [];
+    let lostBallot = false;
+    for (const action of actions) {
+      if (action.kind === "text" && !selfRemovedItems.has(action.id) && !this.hasItem(action.id)) {
+        if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
+      } else if (action.kind === "move" && this.hasItem(action.id)) {
+        const hasBefore = action.before !== undefined && this.hasItem(action.before);
+        const hasAfter = action.after !== undefined && this.hasItem(action.after);
+        const selfRemovedAnchor = (action.before !== undefined && selfRemovedItems.has(action.before))
+          || (action.after !== undefined && selfRemovedItems.has(action.after));
+        if (!hasBefore && !hasAfter && !selfRemovedAnchor) lostMoves.push(this.itemLabel(action.id, action.text));
+      } else if (action.kind === "ballot" && !this.hasVote(action.vote)) {
+        lostBallot = true;
+      }
+    }
+    if (lostItems.size > 0) {
+      for (const text of lostItems.values()) this.itemDrafts = [...this.itemDrafts, { id: ++this.draftId, text }];
+      this.options.notice("That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft.");
+    } else if (lostMoves.length > 0) {
+      this.options.notice(moveLostNotice(lostMoves[0]!));
+    } else if (lostBallot) {
+      this.options.notice("Couldn't share your vote. That vote was removed.");
     }
   }
 
@@ -487,7 +644,7 @@ export class Board {
     if (from < 0 || to < 0 || to >= list.length) return null;
     const before = list[to < from ? to - 1 : to]?.id;
     const after = list[to < from ? to : to + 1]?.id;
-    return this.edit({ kind: "move", id, before, after });
+    return this.edit({ kind: "move", id, text: list[from]!.text, before, after });
   }
 
   /** Start a vote. Options are trimmed; blank ones are left out. */
@@ -540,11 +697,12 @@ export class Board {
     return null;
   }
 
-  private replay(action: Action): boolean {
-    if (action.kind !== "notes") return this.record(action) === null;
+  private replay(action: Action): BoardRefusal | "notes_conflict" | null {
+    if (action.kind !== "notes") return this.record(action);
     const base = this.staging.getText("notes").toString();
     const splice = rebaseSplice(action.base, base, action.splice);
-    return splice !== null && this.record({ kind: "notes", base, splice }) === null;
+    if (splice === null) return "notes_conflict";
+    return this.record({ kind: "notes", base, splice });
   }
 
   private record(action: Action): BoardRefusal | null {
@@ -593,7 +751,7 @@ export class Board {
     }
 
     const row = list.find(({ item }) => item.id === action.id);
-    if (!row) return null;
+    if (!row) return action.kind === "remove" ? null : "item_gone";
     switch (action.kind) {
       case "text":
         if (row.item.text !== action.text) row.map.set("text", action.text);
@@ -611,7 +769,7 @@ export class Board {
         const neighbours = list.filter((other) => other !== row);
         const before = neighbours.findIndex(({ item }) => item.id === action.before);
         const after = neighbours.findIndex(({ item }) => item.id === action.after);
-        if (before === -1 && after === -1) return null;
+        if (before === -1 && after === -1) return "move_lost";
         const gap = before === -1 ? after : before + 1;
         const pos = between(neighbours[gap - 1]?.key, neighbours[gap]?.key);
         if (pos.length > MAX_BOARD_POSITION) return "order_too_long";
@@ -744,6 +902,11 @@ function markdownText(text: string): string {
     return `${fence} ${plain} ${fence}`;
   }
   return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
+}
+
+function moveLostNotice(text: string): string {
+  const label = text.trim();
+  return label ? `Couldn't move “${label}”.` : "Couldn't move that item.";
 }
 
 function voteIdentity(map: Y.Map<unknown>): string {

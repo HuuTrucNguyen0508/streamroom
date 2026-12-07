@@ -510,7 +510,7 @@ export class Rooms {
     }
     const candidate = applied(board.encoded, bytes);
     if (candidate === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
-    const { doc: next, grown, polls } = candidate;
+    const { doc: next, grown, polls, deletedTarget } = candidate;
     try {
       const introduced: number[] = [];
       for (const client of grown) {
@@ -519,6 +519,8 @@ export class Rooms {
         if (owner === undefined) introduced.push(client);
       }
       if (introduced.length > MAX_BOARD_NEW_CLIENTS) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+      if (deletedTarget === "vote") return refuse({ code: "board_invalid", message: "That vote was removed." });
+      if (deletedTarget === "item") return refuse({ code: "board_invalid", message: "That checklist item was removed." });
       const checked = boardCheck(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id }, board.usedVoteIds);
       if (!Array.isArray(checked)) return refuse(checked);
       let encoded = Y.encodeStateAsUpdate(next);
@@ -697,11 +699,48 @@ function updateAllowed(bytes: Uint8Array, owners: Map<number, string>, writer: s
   return true;
 }
 
+/** Find the struct holding `id` in `doc.store`, if already present. */
+function structAt(doc: Y.Doc, client: number, clock: number): Y.AbstractStruct | null {
+  const list = doc.store.clients.get(client);
+  if (!list || list.length === 0) return null;
+  let lo = 0;
+  let hi = list.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const s = list[mid]!;
+    if (clock < s.id.clock) hi = mid - 1;
+    else if (clock >= s.id.clock + s.length) lo = mid + 1;
+    else return s;
+  }
+  return null;
+}
+
+function inDeleteSet(ds: { clients: Map<number, { clock: number; len: number }[]> }, client: number, clock: number): boolean {
+  const ranges = ds.clients.get(client);
+  if (!ranges) return false;
+  return ranges.some((r) => clock >= r.clock && clock < r.clock + r.len);
+}
+
+/** True when `bytes` integrated a new write into an already-deleted vote or checklist row (which Yjs immediately turns into GC). */
+function deletedTargetAfterApply(doc: Y.Doc, bytes: Uint8Array): "vote" | "item" | null {
+  const decoded = Y.decodeUpdate(bytes);
+  for (const struct of decoded.structs) {
+    if (!(struct instanceof Y.Item) || inDeleteSet(decoded.ds, struct.id.client, struct.id.clock)) continue;
+    const integrated = structAt(doc, struct.id.client, struct.id.clock);
+    if (!(integrated instanceof Y.GC)) continue;
+    const sub = struct.parentSub ?? "";
+    const val = struct.content instanceof Y.ContentAny ? struct.content.arr[0] : undefined;
+    const isBallot = typeof val === "object" && val !== null && "option" in val && "name" in val;
+    return sub.startsWith(BALLOT_PREFIX) || sub === "closed" || sub === "closedBy" || isBallot ? "vote" : "item";
+  }
+  return null;
+}
+
 /**
- * A copy of the board with the update applied, the clientIDs whose clock grew, and the votes as they
- * were before it, or null when malformed.
+ * A copy of the board with the update applied, the clientIDs whose clock grew, the votes as they
+ * were before it, and whether the update mutated a previously deleted vote or checklist row.
  */
-function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: number[]; polls: PollRecord[] } | null {
+function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: number[]; polls: PollRecord[]; deletedTarget: "vote" | "item" | null } | null {
   const next = new Y.Doc();
   try {
     Y.applyUpdate(next, board);
@@ -709,12 +748,13 @@ function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: num
     const polls = readPolls(next);
     const before = Y.decodeStateVector(Y.encodeStateVector(next));
     Y.applyUpdate(next, bytes);
+    const deletedTarget = deletedTargetAfterApply(next, bytes);
     const after = Y.decodeStateVector(Y.encodeStateVector(next));
     const grown: number[] = [];
     for (const [client, clock] of after) {
       if (clock > (before.get(client) ?? 0)) grown.push(client);
     }
-    return { doc: next, grown, polls: Array.isArray(polls) ? polls : [] };
+    return { doc: next, grown, polls: Array.isArray(polls) ? polls : [], deletedTarget };
   } catch {
     next.destroy();
     return null;

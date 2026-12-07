@@ -781,6 +781,93 @@ describe("Board sync", () => {
     expect(bo.content.notes).toBe("Early note");
     bo.close();
   });
+
+  it("keeps a lost offline checklist rewrite as a copyable draft and notifies the writer", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.addItem("Bring snacks");
+    ada.board.addItem("Bring drinks");
+    settle();
+    const [snacks, drinks] = ada.board.content.items;
+
+    r.drop(bo);
+    ada.board.remove(snacks!.id);
+    settle();
+    bo.board.setItemText(snacks!.id, "Bring tacos and salsa");
+    bo.board.setDone(drinks!.id, true);
+    r.rejoin(bo);
+    settle();
+
+    expect(bo.board.content.items).toEqual([{ ...drinks!, done: true, doneBy: "Bo" }]);
+    expect(ada.board.content.items).toEqual(bo.board.content.items);
+    expect(bo.board.refusedItems.map((d) => d.text)).toEqual(["Bring tacos and salsa"]);
+    expect(bo.notices).toEqual(["That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft."]);
+    bo.board.dismissRefusedItem(bo.board.refusedItems[0]!.id);
+    expect(bo.board.refusedItems).toEqual([]);
+  });
+
+  it("keeps a concurrent checklist rewrite as a draft when the server refuses a write to a removed row", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.addItem("Bring snacks");
+    ada.board.addItem("Bring drinks");
+    settle();
+    const [snacks, drinks] = ada.board.content.items;
+
+    bo.heldUpdates = [];
+    bo.board.setItemText(snacks!.id, "Bring guacamole");
+    bo.board.setDone(drinks!.id, true);
+    settle();
+    ada.board.remove(snacks!.id);
+    settle();
+    const held = bo.heldUpdates;
+    bo.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(bo, u);
+    settle();
+
+    expect(bo.board.content.items).toEqual([{ ...drinks!, done: true, doneBy: "Bo" }]);
+    expect(ada.board.content.items).toEqual(bo.board.content.items);
+    expect(bo.board.refusedItems.map((d) => d.text)).toEqual(["Bring guacamole"]);
+    expect(bo.notices).toEqual(["Couldn't share your checklist edit. That checklist item was removed. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it.each([false, true])("gives a notice when a queued move loses both anchors (compacted: %s)", (compact) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    for (const text of ["Alpha", "Beta", "Gamma"]) ada.board.addItem(text);
+    settle();
+    const [alpha, beta, gamma] = ada.board.content.items;
+
+    r.drop(bo);
+    // Bo moves Alpha down between Beta and Gamma.
+    bo.board.move(alpha!.id, 1);
+    // Ada removes both anchors (Beta and Gamma) and adds Delta.
+    ada.board.remove(beta!.id);
+    ada.board.remove(gamma!.id);
+    ada.board.addItem("Delta");
+    settle();
+
+    if (compact) {
+      const seed = new Y.Doc();
+      const compactRow = new Y.Map();
+      for (const [key, value] of Object.entries({
+        id: "c-move", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+      })) compactRow.set(key, value);
+      seed.getArray("items").push([compactRow]);
+      const seeder = r.arrive("Seed");
+      r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+      seed.destroy();
+    }
+
+    r.rejoin(bo);
+    settle();
+    expect(bo.notices).toEqual(["Couldn't move “Alpha”."]);
+    expect(texts(bo.board)).toEqual(texts(ada.board));
+    expect(texts(ada.board)[0]).toBe("Alpha");
+  });
 });
 
 describe("Board limits", () => {
