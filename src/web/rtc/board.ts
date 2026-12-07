@@ -8,6 +8,8 @@ import {
   MAX_BOARD_ITEMS,
   MAX_BOARD_POSITION,
   MAX_BOARD_UPDATE_BYTES,
+  MAX_BOARD_UPDATE_DELETE_RANGES,
+  MAX_BOARD_UPDATE_STRUCTS,
   MAX_ITEM_TEXT,
   MAX_NOTES,
   fromBase64,
@@ -139,6 +141,8 @@ export interface TextSplice {
 interface QueuedUpdate {
   action: Action;
   bytes: Uint8Array;
+  structs: number;
+  deleteRanges: number;
 }
 
 export interface BoardDraft {
@@ -856,17 +860,31 @@ export class Board {
       const parts: Uint8Array[] = [];
       const kind = batchKind(first.action);
       let size = 0;
-      for (const { bytes, action } of this.queue) {
-        if (batchKind(action) !== kind || size + bytes.byteLength > MAX_BOARD_UPDATE_BYTES) break;
-        size += bytes.byteLength;
-        parts.push(bytes);
+      let structs = 0;
+      let deleteRanges = 0;
+      for (const entry of this.queue) {
+        if (batchKind(entry.action) !== kind) break;
+        if (parts.length > 0 && (
+          size + entry.bytes.byteLength > MAX_BOARD_UPDATE_BYTES
+          || structs + entry.structs > MAX_BOARD_UPDATE_STRUCTS
+          || deleteRanges + entry.deleteRanges > MAX_BOARD_UPDATE_DELETE_RANGES
+        )) break;
+        size += entry.bytes.byteLength;
+        structs += entry.structs;
+        deleteRanges += entry.deleteRanges;
+        parts.push(entry.bytes);
         if (kind === "vote") break;
       }
       let count = parts.length;
       let bytes = count > 1 ? Y.mergeUpdates(parts) : first.bytes;
-      if (bytes.byteLength > MAX_BOARD_UPDATE_BYTES) {
-        bytes = first.bytes;
-        count = 1;
+      if (count > 1) {
+        const merged = updateComplexity(bytes);
+        if (bytes.byteLength > MAX_BOARD_UPDATE_BYTES
+          || merged.structs > MAX_BOARD_UPDATE_STRUCTS
+          || merged.deleteRanges > MAX_BOARD_UPDATE_DELETE_RANGES) {
+          bytes = first.bytes;
+          count = 1;
+        }
       }
       this.batch = { count, message: { t: "board", seq: ++this.seq, generation: this.generation, update: toBase64(bytes) } };
     }
@@ -1038,13 +1056,26 @@ export class Board {
     const refusal = staged.transact(() => this.applyAction(action));
     staged.off("update", capture);
     if (!bytes) return refusal;
-    if (bytes.byteLength > MAX_BOARD_UPDATE_BYTES || this.queuedBytes + bytes.byteLength > MAX_BOARD_PENDING_BYTES) {
+    const { structs, deleteRanges } = updateComplexity(bytes);
+    if (bytes.byteLength > MAX_BOARD_UPDATE_BYTES
+      || structs > MAX_BOARD_UPDATE_STRUCTS
+      || deleteRanges > MAX_BOARD_UPDATE_DELETE_RANGES
+      || this.queuedBytes + bytes.byteLength > MAX_BOARD_PENDING_BYTES) {
       staged.destroy();
       this.staging = new Y.Doc();
       Y.applyUpdate(this.staging, Y.encodeStateAsUpdate(this.doc));
+      if (action.kind === "notes" && action.splice.removed > 1 && deleteRanges > MAX_BOARD_UPDATE_DELETE_RANGES) {
+        const { start, removed, inserted } = action.splice;
+        const firstHalf = Math.floor(removed / 2);
+        const secondHalf = removed - firstHalf;
+        const afterSecond = action.base.slice(0, start + firstHalf) + action.base.slice(start + removed);
+        const err1 = this.record({ kind: "notes", base: action.base, splice: { start: start + firstHalf, removed: secondHalf, inserted: "" } });
+        if (err1) return err1;
+        return this.record({ kind: "notes", base: afterSecond, splice: { start, removed: firstHalf, inserted } });
+      }
       return "sync_pending";
     }
-    this.queue.push({ action, bytes });
+    this.queue.push({ action, bytes, structs, deleteRanges });
     this.queuedBytes += bytes.byteLength;
     Y.applyUpdate(this.doc, bytes);
     return null;
@@ -1265,6 +1296,13 @@ function markdownText(text: string): string {
     return `${fence} ${plain} ${fence}`;
   }
   return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
+}
+
+function updateComplexity(bytes: Uint8Array): { structs: number; deleteRanges: number } {
+  const decoded = Y.decodeUpdate(bytes);
+  let deleteRanges = 0;
+  for (const ranges of decoded.ds.clients.values()) deleteRanges += ranges.length;
+  return { structs: decoded.structs.length, deleteRanges };
 }
 
 function moveLostNotice(text: string): string {

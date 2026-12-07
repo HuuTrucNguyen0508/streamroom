@@ -1,7 +1,7 @@
 import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_UPDATE_DELETE_RANGES, MAX_BOARD_UPDATE_STRUCTS, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, mapSplice, type NotesChange } from "../src/web/rtc/board.ts";
 
@@ -294,6 +294,44 @@ describe("Board sync", () => {
     expect(bo.board.content.notes).toBe("");
   });
 
+  it("splits large offline queues of scattered note edits and checklist adds to stay under update caps", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.editNotes("a".repeat(2000));
+    settle();
+
+    // Go offline and queue 400 scattered note inserts plus 60 checklist item adds (> MAX_BOARD_UPDATE_STRUCTS each).
+    r.drop(bo);
+    let cur = bo.board.content.notes;
+    for (let i = 0; i < 400; i++) {
+      const at = (i * 17) % (cur.length + 1);
+      cur = `${cur.slice(0, at)}b${cur.slice(at)}`;
+      expect(bo.board.editNotes(cur)).toBeNull();
+    }
+    for (let i = 0; i < 60; i++) expect(bo.board.addItem(`Task ${i}`)).toBeNull();
+
+    bo.sent.length = 0;
+    r.rejoin(bo);
+    for (let i = 0; i < 30 && bo.board.unsent; i++) {
+      serverTime += 5_000;
+      settle();
+    }
+    expect(r.errors).toEqual([]);
+    expect(bo.board.unsent).toBe(false);
+    expect(bo.sent.length).toBeGreaterThan(2);
+    for (const { update } of bo.sent) {
+      const decoded = Y.decodeUpdate(fromBase64(update)!);
+      let ranges = 0;
+      for (const list of decoded.ds.clients.values()) ranges += list.length;
+      expect(decoded.structs.length).toBeLessThanOrEqual(MAX_BOARD_UPDATE_STRUCTS);
+      expect(ranges).toBeLessThanOrEqual(MAX_BOARD_UPDATE_DELETE_RANGES);
+    }
+    expect(ada.board.content.notes).toBe(cur);
+    expect(ada.board.content.items).toHaveLength(60);
+  });
+
   it("retries the refused batch in order until both tabs and the server converge", () => {
     let serverTime = 0;
     const r = room(() => serverTime);
@@ -542,16 +580,20 @@ describe("Board sync", () => {
       vi.advanceTimersByTime(BOARD_FLUSH_MS * 10);
       r.deliverUpdate(seeder, { t: "board", generation: 0, seq: ++seq, update: toBase64(bytes) });
     });
-    seed.transact(() => {
-      notes.insert(0, "字".repeat(MAX_NOTES - 2));
-      seed.getArray("items").push(Array.from({ length: MAX_BOARD_ITEMS }, (_, i) => {
-        const row = new Y.Map();
-        for (const [key, value] of Object.entries({
-          id: String(i), text: `${i}`.padEnd(MAX_ITEM_TEXT, "行"), by: "Seed", done: false, doneBy: null, pos: "V",
-        })) row.set(key, value);
-        return row;
-      }));
-    });
+    seed.transact(() => { notes.insert(0, "字".repeat(MAX_NOTES - 2)); });
+    for (let i = 0; i < MAX_BOARD_ITEMS; i += 30) {
+      const count = Math.min(30, MAX_BOARD_ITEMS - i);
+      seed.transact(() => {
+        seed.getArray("items").push(Array.from({ length: count }, (_, j) => {
+          const row = new Y.Map();
+          const idx = i + j;
+          for (const [key, value] of Object.entries({
+            id: String(idx), text: `${idx}`.padEnd(MAX_ITEM_TEXT, "行"), by: "Seed", done: false, doneBy: null, pos: "V",
+          })) row.set(key, value);
+          return row;
+        }));
+      });
+    }
     let changes = 0;
     while (Y.encodeStateAsUpdate(seed).byteLength < 188 * 1024) {
       seed.transact(() => {

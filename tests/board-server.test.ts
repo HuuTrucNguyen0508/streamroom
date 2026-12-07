@@ -15,6 +15,8 @@ import {
   MAX_BOARD_OWNERS,
   MAX_BOARD_STATE_BYTES,
   MAX_BOARD_UPDATE_BYTES,
+  MAX_BOARD_UPDATE_DELETE_RANGES,
+  MAX_BOARD_UPDATE_STRUCTS,
   MAX_ITEM_TEXT,
   MAX_NOTES,
   fromBase64,
@@ -279,12 +281,16 @@ describe("Rooms board", () => {
     join(rooms, "seed");
     const seed = client();
     if (kind === "items") {
-      seed.doc.getArray("items").push(Array.from({ length: MAX_BOARD_ITEMS - 1 }, (_, i) => row(`item-${i}`)));
+      for (let i = 0; i < MAX_BOARD_ITEMS - 1; i += 30) {
+        const count = Math.min(30, MAX_BOARD_ITEMS - 1 - i);
+        seed.doc.getArray("items").push(Array.from({ length: count }, (_, j) => row(`item-${i + j}`)));
+      }
     } else {
       seed.doc.getText("notes").insert(0, "x".repeat(10_000));
       seed.doc.getText("notes").insert(10_000, "x".repeat(9000));
     }
-    for (const update of seed.updates) sendBoard(rooms, "seed", update);
+    let seedSeq = 1;
+    for (const update of seed.updates) sendBoard(rooms, "seed", update, seedSeq++);
     const ada = client(join(rooms, "a").board);
     const bo = client(join(rooms, "b").board);
     for (const [name, tab] of [["a", ada], ["b", bo]] as const) {
@@ -640,11 +646,16 @@ describe("Rooms board", () => {
     const ada = client();
     // Build a valid live board whose compacted size exceeds BOARD_COMPACT_BYTES (192 KiB):
     // 20,000 3-byte notes (~60 KiB) + 100 3-byte items (~60 KiB) + 10 votes with 6 options & ballots (~80+ KiB).
+    let gen = 0;
+    let seq = 1;
     ada.doc.getText("notes").insert(0, "字".repeat(MAX_NOTES - 50));
-    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
-    now.t += 2_000;
-    ada.doc.getArray("items").push(Array.from({ length: MAX_BOARD_ITEMS }, (_, i) => row(`item-${i}`, { text: "行".repeat(MAX_ITEM_TEXT), by: "Ada" })));
-    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 2, 0), "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, seq++, gen), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    for (let i = 0; i < MAX_BOARD_ITEMS; i += 30) {
+      now.t += 2_000;
+      const count = Math.min(30, MAX_BOARD_ITEMS - i);
+      ada.doc.getArray("items").push(Array.from({ length: count }, (_, j) => row(`item-${i + j}`, { text: "行".repeat(MAX_ITEM_TEXT), by: "Ada" })));
+      expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, seq++, gen), "a")).toEqual([{ t: "board-reply", seq: seq - 1, code: "ok" }]);
+    }
     now.t += 2_000;
 
     // Add 10 votes with 6 long multi-byte options each.
@@ -658,8 +669,6 @@ describe("Rooms board", () => {
       ada.doc.getArray("votes").push([vote]);
     }
     now.t += 2_000;
-    let gen = 0;
-    let seq = 3;
     const voteReply = sent(sendBoard(rooms, "a", ada.updates.splice(0).reduce((a, b) => toBase64(Y.mergeUpdates([fromBase64(a)!, fromBase64(b)!]))), seq++, gen), "a")[0];
     if (voteReply?.t === "board-snapshot") {
       gen = voteReply.generation;
@@ -806,5 +815,72 @@ describe("Rooms board", () => {
     // Concurrent deletion of the already-deleted row is still accepted.
     ben.doc.getArray("items").delete(0, 1);
     expect(sent(sendBoard(rooms, "b", ben.updates.pop()!, 3, 0), "b")).toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+  });
+
+  it("refuses crafted updates with excessive structs or delete ranges well under 100 ms", () => {
+    const { rooms, now } = setup();
+    join(rooms, "a");
+    join(rooms, "b");
+
+    // Seed 20,000 characters in notes so a pathological empty-origin flood would stall Y.applyUpdate.
+    const ada = client();
+    ada.doc.getText("notes").insert(0, "a".repeat(MAX_NOTES));
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Craft 20,000 one-char inserts with empty left/right origins (previously stalled ~22 s).
+    const varUint = (out: number[], n: number) => {
+      while (n > 127) { out.push((n & 127) | 128); n = Math.floor(n / 128); }
+      out.push(n);
+    };
+    const emptyOriginFlood = (clientId: number, count: number): string => {
+      const out: number[] = [];
+      varUint(out, 1);
+      varUint(out, count);
+      varUint(out, clientId);
+      varUint(out, 0);
+      for (let i = 0; i < count; i++) {
+        out.push(4); // ContentString, no left/right origin
+        varUint(out, 1); // named root
+        out.push(5, 110, 111, 116, 101, 115); // "notes"
+        out.push(1, 120); // "x"
+      }
+      varUint(out, 0);
+      return toBase64(new Uint8Array(out));
+    };
+
+    const structBomb = emptyOriginFlood(777_001, 20_000);
+    const t0 = performance.now();
+    const structReply = sent(sendBoard(rooms, "b", structBomb, 1, 0), "b")[0];
+    const structMs = performance.now() - t0;
+    expect(structReply).toMatchObject({ t: "board-reply", seq: 1, code: "board_invalid" });
+    expect(structMs).toBeLessThan(100);
+
+    // Craft an update with excessive delete ranges (would stall quadratic DeleteSet scans).
+    const deleteRangeBomb = (clientId: number, ranges: number): string => {
+      const out: number[] = [];
+      varUint(out, 0); // 0 struct clients
+      varUint(out, 1); // 1 ds client
+      varUint(out, clientId);
+      varUint(out, ranges);
+      for (let i = 0; i < ranges; i++) {
+        varUint(out, i * 2);
+        varUint(out, 1);
+      }
+      return toBase64(new Uint8Array(out));
+    };
+
+    now.t += 5_000;
+    const dsBomb = deleteRangeBomb(777_002, MAX_BOARD_UPDATE_DELETE_RANGES + 10_000);
+    const t1 = performance.now();
+    const dsReply = sent(sendBoard(rooms, "b", dsBomb, 2, 0), "b")[0];
+    const dsMs = performance.now() - t1;
+    expect(dsReply).toMatchObject({ t: "board-reply", seq: 2, code: "board_invalid" });
+    expect(dsMs).toBeLessThan(100);
+
+    // Boundary: exactly MAX_BOARD_UPDATE_STRUCTS + 1 is refused, while MAX_BOARD_UPDATE_STRUCTS is accepted.
+    now.t += 5_000;
+    expect(sent(sendBoard(rooms, "b", emptyOriginFlood(777_003, MAX_BOARD_UPDATE_STRUCTS + 1), 3, 0), "b")[0])
+      .toMatchObject({ t: "board-reply", seq: 3, code: "board_invalid" });
+    expect(boardText(join(rooms, "c").board)).toBe("a".repeat(MAX_NOTES));
   });
 });

@@ -20,6 +20,8 @@ import {
   MAX_BOARD_OWNERS,
   MAX_BOARD_POSITION,
   MAX_BOARD_STATE_BYTES,
+  MAX_BOARD_UPDATE_DELETE_RANGES,
+  MAX_BOARD_UPDATE_STRUCTS,
   MAX_BOARD_WRITERS,
   MAX_ITEM_TEXT,
   MAX_NOTES,
@@ -511,12 +513,13 @@ export class Rooms {
       return reply({ t: "board-reply", seq, ...problem, ...snapshot() });
     };
     const bytes = fromBase64(update);
-    if (!bytes || !updateAllowed(bytes, board.owners, writer)) {
+    const decoded = bytes ? decodeAllowedUpdate(bytes, board.owners, writer) : null;
+    if (!bytes || !decoded) {
       return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
     }
     const candidate = applied(board.encoded, bytes);
     if (candidate === null) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
-    const { doc: next, grown, polls, deletedTarget } = candidate;
+    const { doc: next, grown, polls, before } = candidate;
     try {
       const introduced: number[] = [];
       for (const client of grown) {
@@ -525,6 +528,7 @@ export class Rooms {
         if (owner === undefined) introduced.push(client);
       }
       if (introduced.length > MAX_BOARD_NEW_CLIENTS) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
+      const deletedTarget = deletedTargetAfterApply(next, decoded, before);
       if (deletedTarget === "vote") return refuse({ code: "board_invalid", message: "That vote was removed." });
       if (deletedTarget === "item") return refuse({ code: "board_invalid", message: "That checklist item was removed." });
       const problem = boardCheck(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id });
@@ -680,25 +684,31 @@ function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof 
   return voteChangeProblem(before, polls, author);
 }
 
-/** Reject GC/Skip structs, structs under another writer's Yjs clientID, or too many new clientIDs. */
-function updateAllowed(bytes: Uint8Array, owners: Map<number, string>, writer: string): boolean {
+/** Decode once before applying: enforce struct/delete-range caps and reject GC/Skip, spoofed, or excess clientIDs. */
+function decodeAllowedUpdate(bytes: Uint8Array, owners: Map<number, string>, writer: string): ReturnType<typeof Y.decodeUpdate> | null {
   let decoded: ReturnType<typeof Y.decodeUpdate>;
   try {
     decoded = Y.decodeUpdate(bytes);
   } catch {
-    return false;
+    return null;
+  }
+  if (decoded.structs.length > MAX_BOARD_UPDATE_STRUCTS) return null;
+  let deleteRanges = 0;
+  for (const ranges of decoded.ds.clients.values()) {
+    deleteRanges += ranges.length;
+    if (deleteRanges > MAX_BOARD_UPDATE_DELETE_RANGES) return null;
   }
   const unowned = new Set<number>();
   for (const struct of decoded.structs) {
-    if (!(struct instanceof Y.Item)) return false;
+    if (!(struct instanceof Y.Item)) return null;
     const owner = owners.get(struct.id.client);
-    if (owner !== undefined && owner !== writer) return false;
+    if (owner !== undefined && owner !== writer) return null;
     if (owner === undefined) {
       unowned.add(struct.id.client);
-      if (unowned.size > MAX_BOARD_NEW_CLIENTS) return false;
+      if (unowned.size > MAX_BOARD_NEW_CLIENTS) return null;
     }
   }
-  return true;
+  return decoded;
 }
 
 /** Find the struct holding `id` in `doc.store`, if already present. */
@@ -717,17 +727,51 @@ function structAt(doc: Y.Doc, client: number, clock: number): Y.AbstractStruct |
   return null;
 }
 
-function inDeleteSet(ds: { clients: Map<number, { clock: number; len: number }[]> }, client: number, clock: number): boolean {
-  const ranges = ds.clients.get(client);
-  if (!ranges) return false;
-  return ranges.some((r) => clock >= r.clock && clock < r.clock + r.len);
+function sortAndMergeRanges(ranges: readonly { clock: number; len: number }[]): { start: number; end: number }[] {
+  if (ranges.length === 0) return [];
+  const sorted = ranges.map((r) => ({ start: r.clock, end: r.clock + r.len })).sort((a, b) => a.start - b.start);
+  const merged: { start: number; end: number }[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = merged[merged.length - 1]!;
+    const cur = sorted[i]!;
+    if (cur.start <= prev.end) {
+      if (cur.end > prev.end) prev.end = cur.end;
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
 }
 
-/** True when `bytes` integrated a new write into an already-deleted vote or checklist row (which Yjs immediately turns into GC). */
-function deletedTargetAfterApply(doc: Y.Doc, bytes: Uint8Array): "vote" | "item" | null {
-  const decoded = Y.decodeUpdate(bytes);
+function inSortedRanges(ranges: readonly { start: number; end: number }[], clock: number): boolean {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const r = ranges[mid]!;
+    if (clock < r.start) hi = mid - 1;
+    else if (clock >= r.end) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+/** True when `decoded` integrated a new write into an already-deleted vote or checklist row (which Yjs immediately turns into GC). */
+function deletedTargetAfterApply(doc: Y.Doc, decoded: ReturnType<typeof Y.decodeUpdate>, before: Map<number, number>): "vote" | "item" | null {
+  const mergedDs = new Map<number, { start: number; end: number }[]>();
+  const deletedInUpdate = (client: number, clock: number): boolean => {
+    let ranges = mergedDs.get(client);
+    if (ranges === undefined) {
+      const raw = decoded.ds.clients.get(client);
+      ranges = raw ? sortAndMergeRanges(raw) : [];
+      mergedDs.set(client, ranges);
+    }
+    return ranges.length > 0 && inSortedRanges(ranges, clock);
+  };
   for (const struct of decoded.structs) {
-    if (!(struct instanceof Y.Item) || inDeleteSet(decoded.ds, struct.id.client, struct.id.clock)) continue;
+    if (!(struct instanceof Y.Item)) continue;
+    if (struct.id.clock + struct.length <= (before.get(struct.id.client) ?? 0)) continue;
+    if (deletedInUpdate(struct.id.client, struct.id.clock)) continue;
     const integrated = structAt(doc, struct.id.client, struct.id.clock);
     if (!(integrated instanceof Y.GC)) continue;
     const sub = struct.parentSub ?? "";
@@ -742,9 +786,9 @@ function deletedTargetAfterApply(doc: Y.Doc, bytes: Uint8Array): "vote" | "item"
 
 /**
  * A copy of the board with the update applied, the clientIDs whose clock grew, the votes as they
- * were before it, and whether the update mutated a previously deleted vote or checklist row.
+ * were before it, and the pre-apply state vector.
  */
-function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: number[]; polls: PollRecord[]; deletedTarget: "vote" | "item" | null } | null {
+function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: number[]; polls: PollRecord[]; before: Map<number, number> } | null {
   const next = new Y.Doc();
   try {
     Y.applyUpdate(next, board);
@@ -752,13 +796,12 @@ function applied(board: Uint8Array, bytes: Uint8Array): { doc: Y.Doc; grown: num
     const polls = readPolls(next);
     const before = Y.decodeStateVector(Y.encodeStateVector(next));
     Y.applyUpdate(next, bytes);
-    const deletedTarget = deletedTargetAfterApply(next, bytes);
     const after = Y.decodeStateVector(Y.encodeStateVector(next));
     const grown: number[] = [];
     for (const [client, clock] of after) {
       if (clock > (before.get(client) ?? 0)) grown.push(client);
     }
-    return { doc: next, grown, polls: Array.isArray(polls) ? polls : [], deletedTarget };
+    return { doc: next, grown, polls: Array.isArray(polls) ? polls : [], before };
   } catch {
     next.destroy();
     return null;

@@ -11,6 +11,9 @@ export const BOARD_MAX_UPDATE_BASE64 = Math.ceil(MAX_BOARD_UPDATE_BYTES / 3) * 4
 export const MAX_BOARD_WRITERS = 256;
 export const MAX_BOARD_OWNERS = 1024;
 export const MAX_BOARD_NEW_CLIENTS = 4;
+/** Per-update Yjs complexity caps: keeps decoding/applying fast and refuses pathological updates. */
+export const MAX_BOARD_UPDATE_STRUCTS = 256;
+export const MAX_BOARD_UPDATE_DELETE_RANGES = 2048;
 export const MAX_BOARD_ITEMS = 100;
 export const MAX_ITEM_TEXT = 200;
 export const MAX_NOTES = 20_000;
