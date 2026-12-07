@@ -467,6 +467,47 @@ test("IME on a checklist item keeps a remote rename on cancel and merges on comm
   await ada.waitForTimeout(250);
   await expect.poll(() => values(ada)).toEqual(["Call the venue"]);
   await expect.poll(() => values(ben)).toEqual(["Call the venue"]);
+  // Ada's composed item text is preserved as a copyable draft rather than silently dropped.
+  await expect(ada.getByRole("textbox", { name: "Unshared checklist draft" })).toHaveValue("Friday: Book table你好");
+  await ada.getByRole("button", { name: "Dismiss draft" }).click();
+  await expect(ada.getByRole("textbox", { name: "Unshared checklist draft" })).toHaveCount(0);
+});
+
+test("notes IME commit over a selection preserves a peer's insert inside it and keeps a draft", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  await notes(ada).fill("abcd");
+  await expect(notes(ben)).toHaveValue("abcd");
+
+  // Ada selects "bc" in "abcd" and starts composing.
+  await notes(ada).evaluate((el: HTMLTextAreaElement) => {
+    el.focus();
+    el.setSelectionRange(1, 3);
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+    el.value = "ago d";
+    el.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "go" }));
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true, inputType: "insertCompositionText", data: "go" }));
+  });
+
+  // Ben inserts "X" between "b" and "c" while Ada is composing.
+  await notes(ben).fill("abXcd");
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { content: { notes: string } } } }).__streamroom.board.content.notes)).toBe("abXcd");
+
+  // Ada commits "語": shared notes stay "abXcd" (X is never erased) and Ada gets her composed text as a draft.
+  await notes(ada).evaluate((el: HTMLTextAreaElement) => {
+    el.value = "a語d";
+    el.setSelectionRange(2, 2);
+    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "語" }));
+  });
+  await expect(notes(ada)).toHaveValue("abXcd");
+  await expect(notes(ben)).toHaveValue("abXcd");
+  await ada.getByText("Unshared notes draft", { exact: true }).click();
+  await expect(ada.getByRole("textbox", { name: "Unshared notes draft" })).toHaveValue("a語d");
 });
 
 test("Leave and reload warn when Board has queued edits or unshared drafts", async ({ browser, baseURL }) => {

@@ -258,8 +258,12 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   useEffect(() => { if (!sharing) setMenu((m) => (m === "share-quality" ? null : m)); }, [sharing]);
   // Friends still downloading your files, or unshared board work: Leave asks first, and so does closing or reloading the tab.
   const sendingTo = downloading(view);
-  const boardUnsaved = { unsent: view.board.unsent, drafts: view.board.refusedNotes.length };
-  const guardLeave = sendingTo.names.length > 0 || boardUnsaved.unsent || boardUnsaved.drafts > 0;
+  const boardUnsaved = {
+    unsent: view.board.unsent,
+    drafts: view.board.refusedNotes.length,
+    otherDrafts: view.board.refusedItems.length + view.board.refusedVotes.length,
+  };
+  const guardLeave = sendingTo.names.length > 0 || boardUnsaved.unsent || boardUnsaved.drafts > 0 || boardUnsaved.otherDrafts > 0;
   useEffect(() => {
     if (!guardLeave) { setMenu((m) => (m === "leave" ? null : m)); return; }
     // returnValue for browsers that predate preventDefault() here.

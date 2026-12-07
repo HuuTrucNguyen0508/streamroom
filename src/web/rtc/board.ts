@@ -130,7 +130,7 @@ const VOTE_EDITS: Record<VoteAction["kind"], string> = {
 
 const isVoteAction = (action: Action): action is VoteAction => action.kind in VOTE_EDITS;
 
-interface TextSplice {
+export interface TextSplice {
   start: number;
   removed: number;
   inserted: string;
@@ -976,6 +976,40 @@ export class Board {
   private who(): string {
     return this.options.name().slice(0, MAX_NAME_LENGTH);
   }
+}
+
+/**
+ * Move a local splice past one remote delta. Returns null when the remote edit inserted strictly
+ * inside a replaced selection or deleted across the edited range, so callers keep a draft instead
+ * of erasing a peer's text.
+ */
+export function mapSplice(splice: TextSplice, delta: NotesDelta): TextSplice | null {
+  const s = splice.start;
+  const e = splice.start + splice.removed;
+  let at = 0;
+  let nextStart = s;
+  for (const op of delta) {
+    if (op.retain !== undefined) {
+      at += op.retain;
+    } else if (op.insert !== undefined) {
+      const len = typeof op.insert === "string" ? op.insert.length : 1;
+      if (at < s || (at === s && splice.removed > 0)) {
+        nextStart += len;
+      } else if (at > s && at < e) {
+        return null;
+      }
+    } else if (op.delete !== undefined) {
+      const dStart = at;
+      const dEnd = at + op.delete;
+      at = dEnd;
+      if (dEnd <= s) {
+        nextStart -= op.delete;
+      } else if (dStart < e) {
+        return null;
+      }
+    }
+  }
+  return { start: nextStart, removed: splice.removed, inserted: splice.inserted };
 }
 
 /** Where a caret at `index` belongs after `delta`. Text inserted right at the caret goes after it. */

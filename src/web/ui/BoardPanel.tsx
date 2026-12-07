@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { MAX_ITEM_TEXT, MAX_NOTES } from "../../shared/board.ts";
-import { REFUSALS, boardMarkdown, mapIndex, rebaseSplice, textSplice, type BoardItem, type BoardRefusal, type NotesChange } from "../rtc/board.ts";
+import { REFUSALS, boardMarkdown, mapIndex, mapSplice, rebaseSplice, textSplice, type BoardItem, type BoardRefusal, type NotesChange, type TextSplice } from "../rtc/board.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import { BoardVotes } from "./BoardVotes.tsx";
 import { useSidePanelFit } from "./hooks.ts";
@@ -37,7 +37,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const [said, setSaid] = useState<{ text: string; n: number } | null>(null);
   const say = (text: string) => setSaid((s) => ({ text, n: (s?.n ?? 0) + 1 }));
   const refused = (why: BoardRefusal | null) => { if (why) say(REFUSALS[why]); return why !== null; };
-  const { items, notes, refusedNotes, refusedVotes, votes } = view.board;
+  const { items, notes, refusedNotes, refusedItems, refusedVotes, votes } = view.board;
   const done = items.filter((i) => i.done).length;
 
   // Clear any stale optimistic status (e.g. "Took back your vote") when a newer board notice arrives.
@@ -122,13 +122,33 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
       return;
     }
     const current = call.board.content.notes;
+    const composed = el.value;
+    if (composed === notesBase.current) {
+      el.value = current;
+      return;
+    }
     const { selectionStart, selectionEnd, selectionDirection, scrollTop } = el;
-    const local = textSplice(notesBase.current, el.value);
-    const mapAll = (index: number) => pending.reduce((at, change) => mapIndex(at, change.delta), index);
-    const mappedStart = mapAll(local.start);
-    const mappedEnd = mapAll(local.start + local.removed);
-    const next = current.slice(0, mappedStart) + local.inserted + current.slice(mappedEnd);
+    const local = textSplice(notesBase.current, composed);
+    let mapped: TextSplice | null = local;
+    for (const change of pending) {
+      mapped = mapSplice(mapped, change.delta);
+      if (!mapped) break;
+    }
     const clamp = (index: number, max: number) => Math.max(0, Math.min(max, index));
+    if (!mapped) {
+      el.value = current;
+      if (document.activeElement === el) {
+        const caret = clamp(pending.reduce((at, change) => mapIndex(at, change.delta), local.start), current.length);
+        el.setSelectionRange(caret, caret, selectionDirection ?? undefined);
+      }
+      el.scrollTop = scrollTop;
+      call.board.keepNotesDraft(composed, "A friend edited the same part of the notes while you were typing. Your text is saved in Unshared notes draft.");
+      return;
+    }
+    const mappedStart = mapped.start;
+    const mappedEnd = mapped.start + mapped.removed;
+    const next = current.slice(0, mappedStart) + mapped.inserted + current.slice(mappedEnd);
+    const mapAll = (index: number) => pending.reduce((at, change) => mapIndex(at, change.delta), index);
     const mapCaret = (index: number) => {
       if (index <= local.start) return mapAll(index);
       if (index <= local.start + local.inserted.length) return mappedStart + (index - local.start);
@@ -154,17 +174,24 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
     const started = composingItem.current?.id === id ? composingItem.current.text : null;
     composingItem.current = null;
     const current = call.board.content.items.find((row) => row.id === id)?.text;
-    if (current === undefined) return;
-    if (started !== null && el.value === started) {
-      if (el.value !== current) el.value = current;
+    const composed = el.value;
+    if (current === undefined) {
+      if (started !== null && composed !== started) {
+        call.board.keepItemDraft(composed, "That checklist item was removed while you were typing. Your text is saved in Unshared checklist draft.");
+      }
       return;
     }
-    let next = el.value;
+    if (started !== null && composed === started) {
+      if (composed !== current) el.value = current;
+      return;
+    }
+    let next = composed;
     let caret: number | null = null;
     if (started !== null && current !== started) {
-      const splice = rebaseSplice(started, current, textSplice(started, el.value));
+      const splice = rebaseSplice(started, current, textSplice(started, composed));
       if (!splice) {
         el.value = current;
+        call.board.keepItemDraft(composed, "A friend edited that item while you were typing. Your text is saved in Unshared checklist draft.");
         return;
       }
       next = current.slice(0, splice.start) + splice.inserted + current.slice(splice.start + splice.removed);
@@ -336,6 +363,16 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
               <PlusIcon width={18} height={18} />
             </button>
           </form>
+          {refusedItems.map(({ id, text }) => (
+            <details class="board-said" key={id} open>
+              <summary>Unshared checklist draft</summary>
+              <input class="board-add-input board-item-draft" aria-label="Unshared checklist draft" value={text} readOnly />
+              <button class="btn btn-ghost btn-sm" onClick={() => {
+                call.board.dismissRefusedItem(id);
+                addRef.current?.focus();
+              }}>Dismiss draft</button>
+            </details>
+          ))}
         </section>
 
         <section class="board-section board-notes-section">
@@ -382,7 +419,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
           <DownloadIcon width={16} height={16} /> Download .md
         </button>
         {said && <p class="board-said" aria-hidden="true">{said.text}</p>}
-        {view.board.notice && <p class="board-said" role="status">{view.board.notice}</p>}
+        {view.board.notice && <p class="board-said" aria-hidden="true">{view.board.notice}</p>}
         <p class="board-said" role="status">{view.board.pending ? "Board changes are waiting to sync." : ""}</p>
       </footer>
     </section>

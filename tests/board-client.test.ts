@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
-import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
+import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, mapSplice, type NotesChange } from "../src/web/rtc/board.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const state: MemberState = { muted: false, hasMic: true, share: null };
@@ -946,6 +946,26 @@ describe("mapIndex", () => {
     expect(mapIndex(8, [{ retain: 2 }, { delete: 3 }])).toBe(5);
     expect(mapIndex(3, [{ retain: 2 }, { delete: 3 }])).toBe(2);
     expect(mapIndex(9, [{ delete: 2 }, { retain: 3 }, { insert: "zz" }])).toBe(9);
+  });
+});
+
+describe("mapSplice", () => {
+  it("rejects remote inserts inside a replaced selection and preserves edits outside it", () => {
+    const replaceBC = { start: 1, removed: 2, inserted: "語" }; // replacing "bc" in "abcd"
+    // Remote insert strictly inside "bc" ("abXcd") -> ambiguous overlap, returns null.
+    expect(mapSplice(replaceBC, [{ retain: 2 }, { insert: "X" }])).toBeNull();
+    // Remote delete overlapping "bc" ("abd") -> ambiguous overlap, returns null.
+    expect(mapSplice(replaceBC, [{ retain: 2 }, { delete: 1 }])).toBeNull();
+    // Remote insert right before "bc" ("aXbcd") -> shifts start past X, preserving X ("aX語d").
+    expect(mapSplice(replaceBC, [{ retain: 1 }, { insert: "X" }])).toEqual({ start: 2, removed: 2, inserted: "語" });
+    // Remote insert right after "bc" ("abcYd") -> leaves [1,3) untouched, preserving Y ("a語Yd").
+    expect(mapSplice(replaceBC, [{ retain: 3 }, { insert: "Y" }])).toEqual({ start: 1, removed: 2, inserted: "語" });
+    // Remote delete strictly before "bc" ("bcd") -> shifts start left.
+    expect(mapSplice(replaceBC, [{ delete: 1 }])).toEqual({ start: 0, removed: 2, inserted: "語" });
+    // Caret insert ("hello| world") with remote delete spanning caret -> null.
+    expect(mapSplice({ start: 5, removed: 0, inserted: "你" }, [{ retain: 3 }, { delete: 4 }])).toBeNull();
+    // Caret insert with remote insert before caret -> shifts start right.
+    expect(mapSplice({ start: 5, removed: 0, inserted: "你" }, [{ insert: "! " }])).toEqual({ start: 7, removed: 0, inserted: "你" });
   });
 });
 

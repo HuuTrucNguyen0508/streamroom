@@ -170,6 +170,53 @@ test("IME composition in the vote form survives friends' votes, and Enter waits 
   await expect.poll(() => results(ben, "你好吗")).toEqual(["披萨 0", "Tacos 0"]);
 });
 
+test("leaving withdraws open votes, and a refused 10th vote restores the form", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  // Start 9 votes; Ben votes on Q0 (open) and Q1 (then Ada closes Q1).
+  for (let i = 0; i < 9; i++) await startVote(ada, `Q${i}?`, ["Yes", "No"]);
+  await expect(ben.getByTestId("vote")).toHaveCount(9);
+  await vote(ben, "Q0?").getByRole("radio", { name: "Yes" }).check();
+  await vote(ben, "Q1?").getByRole("radio", { name: "No" }).check();
+  await expect.poll(() => results(ada, "Q0?")).toEqual(["Yes 1 Ben", "No 0"]);
+  await expect.poll(() => results(ada, "Q1?")).toEqual(["Yes 0", "No 1 Ben"]);
+  await vote(ada, "Q1?").getByTestId("vote-close").click();
+  await expect(vote(ben, "Q1?").getByTestId("vote-status")).toHaveText("Closed by Ada. No wins.");
+
+  // Both open the 10th vote form; Ben disconnects briefly so Ada's 10th wins first, then Ben reconnects.
+  await hold(ben);
+  await expect(ben.locator('[data-screen="call"][data-phase="reconnecting"]')).toBeVisible();
+  await ben.getByTestId("vote-new").click();
+  await ben.getByTestId("vote-question").fill("Late dinner?");
+  await ben.getByTestId("vote-option").nth(0).fill("Ramen");
+  await ben.getByTestId("vote-option").nth(1).fill("Pho");
+  await ben.getByTestId("vote-start").click();
+
+  await startVote(ada, "Ada's tenth?", ["Alpha", "Beta"]);
+  await expect(ada.getByTestId("vote")).toHaveCount(10);
+  await release(ben);
+  await expect(ben.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
+
+  // Ben sees the capacity notice and gets his question and options restored in the form.
+  await expect(ben.getByTestId("board-panel").locator("footer")).toContainText("The board holds up to 10 votes.");
+  await expect(ben.getByTestId("vote-form")).toBeVisible();
+  await expect(ben.getByTestId("vote-question")).toHaveValue("Late dinner?");
+  await expect(ben.getByTestId("vote-option").nth(0)).toHaveValue("Ramen");
+  await expect(ben.getByTestId("vote-option").nth(1)).toHaveValue("Pho");
+
+  // Ben cancels the restored draft and leaves deliberately: his open ballot on Q0 is withdrawn, while closed Q1 keeps his ballot.
+  await ben.getByRole("button", { name: "Cancel" }).click();
+  await ben.getByTestId("leave").click();
+  await expect(ben.locator('[data-screen="call"]')).toHaveCount(0);
+  await expect.poll(() => results(ada, "Q0?")).toEqual(["Yes 0", "No 0"]);
+  await expect.poll(() => results(ada, "Q1?")).toEqual(["Yes 0", "No 1 Ben"]);
+});
+
 test("vote screenshots", async ({ browser, baseURL }) => {
   const dir = process.env.BOARD_SHOTS;
   test.skip(!dir, "Set BOARD_SHOTS to a folder to take screenshots of the board.");
