@@ -69,7 +69,7 @@ export interface BoardContent {
 /** Why a local edit was refused. */
 export type BoardRefusal =
   | "empty" | "too_many_items" | "item_too_long" | "item_gone" | "move_lost" | "notes_too_long" | "order_too_long" | "sync_pending"
-  | "no_question" | "vote_too_long" | "vote_options" | "too_many_votes" | "vote_closed" | "vote_gone" | "not_yours" | "no_voter";
+  | "no_question" | "vote_too_long" | "vote_options" | "too_many_votes" | "vote_closed" | "vote_gone" | "ballot_changed" | "not_yours" | "no_voter";
 
 export const REFUSALS: Record<BoardRefusal, string> = {
   empty: "Write something before adding it.",
@@ -86,6 +86,7 @@ export const REFUSALS: Record<BoardRefusal, string> = {
   too_many_votes: `The board holds ${MAX_VOTES} votes. Remove one to start another.`,
   vote_closed: "That vote has closed.",
   vote_gone: "That vote was removed.",
+  ballot_changed: "Your vote wasn't taken back because another tab changed it.",
   not_yours: "Only the person who started this vote, or the host, can do that.",
   no_voter: "This room's server doesn't take votes yet.",
 };
@@ -114,7 +115,7 @@ type Action =
   | { kind: "move"; id: string; text: string; before: string | undefined; after: string | undefined }
   | { kind: "notes"; base: string; splice: TextSplice }
   | { kind: "vote"; id: string; question: string; options: VoteOptionSpec[] }
-  | { kind: "ballot"; vote: string; option: string | null; identity?: string }
+  | { kind: "ballot"; vote: string; option: string | null; identity?: string; expectedOption?: string; expectedRef?: string; expectedGen?: number }
   | { kind: "close"; vote: string; identity?: string }
   | { kind: "unvote"; vote: string; identity?: string };
 
@@ -334,6 +335,7 @@ export class Board {
     const uncertain = batch && !receipt && snapshot.generation > batch.message.generation
       && this.queue[0]?.action.kind === "notes";
     const handled = batch && (settled || uncertain) ? batch.count : 0;
+    const settledOk = batch && settled?.code === "ok" ? this.queue.slice(0, handled).map((q) => q.action) : [];
     const later = drop ? [] : this.queue.slice(handled);
     const refused = handled > 0 && settled?.code !== "ok" ? this.queue[handled - 1]?.action : undefined;
     this.clearTimer();
@@ -397,11 +399,15 @@ export class Board {
         : "That checklist item was removed.");
     } else if (conflicts && conflicts === voteConflicts) {
       this.options.notice(singleVoteConflict
-        ? `Couldn't share ${VOTE_EDITS[singleVoteConflict.action.kind]}. ${REFUSALS[singleVoteConflict.why]}`
+        ? singleVoteConflict.why === "ballot_changed"
+          ? REFUSALS.ballot_changed
+          : `Couldn't share ${VOTE_EDITS[singleVoteConflict.action.kind]}. ${REFUSALS[singleVoteConflict.why]}`
         : "Some of your vote changes didn't count: those votes closed or were removed while you were away.");
     } else if (conflicts) {
       const extra = lostMoves.length > 0 ? ` ${moveLostNotice(lostMoves[0]!)}` : "";
       this.options.notice(`Some board changes conflicted with the shared board.${extra}`);
+    } else if (settledOk.length > 0) {
+      this.checkSettledTargets(settledOk);
     }
   }
 
@@ -439,10 +445,16 @@ export class Board {
       for (const map of probe.getArray<unknown>("items")) {
         if (map instanceof Y.Map && typeof map.get("id") === "string") liveItems.add(map.get("id") as string);
       }
-      const liveVotes = new Map<string, boolean>();
+      const liveVotes = new Map<string, { closed: boolean; ballotRef: string }>();
+      const me = this.voter();
+      const ballotKey = me === null ? null : BALLOT_PREFIX + me;
       for (const map of probe.getArray<unknown>("votes")) {
         if (map instanceof Y.Map && typeof map.get("id") === "string") {
-          liveVotes.set(map.get("id") as string, map.get("closed") === true);
+          const item = ballotKey ? map._map.get(ballotKey) : undefined;
+          liveVotes.set(map.get("id") as string, {
+            closed: map.get("closed") === true,
+            ballotRef: item && !item.deleted ? refOf(item) : "",
+          });
         }
       }
       const skip = this.batch && snapshot.settled?.seq === this.batch.message.seq && snapshot.settled.generation === this.batch.message.generation && snapshot.settled.code === "ok"
@@ -452,7 +464,7 @@ export class Board {
         if (action.kind === "add") {
           liveItems.add(action.item.id);
         } else if (action.kind === "vote") {
-          liveVotes.set(action.id, false);
+          liveVotes.set(action.id, { closed: false, ballotRef: "" });
         } else if (action.kind === "text" || action.kind === "tick") {
           if (!liveItems.has(action.id)) return true;
         } else if (action.kind === "move") {
@@ -461,8 +473,10 @@ export class Board {
           const hasAfter = action.after !== undefined && liveItems.has(action.after);
           if (!hasBefore && !hasAfter) return true;
         } else if (action.kind === "ballot" || action.kind === "close") {
-          const closed = liveVotes.get(action.vote);
-          if (closed === undefined || (action.kind === "ballot" && closed)) return true;
+          const info = liveVotes.get(action.vote);
+          if (info === undefined || (action.kind === "ballot" && info.closed)) return true;
+          if (action.kind === "ballot" && action.option === null && action.expectedRef !== undefined
+            && info.ballotRef !== "" && info.ballotRef !== action.expectedRef) return true;
         }
       }
       return false;
@@ -473,15 +487,19 @@ export class Board {
     }
   }
 
-  /** Report edits whose target vanished concurrently right before an `ok` reply arrived. */
+  /** Report edits whose target vanished or changed concurrently right before an `ok` reply arrived. */
   private checkSettledTargets(actions: Action[]): void {
     const selfRemovedItems = new Set<string>();
     for (const a of actions) if (a.kind === "remove") selfRemovedItems.add(a.id);
     for (const { action } of this.queue) if (action.kind === "remove") selfRemovedItems.add(action.id);
+    const queuedBallots = new Set<string>();
+    for (const { action } of this.queue) if (action.kind === "ballot" && action.option !== null) queuedBallots.add(action.vote);
     const lostItems = new Map<string, string>();
     const lostMoves: string[] = [];
     let lostBallot = false;
-    for (const action of actions) {
+    let ballotChanged = false;
+    for (let i = 0; i < actions.length; i++) {
+      const action = actions[i]!;
       if (action.kind === "text" && !selfRemovedItems.has(action.id) && !this.hasItem(action.id)) {
         if (action.text.trim().length > 0) lostItems.set(action.id, action.text);
       } else if (action.kind === "move" && this.hasItem(action.id)) {
@@ -490,8 +508,14 @@ export class Board {
         const selfRemovedAnchor = (action.before !== undefined && selfRemovedItems.has(action.before))
           || (action.after !== undefined && selfRemovedItems.has(action.after));
         if (!hasBefore && !hasAfter && !selfRemovedAnchor) lostMoves.push(this.itemLabel(action.id, action.text));
-      } else if (action.kind === "ballot" && !this.hasVote(action.vote)) {
-        lostBallot = true;
+      } else if (action.kind === "ballot") {
+        if (!this.hasVote(action.vote)) {
+          lostBallot = true;
+        } else if (action.option === null && !queuedBallots.has(action.vote)
+          && !actions.slice(i + 1).some((a) => a.kind === "ballot" && a.vote === action.vote && a.option !== null)
+          && this.hasOwnBallot(action.vote)) {
+          ballotChanged = true;
+        }
       }
     }
     if (lostItems.size > 0) {
@@ -499,9 +523,20 @@ export class Board {
       this.options.notice("That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft.");
     } else if (lostMoves.length > 0) {
       this.options.notice(moveLostNotice(lostMoves[0]!));
+    } else if (ballotChanged) {
+      this.options.notice(REFUSALS.ballot_changed);
     } else if (lostBallot) {
       this.options.notice("Couldn't share your vote. That vote was removed.");
     }
+  }
+
+  private hasOwnBallot(voteId: string, doc = this.doc): boolean {
+    const me = this.voter();
+    if (me === null) return false;
+    for (const map of doc.getArray<unknown>("votes")) {
+      if (map instanceof Y.Map && map.get("id") === voteId) return map.has(BALLOT_PREFIX + me);
+    }
+    return false;
   }
 
   private keepDraft(action: Action): void {
@@ -661,7 +696,21 @@ export class Board {
 
   /** Pick an option, or null to take your vote back. */
   castVote(vote: string, option: string | null): BoardRefusal | null {
-    return this.edit({ kind: "ballot", vote, option, identity: this.voteIdentityOf(vote) });
+    const map = this.findVoteMap(vote);
+    const identity = map ? voteIdentity(map) : undefined;
+    if (option === null && map) {
+      const me = this.voter();
+      const key = me === null ? null : BALLOT_PREFIX + me;
+      const current = key ? map.get(key) as Partial<Ballot> | undefined : undefined;
+      const item = key ? map._map.get(key) : undefined;
+      if (current && typeof current.option === "string" && item && !item.deleted) {
+        return this.edit({
+          kind: "ballot", vote, option: null, identity,
+          expectedOption: current.option, expectedRef: refOf(item), expectedGen: this.generation,
+        });
+      }
+    }
+    return this.edit({ kind: "ballot", vote, option, identity });
   }
 
   closeVote(vote: string): BoardRefusal | null {
@@ -672,11 +721,16 @@ export class Board {
     return this.edit({ kind: "unvote", vote, identity: this.voteIdentityOf(vote) });
   }
 
-  private voteIdentityOf(id: string): string | undefined {
+  private findVoteMap(id: string): Y.Map<unknown> | undefined {
     for (const map of this.staging.getArray<unknown>("votes")) {
-      if (map instanceof Y.Map && map.get("id") === id) return voteIdentity(map);
+      if (map instanceof Y.Map && map.get("id") === id) return map;
     }
     return undefined;
+  }
+
+  private voteIdentityOf(id: string): string | undefined {
+    const map = this.findVoteMap(id);
+    return map ? voteIdentity(map) : undefined;
   }
 
   /** Takes the textarea's whole new value and applies just what changed. */
@@ -820,7 +874,16 @@ export class Board {
     const key = BALLOT_PREFIX + me;
     const current = map.get(key) as Partial<Ballot> | undefined;
     if (action.option === null) {
-      if (current !== undefined) map.delete(key);
+      if (current === undefined) return null;
+      if (action.expectedOption !== undefined) {
+        const item = map._map.get(key);
+        const currentRef = item && !item.deleted ? refOf(item) : "";
+        const sameVersion = action.expectedGen === this.generation
+          ? currentRef === action.expectedRef
+          : current.option === action.expectedOption;
+        if (!sameVersion) return "ballot_changed";
+      }
+      map.delete(key);
       return null;
     }
     const options = map.get("options");
@@ -902,6 +965,10 @@ function markdownText(text: string): string {
     return `${fence} ${plain} ${fence}`;
   }
   return plain.replace(/[\\`*_{}\[\]()<>#+!|~&]/g, "\\$&");
+}
+
+function refOf(item: Y.Item | null | undefined): string {
+  return item ? `${item.id.client}:${item.id.clock}` : "";
 }
 
 function moveLostNotice(text: string): string {

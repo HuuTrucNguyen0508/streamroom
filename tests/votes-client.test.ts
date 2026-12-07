@@ -213,6 +213,60 @@ describe("voting", () => {
     expect(r.errors).toEqual([]);
   });
 
+  it("notices when taking back a vote races with another tab changing the choice", () => {
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+    expect(only(tab2.board).choice).toBe(pizza);
+
+    // Concurrent live race: tab1 withdraws while tab2 changes to Tacos; tab2 wins first.
+    r.hold(tab1);
+    tab1.board.castVote(vote.id, null);
+    settle();
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+    r.release(tab1);
+    settle();
+    for (const p of [ada, tab1, tab2]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+    }
+    expect(only(tab1.board).choice).toBe(tacos);
+    expect(tab1.notices).toEqual(["Your vote wasn't taken back because another tab changed it."]);
+  });
+
+  it.each([false, true])("does not let an offline withdrawal erase a newer choice from another tab (compacted: %s)", (compact) => {
+    const { r, ada, vote, pizza, tacos } = pizzaVote();
+    const tab1 = r.arrive("Dee", "dee");
+    const tab2 = r.arrive("Dee", "dee");
+    tab1.board.castVote(vote.id, pizza);
+    settle();
+
+    r.drop(tab1);
+    tab1.board.castVote(vote.id, null);
+    tab2.board.castVote(vote.id, tacos);
+    settle();
+
+    if (compact) {
+      for (const t of ["one", "two"]) ada.board.addItem(t);
+      settle();
+      const id = ada.board.content.items[1]!.id;
+      for (let i = 0; i < BOARD_COMPACT_POSITION * 2; i++) {
+        ada.board.move(id, i % 2 === 0 ? -1 : 1);
+        settle();
+      }
+    }
+
+    r.rejoin(tab1);
+    settle();
+    for (const p of [ada, tab1, tab2]) {
+      expect(tally(only(p.board))).toEqual({ Pizza: [], Tacos: ["Dee"] });
+    }
+    expect(only(tab1.board).choice).toBe(tacos);
+    expect(tab1.notices).toEqual(["Your vote wasn't taken back because another tab changed it."]);
+  });
+
   it("replays a vote made offline onto the board as it is when the voter is back", () => {
     const { r, ada, ben, cy, vote, pizza, tacos } = pizzaVote();
     r.drop(cy);

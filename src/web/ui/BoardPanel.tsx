@@ -40,6 +40,15 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const { items, notes, refusedNotes, votes } = view.board;
   const done = items.filter((i) => i.done).length;
 
+  // Clear any stale optimistic status (e.g. "Took back your vote") when a newer board notice arrives.
+  const lastNoticeSeq = useRef(view.noticeSeq);
+  useEffect(() => {
+    if (view.noticeSeq !== lastNoticeSeq.current) {
+      lastNoticeSeq.current = view.noticeSeq;
+      if (view.board.notice) setSaid(null);
+    }
+  }, [view.noticeSeq, view.board.notice]);
+
   useEffect(() => {
     if (matchMedia("(pointer: coarse)").matches) closeRef.current?.focus();
     else addRef.current?.focus();
@@ -373,7 +382,7 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
           <DownloadIcon width={16} height={16} /> Download .md
         </button>
         {said && <p class="board-said" aria-hidden="true">{said.text}</p>}
-        {view.board.notice && <p class="board-said" aria-hidden="true">{view.board.notice}</p>}
+        {view.board.notice && <p class="board-said" role="status">{view.board.notice}</p>}
         <p class="board-said" role="status">{view.board.pending ? "Board changes are waiting to sync." : ""}</p>
       </footer>
     </section>
