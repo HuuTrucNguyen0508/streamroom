@@ -113,13 +113,21 @@ Limits:
 
 ## Board
 
-Open **Board** in the call controls for a checklist and notes the whole room shares. Everyone in the call can add items, edit them in place, tick them off (the item says who ticked it), move them up or down (the arrow buttons, or **Alt+↑** and **Alt+↓** while editing an item), and remove them. Below the checklist is a plain-text notes box several people can type in at once; their edits merge, and your cursor stays where it was. Changes show up for everyone as they're made. If your connection drops, keep editing: your changes are sent when you're back, and friends' changes while you were away arrive then too. While the board is closed, a dot on **Board** says someone changed it. The board shares the side of the screen with the chat, so opening one closes the other.
+Open **Board** in the call controls for votes, a checklist and notes the whole room shares. Everyone in the call can add items, edit them in place, tick them off (the item says who ticked it), move them up or down (the arrow buttons, or **Alt+↑** and **Alt+↓** while editing an item), and remove them. Below the checklist is a plain-text notes box several people can type in at once; their edits merge, and your cursor stays where it was. Changes show up for everyone as they're made. If your connection drops, keep editing: your changes are sent when you're back, and friends' changes while you were away arrive then too. While the board is closed, a dot on **Board** says someone changed it. The board shares the side of the screen with the chat, so opening one closes the other.
 
-**Copy as Markdown** and **Download .md** export the board: a title with the date, the checklist as `- [x] item (ticked by Ada)` and `- [ ] item`, then the notes under a `## Notes` heading.
+### Votes
+
+Put a quick question to the room, like "Which game next?" or "Pizza or tacos?". **Start a vote** at the top of the board, write the question and two to six options, and press **Start vote**. Everyone picks one option. The counts, a bar for each option's share, and the names of who picked what update live for everyone. You can change your pick or **Take back my vote** until the vote closes. Use the arrow keys to move between options, the same as any radio group.
+
+The person who started a vote, or the host, can **Close vote**. A closed vote keeps its results and says what won, and stays on the board until someone removes it. Anyone can remove a closed vote, but only the person who started it or the host can remove one that's still open. Votes cast while your connection is down are sent when you're back, unless the vote closed or was removed while you were away. In that case the board tells you your vote didn't count.
+
+Your browser keeps a private voter key, so your tabs and reloads share one vote: picking in one tab changes the pick in the other. The server checks that each vote change comes from the person it belongs to. Nobody can vote, change a vote, or take one back for someone else, and nobody can close or remove a vote they aren't allowed to. Someone who opens the room in another browser or a private window joins as a separate person. They take up another seat in the call, so friends can see them.
+
+**Copy as Markdown** and **Download .md** export the board: a title with the date, the checklist as `- [x] item (ticked by Ada)` and `- [ ] item`, the votes under a `## Votes` heading with each option's count and voters and the result of closed votes, then the notes under a `## Notes` heading.
 
 If the server refuses a notes edit or can't confirm it after reconnecting, look under **Unshared notes draft**. You can copy each draft or dismiss it when you're done.
 
-Like chat, the board lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts. Limits: 100 items, 200 characters an item, and 20,000 characters of notes.
+Like chat, the board lives only in server memory. It disappears when the last person leaves, even if they reconnect a moment later, and when the server or Durable Object restarts. Limits: 100 items, 200 characters an item, 20,000 characters of notes, and 10 votes with up to 120 characters a question and 60 an option.
 
 ## Point and draw
 
