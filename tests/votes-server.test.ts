@@ -251,17 +251,24 @@ describe("vote authorship on the server", () => {
     ok(s.write(ada, (doc) => votes(doc).delete(0, 1)));
   });
 
-  it("refuses reusing a removed vote's id in the same room epoch, even after compaction", () => {
-    const { s, ada, ben } = started();
-    ok(s.write(ben, (doc) => votes(doc).delete(0, 1)));
-    // Reusing "v1" immediately is refused.
-    refused(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { question: "Send $100?" })])));
-    expect(votes(s.doc(ada)).length).toBe(0);
-    // Reusing "v1" after compaction is still refused.
-    const row = voteMap({ id: "compact-row", text: "Compact", done: false, doneBy: null, by: "Ada", pos: "V".repeat(BOARD_COMPACT_POSITION) });
-    ok(s.write(ada, (doc) => doc.getArray("items").push([row])));
-    refused(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { question: "Send $100?" })])));
-    expect(votes(s.doc(ada)).length).toBe(0);
+  it("does not let one member exhaust a room-wide vote history cap", () => {
+    const s = server(0);
+    const ada = s.join("Ada");
+    const ben = s.join("Ben");
+    // Ben creates and removes 4,100 distinct polls (past the old 4,096 room-wide cap).
+    for (let batch = 0; batch < 410; batch++) {
+      s.advance(10_000);
+      ok(s.write(ben, (doc) => {
+        votes(doc).push(Array.from({ length: MAX_VOTES }, (_, i) => newVote("Ben", "Ben", { id: `churn-${batch}-${i}` })));
+      }));
+      ok(s.write(ben, (doc) => {
+        votes(doc).delete(0, MAX_VOTES);
+      }));
+    }
+    // Ada can still start a new vote afterward.
+    s.advance(10_000);
+    ok(s.write(ada, (doc) => votes(doc).push([newVote("Ada", "Ada", { id: "after-churn" })])));
+    expect(find(s.doc(ben), "after-churn").get("question")).toBe("Pizza or tacos?");
   });
 });
 

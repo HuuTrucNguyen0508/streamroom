@@ -154,7 +154,7 @@ interface Room {
   /** Tells this room apart from a later one at the same invite after it empties. */
   instance: string;
   /** The shared checklist and notes. Like chat, it lives only as long as the room has members. */
-  board: { encoded: Uint8Array; compactedBytes: number; generation: number; receipts: Map<string, BoardSettlement>; owners: Map<number, string>; usedVoteIds: Set<string>; bucket: Bucket; compactBucket: Bucket };
+  board: { encoded: Uint8Array; compactedBytes: number; generation: number; receipts: Map<string, BoardSettlement>; owners: Map<number, string>; bucket: Bucket; compactBucket: Bucket };
 }
 
 interface Departed {
@@ -306,7 +306,7 @@ export class Rooms {
       room = {
         id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
-          encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(), usedVoteIds: new Set(),
+          encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(),
           bucket: { tokens: ROOM_BOARD_LIMIT.burst, refilledAt: now },
           compactBucket: { tokens: ROOM_COMPACT_LIMIT.burst, refilledAt: now },
         },
@@ -527,8 +527,8 @@ export class Rooms {
       if (introduced.length > MAX_BOARD_NEW_CLIENTS) return refuse({ code: "board_invalid", message: "The board couldn't read that change." });
       if (deletedTarget === "vote") return refuse({ code: "board_invalid", message: "That vote was removed." });
       if (deletedTarget === "item") return refuse({ code: "board_invalid", message: "That checklist item was removed." });
-      const checked = boardCheck(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id }, board.usedVoteIds);
-      if (!Array.isArray(checked)) return refuse(checked);
+      const problem = boardCheck(next, polls, { key: member.voter, name: member.name, host: room.hostId === member.id });
+      if (problem) return refuse(problem);
       let encoded = Y.encodeStateAsUpdate(next);
       let compactClient: number | null = null;
       const items = next.getArray<Y.Map<unknown>>("items");
@@ -545,7 +545,6 @@ export class Rooms {
       }
       if (encoded.byteLength > MAX_BOARD_STATE_BYTES) return refuse({ code: "board_full", message: "The board has reached its storage limit." });
       board.encoded = encoded;
-      for (const poll of checked) board.usedVoteIds.add(poll.id);
       if (compactClient !== null) {
         board.owners = new Map([[compactClient, ""]]);
         board.compactedBytes = encoded.byteLength;
@@ -637,12 +636,7 @@ export class Rooms {
   }
 }
 
-function boardCheck(
-  doc: Y.Doc,
-  before: PollRecord[],
-  author: Parameters<typeof voteChangeProblem>[2],
-  usedVoteIds: ReadonlySet<string>,
-): PollRecord[] | BoardRejection {
+function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof voteChangeProblem>[2]): BoardRejection | null {
   const invalid = { code: "board_invalid", message: "The board couldn't apply that change." } as const;
   const full = (message: string) => ({ code: "board_full", message } as const);
   if (doc.store.pendingStructs || doc.store.pendingDs) return invalid;
@@ -683,7 +677,7 @@ function boardCheck(
 
   const polls = readPolls(doc);
   if (!Array.isArray(polls)) return polls;
-  return voteChangeProblem(before, polls, author, usedVoteIds) ?? polls;
+  return voteChangeProblem(before, polls, author);
 }
 
 /** Reject GC/Skip structs, structs under another writer's Yjs clientID, or too many new clientIDs. */
