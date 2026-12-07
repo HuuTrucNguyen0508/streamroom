@@ -140,7 +140,12 @@ export function BoardVotes({ call, votes, refusedVotes, uncertainVotes, isHost, 
       question: "",
       options: Array.from({ length: MIN_VOTE_OPTIONS }, () => ({ key: nextOption.current++, text: "" })),
     });
-    requestAnimationFrame(() => sectionRef.current?.querySelector<HTMLInputElement>(".vote-form-question")?.focus());
+    requestAnimationFrame(() => {
+      const formEl = sectionRef.current?.querySelector<HTMLFormElement>(".vote-form");
+      if (formEl && !formEl.contains(document.activeElement)) {
+        formEl.querySelector<HTMLInputElement>(".vote-form-question")?.focus();
+      }
+    });
   };
 
   const hideForm = () => {
