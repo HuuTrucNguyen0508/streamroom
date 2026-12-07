@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_UPDATE_DELETE_RANGES, MAX_BOARD_UPDATE_STRUCTS, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
-import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, mapSplice, type NotesChange } from "../src/web/rtc/board.ts";
+import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, compositionSplice, mapIndex, mapSplice, type NotesChange } from "../src/web/rtc/board.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const state: MemberState = { muted: false, hasMic: true, share: null };
@@ -1061,6 +1061,17 @@ describe("mapIndex", () => {
     expect(mapIndex(8, [{ retain: 2 }, { delete: 3 }])).toBe(5);
     expect(mapIndex(3, [{ retain: 2 }, { delete: 3 }])).toBe(2);
     expect(mapIndex(9, [{ delete: 2 }, { retain: 3 }, { insert: "zz" }])).toBe(9);
+  });
+});
+
+describe("compositionSplice", () => {
+  it("uses the compositionstart range so inserting a repeated character does not drift into a peer delete", () => {
+    // Base "x語語y", caret at 1, commit "語" -> "x語語語y" while peer deletes [2,4).
+    const splice = compositionSplice("x語語y", "x語語語y", 1, 1);
+    expect(splice).toEqual({ start: 1, removed: 0, inserted: "語" });
+    expect(mapSplice(splice, [{ retain: 2 }, { delete: 2 }])).toEqual({ start: 1, removed: 0, inserted: "語" });
+    // Selection replacement keeps exact start/removed even when inserted matches surrounding text.
+    expect(compositionSplice("a語b語c", "a語語語c", 2, 3)).toEqual({ start: 2, removed: 1, inserted: "語" });
   });
 });
 

@@ -1378,6 +1378,21 @@ export function textSplice(current: string, next: string): TextSplice {
   return { start, removed: current.length - start - end, inserted: next.slice(start, next.length - end) };
 }
 
+/**
+ * Build the splice replaced by an IME composition from the selection recorded at compositionstart,
+ * so inserting characters identical to neighbouring ones keeps the real caret position.
+ */
+export function compositionSplice(base: string, composed: string, start: number, end: number): TextSplice {
+  const s = Math.max(0, Math.min(start, base.length));
+  const e = Math.max(s, Math.min(end, base.length));
+  const prefix = base.slice(0, s);
+  const suffix = base.slice(e);
+  if (composed.length >= prefix.length + suffix.length && composed.startsWith(prefix) && composed.endsWith(suffix)) {
+    return { start: s, removed: e - s, inserted: composed.slice(prefix.length, composed.length - suffix.length) };
+  }
+  return textSplice(base, composed);
+}
+
 /** Move a splice past non-overlapping changes. Preserve ambiguous or overlapping edits as a draft. */
 export function rebaseSplice(base: string, current: string, splice: TextSplice): TextSplice | null {
   if (base === current) return splice;
