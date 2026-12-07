@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { BOARD_COMPACT_POSITION, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId } from "../src/shared/protocol.ts";
-import { voterKey } from "../src/shared/votes.ts";
+import { MAX_VOTES, voterKey } from "../src/shared/votes.ts";
 import { BOARD_ACK_MS, BOARD_FLUSH_MS, Board, type BoardContent } from "../src/web/rtc/board.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
@@ -127,12 +127,14 @@ describe("multi-tab board convergence (seeded)", () => {
     makeTab("Cy", sameBrowser ? "ben" : "cy");
 
     const words = ["milk", "eggs", "tacos", "pizza", "chess", "go", "語", "音", "snacks", "cards"];
+    let compactions = 0;
     const forceCompact = () => {
-      // Join a temporary helper, push a long-pos row to force compaction, then remove it.
+      // Join a temporary helper, push a long-pos row to force compaction, then leave.
       const conn = `cmp-${++compactSeq}`;
       const r = rooms.join(conn, ROOM, "Compactor", state, null);
       const joined = r.effects.find((e) => e.kind === "send" && e.to === conn && e.msg.t === "joined");
-      if (!r.ok || joined?.kind !== "send" || joined.msg.t !== "joined") return;
+      if (!r.ok || joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("compactor join failed");
+      const beforeGen = joined.msg.boardGeneration;
       const doc = new Y.Doc();
       const map = new Y.Map<unknown>();
       const id = `cmp-row-${compactSeq}`;
@@ -144,12 +146,20 @@ describe("multi-tab board convergence (seeded)", () => {
       doc.destroy();
       // Advance clock enough so compaction bucket refills across forced compactions.
       now += 11_000;
-      deliver(rooms.board(conn, { t: "board", generation: joined.msg.boardGeneration, seq: 1, update }));
+      const effects = rooms.board(conn, { t: "board", generation: beforeGen, seq: 1, update });
+      const snap = effects.find((e) => e.kind === "send" && e.msg.t === "board-snapshot");
+      expect(snap).toBeDefined();
+      if (snap?.kind === "send" && snap.msg.t === "board-snapshot") {
+        expect(snap.msg.generation).toBe(beforeGen + 1);
+      }
+      compactions++;
+      deliver(effects);
       deliver(rooms.leave(conn, true));
     };
 
     const STEPS = 120;
     for (let step = 0; step < STEPS; step++) {
+      if (step === 60) forceCompact();
       const t = pick(tabs);
       const roll = next();
       if (roll < 0.14) {
@@ -223,6 +233,7 @@ describe("multi-tab board convergence (seeded)", () => {
       expect(t.board.unsent).toBe(false);
       expect(t.board.pending).toBe(false);
     }
+    expect(compactions).toBeGreaterThan(0);
 
     // Join a fresh 4th reader from the server and verify every tab matches it byte-for-byte in content.
     const fresh = makeTab("Fresh", "fresh");
@@ -236,6 +247,63 @@ describe("multi-tab board convergence (seeded)", () => {
     for (const v of fresh.board.content.votes) {
       if (!v.closed) expect(v.total).toBeLessThanOrEqual(presentVoters);
     }
+
+    // Verify departure withdrawal explicitly: expected voters before and after resume grace expires.
+    const [ada, ben, cy] = tabs as [Tab, Tab, Tab];
+    const drain = () => {
+      for (let round = 0; round < 10; round++) {
+        now += 1500;
+        vi.advanceTimersByTime(BOARD_FLUSH_MS * 3);
+        if (tabs.every((t) => !t.online || !t.board.unsent)) break;
+      }
+    };
+    const hostTab = tabs.find((t) => rooms.info(ROOM)?.hostId === t.id) ?? ada;
+    if (hostTab.board.content.votes.length >= MAX_VOTES) {
+      hostTab.board.removeVote(hostTab.board.content.votes[0]!.id);
+      drain();
+    }
+    expect(ada.board.startVote("Grace check?", ["Stay", "Leave"])).toBeNull();
+    drain();
+    const graceVote = ada.board.content.votes.find((v) => v.question === "Grace check?")!;
+    const stayId = graceVote.options.find((o) => o.text === "Stay")!.id;
+    const leaveId = graceVote.options.find((o) => o.text === "Leave")!.id;
+    expect(ada.board.castVote(graceVote.id, stayId)).toBeNull();
+    expect(ben.board.castVote(graceVote.id, leaveId)).toBeNull();
+    if (!sameBrowser) expect(cy.board.castVote(graceVote.id, stayId)).toBeNull();
+    drain();
+    const tallyOf = (t: Tab) => {
+      const v = t.board.content.votes.find((x) => x.id === graceVote.id)!;
+      return Object.fromEntries(v.options.map((o) => [o.text, o.voters]));
+    };
+    const expectedStay = sameBrowser ? ["Ada"] : ["Ada", "Cy"];
+    expect(tallyOf(ada)).toEqual({ Stay: expectedStay, Leave: ["Ben"] });
+
+    // Unclean drop of Ben. On same-browser seeds Cy still holds Ben's voter key, so the ballot survives past grace until Cy also drops.
+    ben.online = false;
+    ben.board.offline();
+    deliver(rooms.leave(ben.conn, false));
+    if (sameBrowser) {
+      now += RESUME_GRACE_MS + 100;
+      deliver(rooms.sweep());
+      expect(tallyOf(ada)).toEqual({ Stay: ["Ada"], Leave: ["Ben"] });
+      cy.online = false;
+      cy.board.offline();
+      deliver(rooms.leave(cy.conn, false));
+    }
+
+    // Before grace expires, the dropped voter's ballot stays counted.
+    now += RESUME_GRACE_MS - 100;
+    deliver(rooms.sweep());
+    expect(tallyOf(ada)).toEqual({ Stay: expectedStay, Leave: ["Ben"] });
+
+    // After grace expires, the dropped voter's open ballot is withdrawn everywhere.
+    now += 200;
+    deliver(rooms.sweep());
+    expect(tallyOf(ada)).toEqual({ Stay: expectedStay, Leave: [] });
+    if (!sameBrowser) expect(tallyOf(cy)).toEqual({ Stay: expectedStay, Leave: [] });
+    const freshAfter = makeTab("FreshAfter", "fresh-after");
+    expect(tallyOf(freshAfter)).toEqual({ Stay: expectedStay, Leave: [] });
+    expect(sharedView(ada.board.content)).toEqual(sharedView(freshAfter.board.content));
 
     for (const t of tabs) t.board.close();
   });
