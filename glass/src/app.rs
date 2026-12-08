@@ -144,7 +144,7 @@ pub struct App {
     hover: Option<Button>,
     /// Messages for the tab: (connection, frame).
     pub outgoing: Vec<(u64, String)>,
-    /// The last status sent, so each share's status goes out once.
+    /// The last status sent, so only placement changes go out.
     sent: Option<(u64, u32, String)>,
     /// The last pen state the tab was told, per connection and generation.
     told: Option<(u64, u32, bool)>,
@@ -196,6 +196,7 @@ impl App {
                 self.board.clear();
                 self.share = Some(Share { generation, me, width: w, height: h, color });
                 self.synced = false;
+                self.sent = None;
             }
             Event::Message(_, msg) => {
                 let current = |g: u32| self.share.as_ref().is_some_and(|s| s.generation == g);
@@ -248,6 +249,7 @@ impl App {
     fn reset(&mut self, now: f64) {
         self.share = None;
         self.synced = false;
+        self.sent = None;
         self.board.clear();
         self.hide(now);
     }
@@ -405,7 +407,7 @@ impl App {
         self.settle(now);
     }
 
-    /// Brings the pen in line with everything else, and tells the tab when it went on or off.
+    /// Brings the pen in line with everything else, and reports when it goes off.
     fn settle(&mut self, now: f64) {
         if !self.ready() {
             self.hide(now);
@@ -418,8 +420,18 @@ impl App {
             Pen::Asking { since } if !self.seat.0 || now - since >= ASK_MS => self.set_pen(Pen::Off, now),
             _ => {}
         }
+        if !matches!(self.pen, Pen::On { .. }) {
+            self.tell_pen(false);
+        }
+    }
+
+    /// Report activation after the Wayland driver commits the full input region.
+    pub fn pen_capture_committed(&mut self) {
+        self.tell_pen(true);
+    }
+
+    fn tell_pen(&mut self, on: bool) {
         if let (Some(conn), Some(share)) = (self.conn, &self.share) {
-            let on = matches!(self.pen, Pen::On { .. });
             let key = (conn, share.generation);
             let told = self.told.filter(|t| (t.0, t.1) == key).is_some_and(|t| t.2);
             if told != on {
@@ -646,14 +658,13 @@ impl App {
         }
     }
 
-    /// The status to send now for the current share, if it hasn't gone out yet: once the share is
-    /// synced, and for a placed share once its overlay is configured. `drawing_on` is the output whose
-    /// overlay is configured, if any.
+    /// The current share's status when it changes. Wait for sync and the first overlay configure.
+    /// `drawing_on` names the output whose overlay is configured, if any.
     pub fn status(&mut self, outputs: &[Output], drawing_on: Option<&str>) -> Option<(u64, String)> {
         let (conn, share) = (self.conn?, self.share.as_ref().filter(|_| self.synced)?);
         let text = match self.target(outputs) {
             Target::On(o) if drawing_on == Some(o.name.as_str()) => protocol::status(share.generation, Ok(&o.name)),
-            // Not configured yet: say nothing until it is.
+            Target::On(_) if self.sent.is_some() => protocol::status(share.generation, Err(("configuring", &[]))),
             Target::On(_) | Target::Nowhere => return None,
             Target::Unplaced(why) => {
                 // Too many: the ones to choose from. None: every monitor, to compare with the share.
@@ -763,6 +774,7 @@ mod tests {
         }
         app.keyboard_focus(true, 0.0);
         assert!(matches!(app.pen, Pen::On { .. }));
+        app.pen_capture_committed();
         app.outgoing.clear();
     }
 
@@ -867,6 +879,7 @@ mod tests {
         app.keyboard_focus(true, 0.0);
         assert_eq!(app.pen, Pen::On { gesture: None });
         assert_eq!(app.input(), Input::All);
+        app.pen_capture_committed();
         assert_eq!(sent(&mut app), [r#"{"gen":1,"on":true,"t":"pen"}"#]);
         click(&mut app, Button::Done, 0.0);
         assert_eq!(app.pen, Pen::Off);
@@ -904,6 +917,9 @@ mod tests {
         assert!(sent(&mut app).is_empty());
         app.keyboard_focus(true, 1.0);
         assert_eq!(app.input(), Input::All);
+        assert!(sent(&mut app).is_empty(), "the input region has not been committed");
+        app.pen_capture_committed();
+        assert_eq!(sent(&mut app), [protocol::pen(1, true)]);
         app.pointer(Pointer::Press { x: 100.0, y: 100.0 }, None, SIZE, 2.0);
         sent(&mut app);
         app.keyboard_focus(false, 3.0);

@@ -2,11 +2,13 @@
 //! the person sharing their screen, and lets them draw there too. Their Streamroom tab and Glass talk
 //! over a loopback WebSocket.
 
+#[cfg(target_os = "linux")]
 mod app;
 mod board;
 mod monitor;
 mod protocol;
 mod render;
+#[cfg(target_os = "linux")]
 mod server;
 #[cfg(unix)]
 mod toggle;
@@ -17,6 +19,7 @@ mod wayland;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::ExitCode;
 
+const PORT: u16 = 47291;
 const USAGE: &str = "\
 Usage: streamroom-glass --origin <url> [--origin <url>...] [--output <name>]
        streamroom-glass --toggle
@@ -61,16 +64,13 @@ fn main() -> ExitCode {
     if origins.is_empty() {
         return fail("give the Streamroom address with --origin");
     }
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, server::PORT)) {
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)) {
         Ok(l) => l,
         Err(e) => {
-            return fail(&format!(
-                "can't listen on 127.0.0.1:{}: {e} (is Streamroom Glass already running?)",
-                server::PORT
-            ));
+            return fail(&format!("can't listen on 127.0.0.1:{PORT}: {e} (is Streamroom Glass already running?)"));
         }
     };
-    eprintln!("Streamroom Glass is listening on 127.0.0.1:{} for {}", server::PORT, origins.join(", "));
+    eprintln!("Streamroom Glass is listening on 127.0.0.1:{PORT} for {}", origins.join(", "));
     match run(listener, origins, output) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),

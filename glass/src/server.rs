@@ -1,21 +1,25 @@
 //! The WebSocket the sharer's Streamroom tab connects to: loopback only, allowed origins only, and one
 //! tab at a time (the newest; the one it replaces is told so and stops retrying).
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use calloop::generic::Generic;
+use calloop::ping::{Ping, PingSource, make_ping};
+use calloop::{EventLoop, Interest, Mode, PostAction};
+use smithay_client_toolkit::reexports::calloop;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket};
 
+use crate::PORT;
 use crate::protocol::{self, Inbound, MAX_FRAME_BYTES};
 
-pub const PORT: u16 = 47291;
 /// Close code for a tab whose place another Streamroom tab took.
 pub const REPLACED: u16 = 4001;
 
@@ -32,9 +36,71 @@ enum Out {
     Replaced,
 }
 
+#[derive(Default)]
+struct Ready {
+    readable: bool,
+    outgoing: bool,
+}
+
+/// One WebSocket owns reads and writes, including tungstenite's automatic pong and close replies.
+/// A pending send interrupts its next socket read with WouldBlock, preserving any partial frame.
+struct Socket {
+    stream: TcpStream,
+    poll: Option<EventLoop<'static, Ready>>,
+    ready: Ready,
+}
+
+impl Socket {
+    fn watch(&mut self, wake: PingSource) -> calloop::Result<()> {
+        let poll: EventLoop<Ready> = EventLoop::try_new()?;
+        let socket = Generic::new(self.stream.try_clone()?, Interest::READ, Mode::Level);
+        poll.handle().insert_source(socket, |_, _, ready| {
+            ready.readable = true;
+            Ok(PostAction::Continue)
+        })?;
+        poll.handle().insert_source(wake, |(), _, ready| ready.outgoing = true)?;
+        self.poll = Some(poll);
+        Ok(())
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(poll) = &mut self.poll {
+            while !self.ready.readable && !self.ready.outgoing {
+                poll.dispatch(None, &mut self.ready)?;
+            }
+            if std::mem::take(&mut self.ready.outgoing) {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.ready.readable = false;
+        }
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 struct Current {
     id: u64,
     out: Sender<Out>,
+    wake: Ping,
+}
+
+impl Current {
+    fn send(&self, out: Out) {
+        if self.out.send(out).is_ok() {
+            self.wake.ping();
+        }
+    }
 }
 
 /// Sends to the connected tab, if it is still the one `id` names.
@@ -44,7 +110,7 @@ pub struct Outbox(Arc<Mutex<Option<Current>>>);
 impl Outbox {
     pub fn send(&self, id: u64, text: String) {
         if let Some(c) = self.0.lock().unwrap().as_ref().filter(|c| c.id == id) {
-            let _ = c.out.send(Out::Text(text));
+            c.send(Out::Text(text));
         }
     }
 }
@@ -86,6 +152,7 @@ fn serve(
     emit: &impl Fn(Event),
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_nodelay(true);
     #[allow(clippy::result_large_err)] // tungstenite's callback type
     let check = |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
         let header = |k| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -104,17 +171,23 @@ fn serve(
             Err(refusal)
         }
     };
-    let config = websocket_config();
-    let Ok(mut ws) = tungstenite::accept_hdr_with_config(stream, check, Some(config)) else { return };
-    // Short reads, so replies and replacement get through between messages.
-    let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(50)));
-
+    let socket = Socket { stream, poll: None, ready: Ready::default() };
+    let Ok(mut ws) = tungstenite::accept_hdr_with_config(socket, check, Some(websocket_config())) else { return };
     let (out, outgoing) = mpsc::channel();
+    let Ok((wake, source)) = make_ping() else { return };
+    let socket = ws.get_mut();
+    if socket.watch(source).is_err() {
+        return;
+    }
+    // Bounds the close handshake and any write to a tab that stops reading.
+    let _ = socket.stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = socket.stream.set_write_timeout(Some(Duration::from_secs(1)));
+
     {
         // Under the lock, so Connected events arrive in the order tabs took over.
         let mut cur = current.lock().unwrap();
-        if let Some(old) = cur.replace(Current { id, out }) {
-            let _ = old.out.send(Out::Replaced);
+        if let Some(old) = cur.replace(Current { id, out, wake }) {
+            old.send(Out::Replaced);
         }
         emit(Event::Connected(id));
     }
@@ -130,7 +203,7 @@ fn serve(
     emit(Event::Disconnected(id));
 }
 
-fn run(id: u64, ws: &mut WebSocket<TcpStream>, outgoing: &Receiver<Out>, emit: &impl Fn(Event)) {
+fn run(id: u64, ws: &mut WebSocket<Socket>, outgoing: &Receiver<Out>, emit: &impl Fn(Event)) {
     loop {
         for out in outgoing.try_iter() {
             match out {
@@ -172,7 +245,8 @@ fn run(id: u64, ws: &mut WebSocket<TcpStream>, outgoing: &Receiver<Out>, emit: &
     }
 }
 
-fn close(ws: &mut WebSocket<TcpStream>, code: u16, reason: &str) {
+fn close(ws: &mut WebSocket<Socket>, code: u16, reason: &str) {
+    ws.get_mut().poll = None;
     let _ = ws.close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_owned().into() }));
     // Let the close frame go out before the socket drops.
     for _ in 0..20 {
@@ -187,7 +261,6 @@ fn close(ws: &mut WebSocket<TcpStream>, code: u16, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::time::Instant;
     use tungstenite::client::IntoClientRequest;
 

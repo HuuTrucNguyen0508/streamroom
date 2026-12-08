@@ -86,16 +86,16 @@ impl Renderer {
 
         pixmap.fill(Color::TRANSPARENT);
         let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-        let keys: Vec<_> = strokes()
-            .map(|(key, points)| {
-                paint_stroke(pixmap, points, key.color, scale, w, h);
-                key
-            })
-            .collect();
-
-        if keys.is_empty() {
+        let mut ordered: Vec<_> = strokes().collect();
+        if ordered.is_empty() {
             self.ink = None;
             return;
+        }
+        // Keep the cache keys in board iteration order so cache hits can skip sorting.
+        let keys = ordered.iter().map(|(key, _)| *key).collect();
+        ordered.sort_unstable_by_key(|(key, _)| key.serial);
+        for (key, points) in ordered {
+            paint_stroke(pixmap, points, key.color, scale, w, h);
         }
         let cached = self
             .ink

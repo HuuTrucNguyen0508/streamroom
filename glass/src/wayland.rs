@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region};
 use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -26,7 +27,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tiny_skia::Pixmap;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle, WEnum};
 
 use crate::app::{App, Input, Pointer, Target};
@@ -195,7 +196,7 @@ impl SurfaceInput {
         if self.clicks == Clicks::All {
             layer.set_input_region(None);
         } else {
-            let region = Region::new(compositor).map_err(|_| ())?;
+            let region = input_region(compositor).ok_or(())?;
             if let Clicks::Toolbar(r) = self.clicks {
                 let x = r.x.floor();
                 let y = r.y.floor();
@@ -209,6 +210,13 @@ impl SurfaceInput {
     }
 }
 
+fn input_region(
+    compositor: &impl ProvidesBoundGlobal<wl_compositor::WlCompositor, { CompositorState::API_VERSION_MAX }>,
+) -> Option<Region> {
+    // Smithay returns an inert region when the constructor request fails.
+    Region::new(compositor).ok().filter(|region| region.wl_region().is_alive())
+}
+
 fn frame_work(frame_pending: bool, repaint: bool, deadline: Option<f64>) -> (bool, Option<f64>) {
     (!frame_pending && repaint, deadline)
 }
@@ -216,7 +224,7 @@ fn frame_work(frame_pending: bool, repaint: bool, deadline: Option<f64>) -> (boo
 fn cursor_icon(clicks: Clicks, bar: Option<(&Toolbar, View)>, x: f32, y: f32) -> Option<CursorIcon> {
     match (clicks, bar) {
         (Clicks::None, _) => None,
-        (_, Some((b, _))) if b.hit(x, y).is_some() => Some(CursorIcon::Pointer),
+        (_, Some((b, view))) if b.hit(x, y).is_some_and(|button| view.enabled(button)) => Some(CursorIcon::Pointer),
         (Clicks::All, Some((b, _))) if !b.contains(x, y) => Some(CursorIcon::Crosshair),
         _ => Some(CursorIcon::Default),
     }
@@ -256,6 +264,25 @@ mod tests {
     use super::*;
     use crate::app::ASK_MS;
     use crate::toolbar::{Button, Kind};
+
+    #[test]
+    fn a_failed_region_constructor_cannot_supply_an_input_region() {
+        use smithay_client_toolkit::error::GlobalError;
+        use std::os::unix::net::UnixStream;
+
+        struct MissingCompositor(wl_compositor::WlCompositor);
+
+        impl ProvidesBoundGlobal<wl_compositor::WlCompositor, { CompositorState::API_VERSION_MAX }> for MissingCompositor {
+            fn bound_global(&self) -> Result<wl_compositor::WlCompositor, GlobalError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let compositor = MissingCompositor(wl_compositor::WlCompositor::inert(connection.backend().downgrade()));
+        assert!(input_region(&compositor).is_none());
+    }
 
     #[test]
     fn only_enabled_toolbar_buttons_show_the_pointer_cursor() {
@@ -346,10 +373,17 @@ impl Glass {
                 }
             }
         }
-        let configured = self.overlay.as_ref().filter(|o| o.size.is_some()).map(|o| o.output.clone());
         let now = self.now();
-        self.app.set_overlay(configured.is_some(), now);
-        if let Some((conn, text)) = self.app.status(&outputs, configured.as_deref()) {
+        self.app.set_overlay(self.overlay.as_ref().is_some_and(|o| o.size.is_some()), now);
+        self.send_status(&outputs);
+        self.update();
+    }
+
+    fn send_status(&mut self, outputs: &[Output]) {
+        // The tab accepts pen changes only while it considers the overlay ready.
+        self.send_outgoing();
+        let configured = self.overlay.as_ref().filter(|o| o.size.is_some()).map(|o| o.output.as_str());
+        if let Some((conn, text)) = self.app.status(outputs, configured) {
             if text.contains("\"why\":\"ambiguous\"") {
                 eprintln!("More than one monitor matches the share. Start again with --output and the one you share.");
             } else if text.contains("\"why\":\"no-match\"") {
@@ -359,13 +393,12 @@ impl Glass {
             }
             self.outbox.send(conn, text);
         }
-        self.update();
     }
 
     /// A layer surface that takes nothing until the pen says otherwise. None when the compositor can't
     /// make the empty input region: without one, the overlay would take every click.
     fn create_overlay(&self, name: String, wl_output: wl_output::WlOutput, scale: u32) -> Option<Overlay> {
-        let region = Region::new(&self.compositor).ok()?;
+        let region = input_region(&self.compositor)?;
         let surface = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
@@ -452,6 +485,8 @@ impl Glass {
     fn input_failed(&mut self) {
         eprintln!("Can't set where the overlay takes clicks, so it's taken down.");
         self.drop_overlay();
+        let outputs: Vec<_> = self.output_list().into_iter().map(|(output, ..)| output).collect();
+        self.send_status(&outputs);
     }
 
     /// A crosshair to draw with, a hand over the buttons.
@@ -503,14 +538,20 @@ impl Glass {
         if buffer.attach_to(surface).is_ok() {
             if wanted != overlay.applied && wanted.set(&overlay.layer, &self.compositor).is_err() {
                 self.input_failed();
-                return self.send_outgoing();
+                return;
             }
             surface.damage_buffer(0, 0, pw as i32, ph as i32);
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             overlay.layer.commit();
+            let capture_started = wanted.clicks == Clicks::All && overlay.applied.clicks != Clicks::All;
             overlay.applied = wanted;
             overlay.frame_pending = true;
             self.dirty = false;
+            if capture_started {
+                let _ = self.conn.flush();
+                self.app.pen_capture_committed();
+                self.send_outgoing();
+            }
         }
     }
 

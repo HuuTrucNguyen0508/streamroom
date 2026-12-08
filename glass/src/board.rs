@@ -11,7 +11,7 @@ pub const MAX_PINGS: usize = 3;
 /// fits here; only a broken tab reaches them.
 pub const MAX_STROKE_POINTS: usize = 8000;
 pub const MAX_BOARD_POINTS: usize = 100_000;
-/// Authors with only a pointer or pings. Authors with ink are bounded by MAX_BOARD_POINTS.
+/// Authors with live pointers or pings. Retained ink has its own point budget.
 pub const MAX_AUTHORS: usize = 64;
 
 // The tab's admission limits (src/web/rtc/ink.ts), used when predicting our own ink.
@@ -56,12 +56,6 @@ pub enum Mark {
     },
 }
 
-impl Mark {
-    fn is_ink(&self) -> bool {
-        !matches!(self, Mark::Move { .. } | Mark::Leave | Mark::Ping { .. })
-    }
-}
-
 struct Stroke {
     /// Board-wide creation order, so a stroke can be named across undo and clear.
     serial: u64,
@@ -98,6 +92,10 @@ impl Author {
     fn open(&mut self) -> Option<&mut Stroke> {
         self.strokes.last_mut().filter(|s| s.open)
     }
+
+    fn has_live_marks(&self, now: f64) -> bool {
+        self.pointer.is_some_and(|p| now - p.at < POINTER_IDLE_MS) || self.pings.iter().any(|p| now - p.at < PING_MS)
+    }
 }
 
 pub struct VisiblePing {
@@ -122,7 +120,7 @@ pub struct VisibleMarks<'a> {
 
 #[derive(Default)]
 pub struct Board {
-    /// In the order authors first appeared, so overlapping marks paint the same way every frame.
+    /// In the order authors first appeared, for stable pointer and ping layering.
     authors: Vec<Author>,
     points: usize,
     next_serial: u64,
@@ -131,9 +129,24 @@ pub struct Board {
 impl Board {
     /// Applies one mark from `author`. Returns whether anything changed.
     pub fn apply(&mut self, author: &str, name: &str, color: [u8; 3], mark: Mark, now: f64) -> bool {
-        let i = match self.authors.iter().position(|a| a.id == author) {
+        let room = MAX_BOARD_POINTS - self.points;
+        let existing = self.authors.iter().position(|a| a.id == author);
+        let starts_ink = room > 0
+            && match &mark {
+                Mark::Down { .. } => true,
+                Mark::Pts { new: true, points, .. } => !points.is_empty(),
+                _ => false,
+            };
+        let tracks_marks = (matches!(mark, Mark::Move { .. } | Mark::Ping { .. } | Mark::Down { .. })
+            || matches!(mark, Mark::Line { .. }) && existing.is_some())
+            && (existing.is_some_and(|i| self.authors[i].has_live_marks(now))
+                || self.authors.iter().filter(|a| a.has_live_marks(now)).take(MAX_AUTHORS).count() < MAX_AUTHORS);
+        if !tracks_marks && matches!(mark, Mark::Move { .. } | Mark::Ping { .. }) {
+            return false;
+        }
+        let i = match existing {
             Some(i) => i,
-            None if mark.is_ink() || self.authors.len() < MAX_AUTHORS => {
+            None if starts_ink || tracks_marks => {
                 self.authors.push(Author {
                     id: author.to_owned(),
                     name: String::new(),
@@ -146,7 +159,6 @@ impl Board {
             }
             None => return false,
         };
-        let room = MAX_BOARD_POINTS - self.points;
         let a = &mut self.authors[i];
         if a.name != name {
             a.name = name.to_owned();
@@ -169,21 +181,25 @@ impl Board {
                 0
             }
             Mark::Down { g, x, y } => {
-                a.pointer = Some(Pointer { x, y, at: now });
+                if tracks_marks {
+                    a.pointer = Some(Pointer { x, y, at: now });
+                }
                 if room == 0 {
-                    return true;
+                    return tracks_marks;
                 }
                 start(a, &mut self.next_serial, g, vec![x, y]);
                 1
             }
             Mark::Line { g, x, y } => {
-                a.pointer = Some(Pointer { x, y, at: now });
+                if tracks_marks {
+                    a.pointer = Some(Pointer { x, y, at: now });
+                }
                 match a.open().filter(|s| s.g == g && s.points.len() < MAX_STROKE_POINTS * 2 && room > 0) {
                     Some(s) => {
                         s.points.extend([x, y]);
                         1
                     }
-                    None => return true,
+                    None => return tracks_marks,
                 }
             }
             Mark::Up { g } => match a.open().filter(|s| s.g == g) {
@@ -519,6 +535,9 @@ mod tests {
         }
         assert!(!b.apply("pointer1", "x", C, Mark::Move { x: 0.0, y: 0.0 }, 0.0));
         assert!(b.apply("inker001", "x", C, Mark::Down { g: 1, x: 0.0, y: 0.0 }, 0.0));
+        assert!(b.has_ink("inker001"));
+        assert!(!b.apply("inker001", "x", C, Mark::Ping { x: 0.0, y: 0.0 }, 0.0));
+        assert_eq!(b.visible(0.0, None, None).iter().filter(|m| m.pointer.is_some()).count(), MAX_AUTHORS);
     }
 
     #[test]
