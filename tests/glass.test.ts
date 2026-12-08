@@ -673,4 +673,58 @@ describe("Glass", () => {
     socket.receive({ t: "status", gen, output: "DP-2" });
     expect(glass.state).toEqual({ k: "drawing", output: "DP-2", pen: true });
   });
+
+  it("retries a 0x0 monitor share until real dimensions arrive without another update, and cleans up on stop", () => {
+    const { glass, sockets, timers, last } = setup();
+    let w = 0;
+    let h = 0;
+    const scr = { id: STREAM, getVideoTracks: () => [{ readyState: "live", getSettings: () => ({ displaySurface: "monitor", width: w, height: h }) }] } as unknown as MediaStream;
+
+    glass.update(scr, me);
+    expect(glass.state).toEqual({ k: "not-monitor", surface: "monitor" });
+    expect(sockets).toHaveLength(0);
+    expect(timers).toHaveLength(1);
+
+    // Still 0x0 on first retry: stays unattached and schedules another check.
+    timers.shift()!.fn();
+    expect(sockets).toHaveLength(0);
+    expect(timers).toHaveLength(1);
+
+    // Real size arrives without an explicit glass.update() call.
+    w = 1920;
+    h = 1080;
+    timers.shift()!.fn();
+    expect(sockets).toHaveLength(1);
+    expect(glass.state).toEqual({ k: "connecting" });
+    last().accept();
+    expect(last().sent[0]).toMatchObject({ t: "share", w: 1920, h: 1080 });
+    last().receive({ t: "status", gen: 1, output: "DP-1" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-1", pen: false });
+
+    // Stopping a 0x0 share cancels retries so a stale timer never reconnects.
+    w = 0;
+    h = 0;
+    const scr2 = { id: "s2", getVideoTracks: () => [{ readyState: "live", getSettings: () => ({ displaySurface: "monitor", width: w, height: h }) }] } as unknown as MediaStream;
+    glass.update(scr2, me);
+    expect(timers).toHaveLength(1);
+    const stale = timers.shift()!;
+    glass.update(null, me);
+    w = 2560;
+    h = 1440;
+    stale.fn();
+    expect(sockets).toHaveLength(1);
+    expect(glass.state).toEqual({ k: "idle" });
+
+    // Turning Glass on after a 0x0 monitor has since acquired dimensions connects immediately.
+    glass.setEnabled(false);
+    w = 0;
+    h = 0;
+    const scr3 = { id: "s3", getVideoTracks: () => [{ readyState: "live", getSettings: () => ({ displaySurface: "monitor", width: w, height: h }) }] } as unknown as MediaStream;
+    glass.update(scr3, me);
+    w = 2560;
+    h = 1440;
+    glass.setEnabled(true);
+    expect(sockets).toHaveLength(2);
+    expect(glass.state).toEqual({ k: "connecting" });
+  });
 });
