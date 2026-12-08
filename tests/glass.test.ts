@@ -301,6 +301,42 @@ describe("Glass", () => {
     expect(notices).toEqual([me]);
   });
 
+  it("cancels a snapshot in progress when the share stops", () => {
+    const { glass, last, bobDraws, timers } = setup();
+    bobDraws(1, [[0.1, 0.1]]);
+    glass.update(screen(STREAM), me);
+    const socket = last();
+    socket.readyState = 1;
+    socket.bufferedAmount = GLASS_BUFFER;
+    socket.receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION });
+    glass.update(null, me);
+    socket.bufferedAmount = 0;
+    for (const t of timers) t.fn();
+    expect(socket.sent.map((m) => m.t)).toEqual(["share", "stop"]);
+  });
+
+  it("holds the app's pen to the same rate as anyone's ink", () => {
+    const { draw, last, live } = setup();
+    const gen = live();
+    last().receive({ t: "ink", gen, g: 1, m: { t: "down", x: 0, y: 0 } });
+    for (let i = 0; i < 300; i++) last().receive({ t: "ink", gen, g: 1, m: { t: "line", x: (i % 100) / 100, y: 0.5 } });
+    last().receive({ t: "ink", gen, g: 1, m: { t: "up" } });
+    const [stroke] = draw.ownInk()!.strokes;
+    expect(stroke!.points.length / 2).toBe(200);
+    expect(stroke!.open).toBe(false);
+  });
+
+  it("answers the end of an app stroke that a wipe already took", () => {
+    const { draw, last, live } = setup();
+    const gen = live();
+    last().receive({ t: "ink", gen, g: 4, m: { t: "down", x: 0.1, y: 0.1 } });
+    draw.wipe();
+    last().receive({ t: "ink", gen, g: 4, m: { t: "line", x: 0.2, y: 0.2 } });
+    last().receive({ t: "ink", gen, g: 4, m: { t: "up" } });
+    expect(draw.ownInk()!.strokes).toEqual([]);
+    expect(last().sent.at(-1)).toEqual({ t: "inkEnd", gen, g: 4 });
+  });
+
   it("follows the app's pen, and asks for it only once placed and synced", () => {
     const { glass, last } = setup();
     glass.update(screen(STREAM), me);
