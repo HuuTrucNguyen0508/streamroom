@@ -631,4 +631,46 @@ describe("Glass", () => {
     expect(socket.sent.filter((m) => m.t === "share")).toHaveLength(1);
     expect((glass as unknown as { sync: { bytes?: number } }).sync.bytes).toBe(0);
   });
+
+  it("finalizes the returned gesture and does not store it if the socket disconnects while accepting a Glass down", () => {
+    const { glass, draw, last, live } = setup();
+    const gen = live();
+    const socket = last();
+    const origSend = socket.send.bind(socket);
+    socket.send = (data: string) => {
+      const msg = JSON.parse(data) as { t: string; m?: { t?: string } };
+      if (msg.t === "mark" && msg.m?.t === "down") throw new DOMException("OperationError");
+      origSend(data);
+    };
+    socket.receive({ t: "ink", gen, g: 39, m: { t: "down", x: 0.3, y: 0.4 } });
+    expect(glass.state.k).toBe("missing");
+    expect(socket.closed).toBe(true);
+    expect(draw.ownInk()!.strokes).toHaveLength(1);
+    expect(draw.ownInk()!.strokes[0]!.open).toBe(false);
+    expect((glass as unknown as { stroke: unknown }).stroke).toBeNull();
+  });
+
+  it("resets pen on unplaced status and accepts pen updates while synced across a monitor unplug/replug cycle", () => {
+    const { glass, last, live } = setup();
+    const gen = live();
+    const socket = last();
+    socket.receive({ t: "pen", gen, on: true });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-2", pen: true });
+
+    // Monitor unplug sends status(unplaced), then pen(false) on the same generation.
+    socket.receive({ t: "status", gen, output: null, why: "no-match", outputs: [] });
+    socket.receive({ t: "pen", gen, on: false });
+    expect(glass.state.k).toBe("unplaced");
+
+    // Monitor replug returns with pen off (Glass sends only status(DP-2)).
+    socket.receive({ t: "status", gen, output: "DP-2" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-2", pen: false });
+
+    // A pen(true) arriving while synced before placement is also preserved when status(DP-2) arrives.
+    socket.receive({ t: "status", gen, output: null, why: "no-match", outputs: [] });
+    socket.receive({ t: "pen", gen, on: true });
+    expect(glass.state.k).toBe("unplaced");
+    socket.receive({ t: "status", gen, output: "DP-2" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-2", pen: true });
+  });
 });

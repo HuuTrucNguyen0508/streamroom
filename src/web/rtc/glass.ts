@@ -290,6 +290,9 @@ export class Glass {
     if (typeof msg.m !== "object" || msg.m === null) return;
     const m = msg.m as Record<string, unknown>;
     const gen = share.gen;
+    const socket = this.socket;
+    const stillActive = () =>
+      this.ready && this.socket === socket && this.share === share && share.gen === gen && this.sync.k === "synced" && this.sync.gen === gen;
     switch (m.t) {
       case "down":
       case "line": {
@@ -301,6 +304,10 @@ export class Glass {
           return;
         }
         const result = draw.penDown(share.me, x, y, msg.g);
+        if (!stillActive()) {
+          if (result.ok) draw.penUp(result.gesture);
+          return;
+        }
         this.stroke = { g: msg.g, gesture: result.ok ? result.gesture : null };
         if (!result.ok) this.out({ t: "inkRejected", gen, g: msg.g });
         return;
@@ -311,7 +318,8 @@ export class Glass {
           if (this.stroke.gesture) draw.penUp(this.stroke.gesture);
           this.stroke = null;
         }
-        return this.out({ t: "inkEnd", gen, g: msg.g });
+        if (stillActive()) this.out({ t: "inkEnd", gen, g: msg.g });
+        return;
       case "undo":
         return draw.undo(share.me);
       case "clear":
@@ -372,6 +380,7 @@ export class Glass {
         if (typeof msg.output === "string") {
           if (synced) this.set({ k: "drawing", output: msg.output, pen: this.pen });
         } else {
+          this.pen = false;
           this.set({
             k: "unplaced",
             why: msg.why === "ambiguous" ? "ambiguous" : "no-match",
@@ -380,9 +389,9 @@ export class Glass {
           });
         }
       } else if (msg.t === "pen" && typeof msg.on === "boolean") {
-        if (!synced || this.current.k !== "drawing") return;
+        if (!synced) return;
         this.pen = msg.on;
-        this.set({ ...this.current, pen: msg.on });
+        if (this.current.k === "drawing") this.set({ ...this.current, pen: msg.on });
       } else if (msg.t === "ink") this.fromApp(msg);
     };
     socket.onclose = (ev) => {
