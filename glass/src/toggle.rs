@@ -97,11 +97,11 @@ fn check_runtime_dir_for_uid(dir: &Path, expected_uid: u32) -> io::Result<()> {
         ));
     }
     let mode = meta.permissions().mode() & 0o7777;
-    if mode & 0o022 != 0 {
+    if mode & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "runtime directory {} has insecure permissions ({mode:04o}); must not be group- or world-writable",
+                "runtime directory {} has insecure permissions ({mode:04o}); must be private to its owner (0700)",
                 dir.display()
             ),
         ));
@@ -176,43 +176,22 @@ fn handle_connection(stream: UnixStream, expected_uid: u32, on_toggle: &impl Fn(
 }
 
 fn current_uid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
     // SAFETY: `geteuid` takes no arguments, has no preconditions, and cannot fail.
-    unsafe { geteuid() }
+    unsafe { libc::geteuid() }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    #[repr(C)]
-    struct Ucred {
-        pid: i32,
-        uid: u32,
-        gid: u32,
-    }
-
-    const SOL_SOCKET: std::ffi::c_int = 1;
-    const SO_PEERCRED: std::ffi::c_int = 17;
-
-    unsafe extern "C" {
-        fn getsockopt(
-            sockfd: std::ffi::c_int,
-            level: std::ffi::c_int,
-            optname: std::ffi::c_int,
-            optval: *mut std::ffi::c_void,
-            optlen: *mut u32,
-        ) -> std::ffi::c_int;
-    }
-
-    let mut cred = Ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
-    let mut len = std::mem::size_of::<Ucred>() as u32;
-    // SAFETY: `cred` is properly aligned and `len` is its exact byte size; `getsockopt` writes at most `len` bytes.
-    let rc = unsafe { getsockopt(stream.as_raw_fd(), SOL_SOCKET, SO_PEERCRED, (&raw mut cred).cast(), &raw mut len) };
+    let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a properly aligned `ucred` and `len` is its exact byte size; `getsockopt` writes at most `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &raw mut len)
+    };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    if len as usize != std::mem::size_of::<Ucred>() {
+    if len as usize != std::mem::size_of::<libc::ucred>() {
         return Err(io::Error::other("unexpected SO_PEERCRED length"));
     }
     Ok(cred.uid)
@@ -227,13 +206,10 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     target_os = "dragonfly",
 ))]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    unsafe extern "C" {
-        fn getpeereid(fd: std::ffi::c_int, euid: *mut u32, egid: *mut u32) -> std::ffi::c_int;
-    }
-    let mut euid = u32::MAX;
-    let mut egid = u32::MAX;
-    // SAFETY: `euid` and `egid` are valid writable `u32` pointers.
-    let rc = unsafe { getpeereid(stream.as_raw_fd(), &raw mut euid, &raw mut egid) };
+    let mut euid = libc::uid_t::MAX;
+    let mut egid = libc::gid_t::MAX;
+    // SAFETY: `euid` and `egid` are valid writable pointers.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut euid, &raw mut egid) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -261,7 +237,7 @@ pub fn send(path: &Path) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     stream.write_all(format!("{REQUEST}\n").as_bytes()).map_err(not_running)?;
     let mut reply = String::new();
-    BufReader::new(&stream).read_line(&mut reply).map_err(not_running)?;
+    BufReader::new(&stream).take(MAX_REQUEST_BYTES).read_line(&mut reply).map_err(not_running)?;
     if reply.trim() == "ok" { Ok(()) } else { Err("Streamroom Glass didn't answer".into()) }
 }
 
@@ -449,6 +425,12 @@ mod tests {
         let world_w = TempRuntimeDir::with_mode("world-w", 0o777);
         let p = world_w.path("streamroom-glass.sock");
         assert!(listen(&p, || {}).is_err(), "world-writable dir must be refused");
+        assert!(std::fs::symlink_metadata(&p).is_err());
+
+        // Readable by others: XDG requires 0700.
+        let readable = TempRuntimeDir::with_mode("readable", 0o755);
+        let p = readable.path("streamroom-glass.sock");
+        assert!(listen(&p, || {}).is_err(), "a runtime dir others can read must be refused");
         assert!(std::fs::symlink_metadata(&p).is_err());
 
         // Symlinked runtime directory.
