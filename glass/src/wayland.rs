@@ -35,7 +35,7 @@ use crate::protocol::Inbound;
 use crate::render::{self, Renderer, Scene};
 use crate::server::{self, Event, Outbox};
 use crate::toggle;
-use crate::toolbar::{Rect, Toolbar};
+use crate::toolbar::{Rect, Toolbar, View};
 
 /// evdev codes.
 const BTN_LEFT: u32 = 0x110;
@@ -213,6 +213,15 @@ fn frame_work(frame_pending: bool, repaint: bool, deadline: Option<f64>) -> (boo
     (!frame_pending && repaint, deadline)
 }
 
+fn cursor_icon(clicks: Clicks, bar: Option<(&Toolbar, View)>, x: f32, y: f32) -> Option<CursorIcon> {
+    match (clicks, bar) {
+        (Clicks::None, _) => None,
+        (_, Some((b, _))) if b.hit(x, y).is_some() => Some(CursorIcon::Pointer),
+        (Clicks::All, Some((b, _))) if !b.contains(x, y) => Some(CursorIcon::Crosshair),
+        _ => Some(CursorIcon::Default),
+    }
+}
+
 struct SeatDevices {
     seat: wl_seat::WlSeat,
     pointer: ThemedPointer,
@@ -246,6 +255,26 @@ fn pick_seat<T: PartialEq>(current: Option<&T>, seats: impl Iterator<Item = (T, 
 mod tests {
     use super::*;
     use crate::app::ASK_MS;
+    use crate::toolbar::{Button, Kind};
+
+    #[test]
+    fn only_enabled_toolbar_buttons_show_the_pointer_cursor() {
+        let bar = Toolbar::layout(Kind::Pen, 800.0, &|_| None);
+        let mut view = View { kind: Kind::Pen, accent: [255; 3], hover: None, pressed: None, mine: false, any: false };
+        let at = |button, view| {
+            let (_, rect) = bar.buttons.iter().find(|(b, _)| *b == button).unwrap();
+            cursor_icon(Clicks::All, Some((&bar, view)), rect.x + 1.0, rect.y + 1.0)
+        };
+        assert_eq!(at(Button::Done, view), Some(CursorIcon::Pointer));
+        assert_eq!(at(Button::Undo, view), Some(CursorIcon::Default));
+        assert_eq!(at(Button::ClearMine, view), Some(CursorIcon::Default));
+        assert_eq!(at(Button::ClearAll, view), Some(CursorIcon::Default));
+        view.mine = true;
+        view.any = true;
+        assert_eq!(at(Button::Undo, view), Some(CursorIcon::Pointer));
+        assert_eq!(at(Button::ClearAll, view), Some(CursorIcon::Pointer));
+        assert_eq!(cursor_icon(Clicks::All, Some((&bar, view)), 50.0, 100.0), Some(CursorIcon::Crosshair));
+    }
 
     #[test]
     fn toolbar_input_waits_for_its_buffer_and_teardown_does_not() {
@@ -431,11 +460,8 @@ impl Glass {
             return;
         };
         let bar = self.toolbar();
-        let want = match (overlay.applied.clicks, &bar) {
-            (Clicks::None, _) => return,
-            (_, Some(b)) if b.hit(x, y).is_some() => CursorIcon::Pointer,
-            (Clicks::All, Some(b)) if !b.contains(x, y) => CursorIcon::Crosshair,
-            _ => CursorIcon::Default,
+        let Some(want) = cursor_icon(overlay.applied.clicks, bar.as_ref().zip(self.app.toolbar()), x, y) else {
+            return;
         };
         if self.cursor != Some(want) && devices.pointer.set_cursor(&self.conn, want).is_ok() {
             self.cursor = Some(want);

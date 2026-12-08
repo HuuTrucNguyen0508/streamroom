@@ -568,6 +568,36 @@ mod tests {
     }
 
     #[test]
+    fn cached_ink_composites_interleaved_authors_in_stroke_start_order() {
+        let mut board = Board::default();
+        let mut renderer = Renderer::new(None);
+        let mut pixmap = Pixmap::new(100, 100).unwrap();
+        let paint = |r: &mut Renderer, b: &Board, p: &mut Pixmap, hidden| {
+            let marks = b.visible(0.0, None, hidden);
+            r.paint(p, &Scene { marks: &marks, provisional: None, toolbar: None }, 1.0);
+            rgba_at(p, 50, 50)
+        };
+        let red = [255, 0, 0];
+        let blue = [0, 0, 255];
+        for (author, color, g, points) in [
+            ("red", red, 1, vec![0.25, 0.5, 0.75, 0.5]),
+            ("blue", blue, 1, vec![0.5, 0.25, 0.5, 0.75]),
+            ("red", red, 2, vec![0.25, 0.25, 0.75, 0.75]),
+        ] {
+            assert!(board.apply(author, "", color, Mark::Pts { g, new: true, points }, 0.0));
+        }
+        // Adding to the older stroke after the last start must leave the newer stroke on top.
+        assert!(board.apply("blue", "", blue, Mark::Pts { g: 1, new: false, points: vec![0.75, 0.75] }, 0.0));
+        assert_eq!(paint(&mut renderer, &board, &mut pixmap, None), (255, 0, 0, 255));
+        assert_eq!(paint(&mut renderer, &board, &mut pixmap, None), (255, 0, 0, 255));
+        let hidden = board.stroke_serial("red", 2);
+        assert_eq!(paint(&mut renderer, &board, &mut pixmap, hidden), (0, 0, 255, 255));
+        assert_eq!(paint(&mut renderer, &board, &mut pixmap, None), (255, 0, 0, 255));
+        assert!(board.apply("red", "", red, Mark::Undo, 0.0));
+        assert_eq!(paint(&mut renderer, &board, &mut pixmap, None), (0, 0, 255, 255));
+    }
+
+    #[test]
     fn paints_strokes_and_pointers_where_the_fractions_say_and_ink_never_fades() {
         let mut board = Board::default();
         let c = [0xef, 0x6f, 0x5e];

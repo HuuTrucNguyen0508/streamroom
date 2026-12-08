@@ -187,6 +187,8 @@ fn close(ws: &mut WebSocket<TcpStream>, code: u16, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::time::Instant;
     use tungstenite::client::IntoClientRequest;
 
     const ORIGIN: &str = "https://streamroom.example";
@@ -236,6 +238,35 @@ mod tests {
         assert_eq!(read_text(&mut ws), "reply");
         ws.close(None).unwrap();
         assert_eq!(next(&rx), Event::Disconnected(id));
+    }
+
+    #[test]
+    fn outgoing_messages_do_not_wait_for_an_incomplete_incoming_frame() {
+        let (port, outbox, rx) = server();
+        let mut ws = connect(port, ORIGIN, &format!("127.0.0.1:{port}")).unwrap();
+        assert_eq!(read_text(&mut ws), protocol::hello());
+        let Event::Connected(id) = next(&rx) else { panic!() };
+        #[allow(irrefutable_let_patterns)] // Only TLS builds have other variants.
+        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.set_nodelay(true).unwrap();
+        }
+        let payload = br#"{"t":"stop","gen":7}"#;
+        let mut delays = Vec::new();
+        for reply in ["first", "second", "third"] {
+            // Write the start of a masked text frame, then let the server settle into its read.
+            ws.get_mut().write_all(&[0x81]).unwrap();
+            thread::sleep(Duration::from_millis(10));
+            let queued = Instant::now();
+            outbox.send(id, reply.into());
+            assert_eq!(read_text(&mut ws), reply);
+            delays.push(queued.elapsed());
+            ws.get_mut().write_all(&[0x80 | payload.len() as u8, 0, 0, 0, 0]).unwrap();
+            ws.get_mut().write_all(payload).unwrap();
+            assert_eq!(next(&rx), Event::Message(id, Inbound::Stop { generation: 7 }));
+        }
+        delays.sort_unstable();
+        assert!(delays[1] < Duration::from_millis(10), "queue-to-receive timings: {delays:?}");
     }
 
     #[test]

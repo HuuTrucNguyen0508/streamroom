@@ -522,6 +522,46 @@ mod tests {
     }
 
     #[test]
+    fn orphan_ink_operations_do_not_add_authors() {
+        let mut b = Board::default();
+        for i in 0..MAX_AUTHORS {
+            assert!(b.apply(&i.to_string(), "member", C, Mark::Move { x: 0.0, y: 0.0 }, 0.0));
+        }
+        for (i, mark) in [
+            Mark::Up { g: 1 },
+            Mark::Undo,
+            Mark::Clear,
+            Mark::Line { g: 1, x: 0.1, y: 0.2 },
+            Mark::Pts { g: 1, new: false, points: vec![0.1, 0.2] },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            b.apply(&format!("unknown{i}"), "unknown", C, mark, 0.0);
+        }
+        assert_eq!(b.visible(0.0, None, None).len(), MAX_AUTHORS);
+        assert!(b.visible(0.0, None, None).iter().all(|m| m.name == "member"));
+    }
+
+    #[test]
+    fn only_live_marks_use_the_pointer_and_ping_budget() {
+        let mut b = Board::default();
+        for i in 0..MAX_AUTHORS {
+            assert!(b.apply(&i.to_string(), "artist", C, Mark::Down { g: 1, x: 0.0, y: 0.0 }, 0.0));
+        }
+        let now = POINTER_IDLE_MS;
+        assert!(b.prune(now));
+        assert!(b.has_any_ink());
+        assert!(b.apply("new", "new", C, Mark::Move { x: 0.1, y: 0.2 }, now));
+        assert!(b.apply("new", "new", C, Mark::Ping { x: 0.3, y: 0.4 }, now));
+        let visible = b.visible(now, None, None);
+        let new = visible.iter().find(|m| m.name == "new").unwrap();
+        assert_eq!(new.pointer, Some((0.1, 0.2)));
+        assert_eq!((new.pings[0].x, new.pings[0].y), (0.3, 0.4));
+        assert_eq!(visible.iter().map(|m| m.strokes.len()).sum::<usize>(), MAX_AUTHORS);
+    }
+
+    #[test]
     fn pings_pulse_then_go_and_keep_the_picture_moving_meanwhile() {
         let mut b = Board::default();
         for i in 0..5 {

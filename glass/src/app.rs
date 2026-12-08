@@ -1240,6 +1240,28 @@ mod tests {
     }
 
     #[test]
+    fn losing_and_reconfiguring_the_same_overlay_revokes_and_restores_readiness() {
+        let mut app = ready();
+        let outs = outputs();
+        let ready = app.status(&outs, Some("DP-2")).unwrap();
+        pen_on(&mut app);
+        sent(&mut app);
+
+        app.set_overlay(false, 0.0);
+        assert_eq!(sent(&mut app), [protocol::pen(1, false)]);
+        assert_eq!(
+            app.status(&outs, None),
+            Some((ready.0, r#"{"gen":1,"output":null,"outputs":[],"t":"status","why":"configuring"}"#.into()))
+        );
+        assert_eq!(app.status(&outs, None), None);
+
+        app.set_overlay(true, 0.0);
+        assert_eq!(app.status(&outs, Some("DP-2")), Some(ready));
+        assert_eq!(app.status(&outs, Some("DP-2")), None);
+        assert_eq!(app.pen, Pen::Off);
+    }
+
+    #[test]
     fn an_unplaceable_share_says_why_with_every_monitors_size() {
         let synced = |app: &mut App, w, h| {
             app.handle(Event::Connected(1), 0.0);
