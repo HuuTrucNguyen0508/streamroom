@@ -2,10 +2,12 @@ import { useEffect, useRef } from "preact/hooks";
 import type { MemberId } from "../../shared/protocol.ts";
 import { PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type Gesture, type Scene } from "../rtc/draw.ts";
 
-/** Pointer moves go out at most this often; pen points go out as they come. */
+/** Pointer moves go out at most this often. */
 const MOVE_EVERY_MS = 33;
+/** Pen line points go out at most this often (matching Glass), keeping high-refresh mice under INK_RATE. */
+export const LINE_EVERY_MS = 8;
 /** Pen points closer than this (fraction of the picture) to the last one are skipped. */
-const MIN_STEP = 0.0015;
+export const MIN_STEP = 0.0015;
 /** A ping's ring grows to full size over this long. */
 const PING_GROW_MS = 450;
 /** A fainter echo rolls out from the ring this often, as long as it can finish before the ping is gone. */
@@ -84,10 +86,12 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !active) return;
-    /** Our stroke in progress, once the owner's side has it. */
-    let gesture: Gesture | null = null;
+    /** Our stroke in progress, paced at LINE_EVERY_MS with the last held point flushed on up. */
+    const pen = new PenPacer({
+      onLine: (g, x, y) => draw.penLine(g, x, y),
+      onUp: (g) => draw.penUp(g),
+    });
     let inside = false;
-    let last: { x: number; y: number } | null = null;
     let lastMoveAt = 0;
     let pendingMove: ReturnType<typeof setTimeout> | null = null;
 
@@ -96,12 +100,8 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       if (pendingMove) clearTimeout(pendingMove);
       pendingMove = null;
     };
-    /** A stroke always ends with "up", however the press ends, so it never hangs open for everyone. */
-    const endStroke = () => {
-      if (gesture) draw.penUp(gesture);
-      gesture = null;
-      last = null;
-    };
+    /** A stroke always ends with "up" (flushing any held final point), so it never hangs open for everyone. */
+    const endStroke = () => pen.end();
     const leave = () => {
       cancelMove();
       endStroke();
@@ -118,19 +118,16 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       endStroke();
       inside = true;
       // Refused (the ink is full) or not reachable (reconnecting): the controls say which, and nothing is drawn.
-      const pen = draw.penDown(share, p.x, p.y);
-      if (!pen.ok) return;
+      const res = draw.penDown(share, p.x, p.y);
+      if (!res.ok) return;
       canvas.setPointerCapture(ev.pointerId);
-      gesture = pen.gesture;
-      last = p;
+      pen.start(res.gesture, p.x, p.y);
     };
     const onMove = (ev: PointerEvent) => {
-      if (gesture) {
+      if (pen.active) {
         const p = locate(ev, true);
         if (!p) return;
-        if (last && Math.hypot(p.x - last.x, p.y - last.y) < MIN_STEP) return;
-        last = p;
-        draw.penLine(gesture, p.x, p.y);
+        pen.move(p.x, p.y);
         return;
       }
       const p = locate(ev, false);
@@ -150,7 +147,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       else pendingMove = setTimeout(send, wait);
     };
     const onUp = (ev: PointerEvent) => {
-      if (!gesture) return;
+      if (!pen.active) return;
       if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
       endStroke();
     };
@@ -238,6 +235,89 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
   }, [draw, share, video, active]);
 
   return <canvas ref={canvasRef} class={active ? "draw-layer is-active" : "draw-layer"} data-testid="draw-layer" aria-hidden="true" />;
+}
+
+export interface PenPacerDeps {
+  onLine(gesture: Gesture, x: number, y: number): void;
+  onUp(gesture: Gesture): void;
+  now?(): number;
+  setTimeout?(fn: () => void, ms: number): unknown;
+  clearTimeout?(id: unknown): void;
+}
+
+/** Paces pen `line` sends at LINE_EVERY_MS, skips sub-MIN_STEP jitter, and flushes the last held point on end. */
+export class PenPacer {
+  private gesture: Gesture | null = null;
+  private lastSent: { x: number; y: number } | null = null;
+  private lastAt = 0;
+  private held: { x: number; y: number } | null = null;
+  private timer: unknown = null;
+
+  constructor(private readonly deps: PenPacerDeps) {}
+
+  get active(): boolean {
+    return this.gesture !== null;
+  }
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : performance.now();
+  }
+
+  start(gesture: Gesture, x: number, y: number): void {
+    this.end();
+    this.gesture = gesture;
+    this.lastSent = { x, y };
+    this.lastAt = this.now();
+    this.held = null;
+  }
+
+  move(x: number, y: number): void {
+    if (!this.gesture) return;
+    const now = this.now();
+    const wait = LINE_EVERY_MS - (now - this.lastAt);
+    if (wait <= 0) {
+      this.clearTimer();
+      this.held = null;
+      this.emit(x, y, now);
+    } else {
+      this.held = { x, y };
+      if (this.timer === null) {
+        this.timer = (this.deps.setTimeout ?? setTimeout)(() => {
+          this.timer = null;
+          this.flush();
+        }, wait);
+      }
+    }
+  }
+
+  end(): void {
+    this.clearTimer();
+    this.flush();
+    if (this.gesture) this.deps.onUp(this.gesture);
+    this.gesture = null;
+    this.lastSent = null;
+    this.held = null;
+  }
+
+  private flush(): void {
+    if (!this.gesture || !this.held) return;
+    const { x, y } = this.held;
+    this.held = null;
+    this.emit(x, y, this.now());
+  }
+
+  private emit(x: number, y: number, now: number): void {
+    if (!this.gesture) return;
+    if (this.lastSent && Math.hypot(x - this.lastSent.x, y - this.lastSent.y) < MIN_STEP) return;
+    this.lastSent = { x, y };
+    this.lastAt = now;
+    this.deps.onLine(this.gesture, x, y);
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(this.timer as number);
+    this.timer = null;
+  }
 }
 
 /** The pointer as a fraction of the picture, or null over the letterbox bars. */

@@ -41,6 +41,8 @@ export class InkBoard {
   /** In the order their first point was taken. */
   private list: InkStroke[] = [];
   private points = 0;
+  /** Highest admitted gesture id per author on this board, so repeats cannot alias stored ink. */
+  private readonly maxG = new Map<MemberId, number>();
 
   get strokes(): readonly InkStroke[] {
     return this.list;
@@ -48,6 +50,18 @@ export class InkBoard {
 
   get empty(): boolean {
     return this.list.length === 0;
+  }
+
+  /** How many strokes and points `a` holds on this board, plus the whole board's point count. */
+  usage(a: MemberId): { strokes: number; points: number; boardPoints: number } {
+    let strokes = 0;
+    let points = 0;
+    for (const s of this.list) {
+      if (s.a !== a) continue;
+      strokes++;
+      points += s.points.length / 2;
+    }
+    return { strokes, points, boardPoints: this.points };
   }
 
   /** The author's newest stroke, open or not. */
@@ -94,16 +108,21 @@ export class InkBoard {
   }
 
   private start(a: MemberId, g: number, p: readonly number[]): InkResult {
+    if (g <= (this.maxG.get(a) ?? 0)) return "ignored";
+    const { strokes, points } = this.usage(a);
+    if (strokes >= MAX_AUTHOR_STROKES || points >= MAX_AUTHOR_POINTS || this.points >= MAX_BOARD_POINTS) return "rejected";
     const open = this.open(a);
     if (open) open.open = false;
-    let strokes = 0;
-    let points = 0;
-    for (const s of this.list) {
-      if (s.a !== a) continue;
-      strokes++;
-      points += s.points.length / 2;
+    // Cap tracked stroke-less authors so a malicious owner cannot grow maxG without bound.
+    if (!this.maxG.has(a) && this.maxG.size >= 256) {
+      for (const old of this.maxG.keys()) {
+        if (!this.has(old)) {
+          this.maxG.delete(old);
+          if (this.maxG.size < 256) break;
+        }
+      }
     }
-    if (strokes >= MAX_AUTHOR_STROKES || points >= MAX_AUTHOR_POINTS || this.points >= MAX_BOARD_POINTS) return "rejected";
+    this.maxG.set(a, g);
     const stroke: InkStroke = { a, g, points: [], open: true };
     this.list.push(stroke);
     this.add(stroke, p, points);

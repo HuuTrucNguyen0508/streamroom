@@ -758,6 +758,8 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
   }, [share.id]);
   const owner = share.id === "self" ? view.selfId : share.id;
   const ink = useInkStatus(draw, owner);
+  const incompatible = useIncompatibleDraw(draw, owner);
+  const ownerIncompatible = owner !== null && incompatible.includes(owner);
   const glassState = useGlassState(glass);
   // Refused ink says so on the picture for a moment; switching screens takes it away.
   const [inkFull, setInkFull] = useState(false);
@@ -840,7 +842,10 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
             Your ink is full here. Undo or clear to draw more.
           </p>
         )}
-        {share.id === "self" && share.stream && <GlassNote glass={glass} />}
+        <div class="stage-corner-notes">
+          {share.stream && owner && <DrawCompatNote ids={incompatible} names={names} shareKey={share.id} />}
+          {share.id === "self" && share.stream && <GlassNote glass={glass} />}
+        </div>
         <div class="stage-caption">
           <span>{share.id === "self" ? "You are sharing" : `${share.name} is sharing`}</span>
           <span class="stage-preset">{PRESETS[share.preset].label}</span>
@@ -857,7 +862,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
               <PenIcon width={16} height={16} />
             </button>
           )}
-          {share.stream && owner && drawing && !ink.ready && (
+          {share.stream && owner && drawing && !ink.ready && !ownerIncompatible && (
             <span class="pen-wait" role="status" data-testid="pen-reconnecting">Reconnecting…</span>
           )}
           {share.id === "self" && share.stream && <GlassToggle glass={glass} />}
@@ -883,8 +888,8 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
                   class="btn btn-ghost btn-sm ink-word"
                   data-testid="glass-pen"
                   aria-pressed={glassState.pen}
-                  onClick={() => glass.penOn()}
-                  title={glassState.pen ? "The pen is out on your desktop. Press Done or Esc there to put it away." : "Draw straight on your desktop"}
+                  onClick={() => glass.setPen(!glassState.pen)}
+                  title={glassState.pen ? "Put the desktop pen away (or press Done or Esc there)" : "Draw straight on your desktop"}
                 >
                   <PenIcon width={14} height={14} />
                   Pen on desktop
@@ -1238,6 +1243,43 @@ function useInkStatus(draw: Draw, share: MemberId | null): InkStatus {
     return draw.subscribe(sync);
   }, [draw, share]);
   return status;
+}
+
+/** Peers on this share running an older incompatible draw version. */
+function useIncompatibleDraw(draw: Draw, share: MemberId | null): MemberId[] {
+  const read = (): MemberId[] => (share ? draw.incompatible(share) : []);
+  const [ids, setIds] = useState<MemberId[]>(read);
+  useEffect(() => {
+    const sync = () => {
+      const next = read();
+      setIds((now) => (now.length === next.length && now.every((id, i) => id === next[i]) ? now : next));
+    };
+    sync();
+    return draw.subscribe(sync);
+  }, [draw, share]);
+  return ids;
+}
+
+/** Calm note shown when someone on the staged share is running an older Streamroom tab. */
+function DrawCompatNote({ ids, names, shareKey }: { ids: readonly MemberId[]; names: ReadonlyMap<MemberId, string>; shareKey: Share["id"] }) {
+  const key = `${shareKey}:${ids.join(",")}`;
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  if (ids.length === 0 || dismissed === key) return null;
+  const labels = ids.map((id) => names.get(id) || "Someone on this call");
+  const who =
+    labels.length === 1
+      ? `${labels[0]} is`
+      : labels.length === 2
+        ? `${labels[0]} and ${labels[1]} are`
+        : `${labels[0]}, ${labels[1]} and ${labels.length - 2} ${labels.length - 2 === 1 ? "other" : "others"} are`;
+  return (
+    <div class="draw-compat-note" role="status" data-testid="draw-compat-note">
+      <p>{who} on an older version of Streamroom. Ask them to reload to draw together.</p>
+      <button class="btn btn-ghost btn-sm" onClick={() => setDismissed(key)} aria-label="Dismiss version notice">
+        Dismiss
+      </button>
+    </div>
+  );
 }
 
 function useGlassState(glass: Glass): GlassState {

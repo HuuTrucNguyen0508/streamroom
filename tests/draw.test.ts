@@ -29,6 +29,7 @@ import {
   snapshotOps,
 } from "../src/web/rtc/ink.ts";
 import { isUndoKey } from "../src/web/ui/keys.ts";
+import { LINE_EVERY_MS, PenPacer } from "../src/web/ui/DrawLayer.tsx";
 
 const host = "hostmember1" as MemberId;
 const alice = "alicemember" as MemberId;
@@ -188,6 +189,31 @@ describe("InkBoard", () => {
     for (const { a, m } of ops) copy.apply(a, m);
     expect(copy.strokes).toEqual(b.strokes);
   });
+
+  it("leaves an open stroke untouched when a new down is rejected for budget", () => {
+    const b = new InkBoard();
+    for (let g = 1; g < MAX_AUTHOR_STROKES; g++) stroke(b, alice, g, 1);
+    expect(b.apply(alice, { t: "down", g: MAX_AUTHOR_STROKES, x: 0.2, y: 0.2 })).toBe("applied");
+    expect(b.open(alice)?.g).toBe(MAX_AUTHOR_STROKES);
+    expect(b.apply(alice, { t: "down", g: MAX_AUTHOR_STROKES + 1, x: 0.3, y: 0.3 })).toBe("rejected");
+    expect(b.open(alice)?.g).toBe(MAX_AUTHOR_STROKES);
+    expect(b.apply(alice, { t: "line", g: MAX_AUTHOR_STROKES, x: 0.4, y: 0.4 })).toBe("applied");
+    expect(b.open(alice)?.points).toEqual([0.2, 0.2, 0.4, 0.4]);
+  });
+
+  it("requires strictly increasing gesture ids per author and ignores repeats without mutating open strokes", () => {
+    const b = new InkBoard();
+    expect(b.apply(alice, { t: "down", g: 5, x: 0.1, y: 0.1 })).toBe("applied");
+    expect(b.apply(alice, { t: "down", g: 5, x: 0.2, y: 0.2 })).toBe("ignored");
+    expect(b.apply(alice, { t: "down", g: 3, x: 0.2, y: 0.2 })).toBe("ignored");
+    expect(b.open(alice)?.g).toBe(5);
+    expect(b.apply(alice, { t: "up", g: 5 })).toBe("applied");
+    expect(b.apply(alice, { t: "down", g: 5, x: 0.3, y: 0.3 })).toBe("ignored");
+    expect(b.apply(alice, { t: "undo" })).toBe("applied");
+    // Even after undo, an old gesture id cannot be reused on the same board.
+    expect(b.apply(alice, { t: "down", g: 5, x: 0.3, y: 0.3 })).toBe("ignored");
+    expect(b.apply(alice, { t: "down", g: 6, x: 0.3, y: 0.3 })).toBe("applied");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -198,6 +224,7 @@ class End implements Channel {
   bufferedAmount = 0;
   sent: string[] = [];
   failSend = false;
+  failWhen: ((msg: DrawMessage) => boolean) | null = null;
   closed = false;
   peer!: End;
   inbox: string[] = [];
@@ -205,7 +232,9 @@ class End implements Channel {
   onclose: ((ev: Event) => void) | null = null;
   onopen: ((ev: Event) => void) | null = null;
   send(data: string) {
-    if (this.readyState !== "open" || this.failSend) throw new Error("not open");
+    if (this.readyState !== "open" || this.failSend || this.failWhen?.(JSON.parse(data) as DrawMessage)) {
+      throw new DOMException("buffer full", "OperationError");
+    }
     this.sent.push(data);
     this.peer.inbox.push(data);
   }
@@ -245,7 +274,19 @@ function room(ids: MemberId[]) {
   const members = new Map<MemberId, Member>();
   for (const id of ids) {
     const m: Member = { id, draw: null as unknown as Draw, events: [], stream: null, ends: new Map(), reopened: [] };
-    m.draw = new Draw({ selfId: () => m.id, now: () => now, reopen: (who) => m.reopened.push(who), setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} });
+    m.draw = new Draw({
+      selfId: () => m.id,
+      now: () => now,
+      reopen: (who) => m.reopened.push(who),
+      setTimeout: (fn) => {
+        timers.push(fn);
+        return fn;
+      },
+      clearTimeout: (handle) => {
+        const idx = timers.indexOf(handle as () => void);
+        if (idx !== -1) timers.splice(idx, 1);
+      },
+    });
     m.draw.onEvent((e) => m.events.push(e));
     members.set(id, m);
   }
@@ -348,8 +389,12 @@ describe("Draw: the owner sequences its share's ink", () => {
 
   it("refuses ink past the budget, telling only its author", () => {
     const r = setup();
-    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) draw(r.get(alice).draw, host, [[0.5, 0.5]]);
-    r.flush();
+    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) {
+      r.tick(100);
+      draw(r.get(alice).draw, host, [[0.5, 0.5]]);
+      r.flush();
+    }
+    r.tick(100);
     const aliceEnd = r.get(alice).ends.get(host)!;
     const bobHeard = r.get(bob).events.length;
     r.get(alice).draw.penDown(host, 0.4, 0.4);
@@ -372,7 +417,11 @@ describe("Draw: the owner sequences its share's ink", () => {
 
   it("refuses the owner's own ink past its budget, with the same notice", () => {
     const r = setup();
-    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) draw(r.get(host).draw, host, [[0.5, 0.5]]);
+    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) {
+      r.tick(100);
+      draw(r.get(host).draw, host, [[0.5, 0.5]]);
+    }
+    r.tick(100);
     expect(r.get(host).draw.penDown(host, 0.1, 0.1)).toEqual({ ok: false, why: "full" });
     expect(r.get(host).events.filter((e) => e.k === "rejected")).toEqual([{ k: "rejected", share: host }]);
   });
@@ -428,6 +477,107 @@ describe("Draw: the owner sequences its share's ink", () => {
     // That "begin" made a board for Alice's share, but she advertises none, so nothing shows.
     expect(r.strokes(bob, alice)).toEqual([]);
   });
+
+  it("rate-limits down floods across channel replacement and caps reject replies while keeping undo/clear available", () => {
+    const r = setup();
+    const aliceToHost = r.get(alice).ends.get(host)!;
+    const hostToAlice = r.get(host).ends.get(alice)!;
+    const hostToBob = r.get(host).ends.get(bob)!;
+    hostToAlice.sent.length = 0;
+    hostToBob.sent.length = 0;
+    // Flood 200 down+undo pairs in 0 ms.
+    for (let g = 1; g <= 200; g++) {
+      aliceToHost.send(encodeDraw({ t: "down", s: host, v: "screen-1", g, x: 0.5, y: 0.5 }));
+      aliceToHost.send(encodeDraw({ t: "undo", s: host, v: "screen-1" }));
+    }
+    r.flush();
+    // Broadcasts to Bob are bounded (at most 20 starts + 20 undos), and reject replies to Alice are bounded too.
+    expect(hostToBob.sent.length).toBeLessThanOrEqual(40);
+    const rejects = hostToAlice.sent.map((d) => JSON.parse(d) as DrawMessage).filter((m) => m.t === "reject");
+    expect(rejects.length).toBeLessThanOrEqual(20);
+
+    // Replacing Alice's channel in the same second does NOT reset her down allowance.
+    const [, aliceToHost2] = r.connect(host, alice);
+    r.flush();
+    const bobBefore = r.get(host).ends.get(bob)!.sent.length;
+    aliceToHost2.send(encodeDraw({ t: "down", s: host, v: "screen-1", g: 201, x: 0.5, y: 0.5 }));
+    r.flush();
+    expect(r.get(host).ends.get(bob)!.sent.length).toBe(bobBefore);
+
+    // A second later, down works again; clear/undo remain unthrottled even after saturating lines.
+    r.tick(1000);
+    aliceToHost2.send(encodeDraw({ t: "down", s: host, v: "screen-1", g: 202, x: 0.2, y: 0.2 }));
+    for (let i = 0; i < INK_RATE + 50; i++) aliceToHost2.send(encodeDraw({ t: "line", s: host, v: "screen-1", g: 202, x: 0.3, y: 0.3 }));
+    aliceToHost2.send(encodeDraw({ t: "clear", s: host, v: "screen-1" }));
+    r.flush();
+    expect(r.strokes(host, host)).toEqual([]);
+  });
+
+  it("caps per-peer out.queue bytes and drops obsolete queued snapshot frames when own share changes", () => {
+    const r = room([host, bob]);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    // Draw enough to have a snapshot queued behind a full buffer.
+    for (let i = 0; i < 3; i++) {
+      r.tick(100);
+      draw(r.get(host).draw, host, Array.from({ length: 600 }, (_, j) => [j / 600, i / 3] as [number, number]));
+    }
+    const [toBob, toHost] = pair();
+    toBob.bufferedAmount = SNAPSHOT_BUFFER;
+    r.get(host).ends.set(bob, toBob);
+    r.get(bob).ends.set(host, toHost);
+    r.get(host).draw.channel(bob, toBob);
+    r.get(bob).draw.channel(host, toHost);
+    expect(toBob.sent).toEqual([]);
+
+    // Switching to screen-2 drops obsolete screen-1 snapshot frames instead of draining them first.
+    r.get(host).stream = "screen-2";
+    r.signal();
+    toBob.bufferedAmount = 0;
+    while (r.timers.length) r.timers.shift()!();
+    r.flush();
+    const sentMsgs = toBob.sent.map((d) => JSON.parse(d) as DrawMessage);
+    expect(sentMsgs.some((m) => m.t === "ink" && m.v === "screen-1")).toBe(false);
+    expect(sentMsgs.at(-1)).toEqual({ t: "begin", v: "screen-2" });
+
+    // Stalling Bob and overflowing the 1 MiB queue cap fails the channel so it will reopen and resnapshot.
+    toBob.bufferedAmount = SNAPSHOT_BUFFER;
+    for (let s = 0; s < 120 && r.get(host).draw.has(bob); s++) {
+      r.tick(1000);
+      const pen = r.get(host).draw.penDown(host, 0.1, 0.1);
+      if (!pen.ok) break;
+      for (let p = 1; p < INK_RATE; p++) r.get(host).draw.penLine(pen.gesture, (p % 100) / 100, 0.5);
+      r.get(host).draw.penUp(pen.gesture);
+      if (s % 10 === 9) r.get(host).draw.clearMine(host);
+    }
+    expect(toBob.closed).toBe(true);
+    expect(r.get(host).draw.has(bob)).toBe(false);
+    expect(r.get(host).reopened).toContain(bob);
+  });
+
+  it("ties provisional ink to a successful transport send even while our own snapshot is queued", () => {
+    const r = room([host, alice]);
+    r.get(host).stream = "screen-1";
+    r.get(alice).stream = "alice-screen";
+    r.signal();
+    const [hToA, aToH] = pair();
+    // Alice's channel to host is backed up with Alice's own snapshot.
+    aToH.bufferedAmount = SNAPSHOT_BUFFER;
+    r.get(host).ends.set(alice, hToA);
+    r.get(alice).ends.set(host, aToH);
+    r.get(host).draw.channel(alice, hToA);
+    r.get(alice).draw.channel(host, aToH);
+    r.flush();
+    // Alice draws on host's share: down must actually go onto the transport (not sit unseen behind Alice's snapshot).
+    const pen = r.get(alice).draw.penDown(host, 0.1, 0.2);
+    expect(pen.ok).toBe(true);
+    expect(aToH.sent.map((d) => (JSON.parse(d) as DrawMessage).t)).toContain("down");
+    // And if transport send throws, penDown fails and paints no provisional ink.
+    aToH.failSend = true;
+    const pen2 = r.get(alice).draw.penDown(host, 0.3, 0.4);
+    expect(pen2).toEqual({ ok: false, why: "offline" });
+    expect(r.strokes(alice, host)).toEqual([]);
+  });
 });
 
 describe("Draw: snapshots", () => {
@@ -476,7 +626,16 @@ describe("Draw: snapshots", () => {
     const r = room([host, bob]);
     r.get(host).stream = "screen-1";
     r.signal();
-    for (let i = 0; i < 3; i++) draw(r.get(host).draw, host, Array.from({ length: 600 }, (_, j) => [j / 600, i / 3] as [number, number]));
+    for (let i = 0; i < 3; i++) {
+      r.tick(1000);
+      const pen = r.get(host).draw.penDown(host, 0, i / 3);
+      if (!pen.ok) throw new Error("pen");
+      for (let j = 1; j < 600; j++) {
+        r.tick(10);
+        r.get(host).draw.penLine(pen.gesture, j / 600, i / 3);
+      }
+      r.get(host).draw.penUp(pen.gesture);
+    }
     const [toBob] = r.connect(host, bob);
     r.signal();
     const firstBurst = toBob.sent.length;
@@ -515,6 +674,62 @@ describe("Draw: snapshots", () => {
     expect(a.closed).toBe(true);
     expect(r.get(host).reopened).toEqual([bob]);
     expect(r.get(host).draw.has(bob)).toBe(false);
+  });
+
+  it("replaces the channel and resnapshots when a live wipe fails to send, so boards converge", () => {
+    const r = room([host, alice]);
+    const [toAlice, toHost] = r.connect(host, alice);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    draw(r.get(host).draw, host, [[0.1, 0.2]]);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([`${host}:0.1,0.2`]);
+
+    toAlice.failWhen = (m) => m.t === "ink" && m.m.t === "wipe";
+    r.get(host).draw.wipe();
+    // Failed wipe fails Alice's channel and requests reopen.
+    expect(toAlice.closed).toBe(true);
+    expect(r.get(host).reopened).toEqual([alice]);
+    expect(r.get(host).draw.has(alice)).toBe(false);
+    // Remote side sees the channel close, then the impolite side reopens a fresh pair.
+    toHost.onclose?.(new Event("close"));
+    expect(r.get(alice).draw.ready(host)).toBe(false);
+
+    draw(r.get(host).draw, host, [[0.3, 0.4]]);
+    r.connect(host, alice);
+    r.flush();
+    expect(r.strokes(host, host)).toEqual([`${host}:0.3,0.4`]);
+    expect(r.strokes(alice, host)).toEqual([`${host}:0.3,0.4`]);
+    expect(r.get(alice).draw.ready(host)).toBe(true);
+  });
+
+  it("recovers via channel replacement when an author's up fails to send, reconciling provisional ink", () => {
+    const r = room([host, alice]);
+    const [toAlice, toHost] = r.connect(host, alice);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    const pen = r.get(alice).draw.penDown(host, 0.1, 0.2);
+    if (!pen.ok) throw new Error("pen");
+    r.flush();
+
+    toHost.failWhen = (m) => m.t === "up";
+    r.get(alice).draw.penUp(pen.gesture);
+    // Author immediately drops the failed channel and surfaces offline/reconnecting, with no stuck provisional stroke.
+    expect(toHost.closed).toBe(true);
+    expect(r.get(alice).reopened).toEqual([host]);
+    expect(r.get(alice).draw.ready(host)).toBe(false);
+    expect(r.get(alice).draw.status(host).mine).toBe(false);
+    // Owner learns the channel closed and ends Alice's open stroke.
+    toAlice.onclose?.(new Event("close"));
+    expect(r.get(host).draw.ownInk()!.strokes[0]!.open).toBe(false);
+    // Reopening brings a fresh snapshot so both boards converge.
+    r.connect(host, alice);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual(r.strokes(host, host));
+    expect(r.get(alice).draw.ready(host)).toBe(true);
+    expect(r.get(alice).draw.status(host).mine).toBe(true);
   });
 });
 
@@ -725,6 +940,117 @@ describe("Draw: our stroke on a friend's share", () => {
     expect(r.strokes(alice, host)).toEqual([]);
     expect(a.status(host)).toEqual({ ready: false, mine: false, any: false });
   });
+
+  it("caps a viewer's provisional stroke to MAX_STROKE_POINTS and remaining author/board budget and stops sending past it", () => {
+    const r = setup();
+    const a = r.get(alice).draw;
+    const toHost = r.get(alice).ends.get(host)!;
+
+    // 1. Single stroke capped at MAX_STROKE_POINTS (4000).
+    const pen = a.penDown(host, 0, 0);
+    if (!pen.ok) throw new Error("pen");
+    const sentBefore = toHost.sent.length;
+    for (let i = 1; i <= MAX_STROKE_POINTS + 100; i++) {
+      r.tick(10);
+      a.penLine(pen.gesture, (i % 100) / 100, 0.5);
+      r.flush();
+    }
+    expect(a.scene(host, r.now()).strokes[0]!.points.length / 2).toBe(MAX_STROKE_POINTS);
+    expect(toHost.sent.length - sentBefore).toBe(MAX_STROKE_POINTS - 1);
+    a.penUp(pen.gesture);
+    r.flush();
+    expect(a.scene(host, r.now()).strokes[0]!.points.length / 2).toBe(MAX_STROKE_POINTS);
+
+    // 2. Remaining author budget (10,000 total -> 6,000 left; after another 4,000 -> 2,000 left).
+    r.tick(1000);
+    const pen2 = a.penDown(host, 0, 0.2);
+    if (!pen2.ok) throw new Error("pen2");
+    for (let i = 1; i < MAX_STROKE_POINTS; i++) {
+      r.tick(10);
+      a.penLine(pen2.gesture, (i % 100) / 100, 0.2);
+      r.flush();
+    }
+    a.penUp(pen2.gesture);
+    r.flush();
+
+    r.tick(1000);
+    const pen3 = a.penDown(host, 0, 0.4);
+    if (!pen3.ok) throw new Error("pen3");
+    const sent3 = toHost.sent.length;
+    for (let i = 1; i <= 2500; i++) {
+      r.tick(10);
+      a.penLine(pen3.gesture, (i % 100) / 100, 0.4);
+      r.flush();
+    }
+    const remAuthor = MAX_AUTHOR_POINTS - MAX_STROKE_POINTS * 2; // 2000
+    expect(a.scene(host, r.now()).strokes[2]!.points.length / 2).toBe(remAuthor);
+    expect(toHost.sent.length - sent3).toBe(remAuthor - 1);
+    a.penUp(pen3.gesture);
+    r.flush();
+    expect(a.scene(host, r.now()).strokes[2]!.points.length / 2).toBe(remAuthor);
+  });
+
+  it("caps a viewer's provisional stroke to remaining board budget across authors", () => {
+    const authors = Array.from({ length: 5 }, (_, i) => `artist${String(i).padStart(5, "0")}` as MemberId);
+    const r = room([host, alice, ...authors]);
+    r.connect(host, alice);
+    for (const a of authors) r.connect(host, a);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    // Fill 49,950 points across 5 other authors (9,990 each), leaving 50 points of board room.
+    for (const a of authors) {
+      for (let s = 0; s < 3; s++) {
+        r.tick(1000);
+        const count = s < 2 ? 3500 : 2990;
+        const pen = r.get(a).draw.penDown(host, 0, 0);
+        if (!pen.ok) throw new Error("pen");
+        for (let i = 1; i < count; i++) {
+          r.tick(10);
+          r.get(a).draw.penLine(pen.gesture, (i % 100) / 100, 0.5);
+          if (i % 100 === 0) r.flush();
+        }
+        r.get(a).draw.penUp(pen.gesture);
+        r.flush();
+      }
+    }
+    const aliceDraw = r.get(alice).draw;
+    const toHost = r.get(alice).ends.get(host)!;
+    const pen = aliceDraw.penDown(host, 0.1, 0.1);
+    if (!pen.ok) throw new Error("pen");
+    const sentBefore = toHost.sent.length;
+    for (let i = 1; i <= 100; i++) {
+      r.tick(10);
+      aliceDraw.penLine(pen.gesture, (i % 100) / 100, 0.2);
+      r.flush();
+    }
+    expect(aliceDraw.scene(host, r.now()).strokes.at(-1)!.points.length / 2).toBe(50);
+    expect(toHost.sent.length - sentBefore).toBe(49);
+    aliceDraw.penUp(pen.gesture);
+    r.flush();
+    expect(aliceDraw.scene(host, r.now()).strokes.at(-1)!.points.length / 2).toBe(50);
+  });
+
+  it("keeps several in-flight provisional gestures per share so a fast second stroke does not blink out the first", () => {
+    const r = setup();
+    const a = r.get(alice).draw;
+    // Draw two strokes before any echo returns from the owner.
+    const p1 = a.penDown(host, 0.1, 0.1);
+    if (!p1.ok) throw new Error("p1");
+    a.penLine(p1.gesture, 0.2, 0.2);
+    a.penUp(p1.gesture);
+    const p2 = a.penDown(host, 0.5, 0.5);
+    if (!p2.ok) throw new Error("p2");
+    a.penLine(p2.gesture, 0.6, 0.6);
+    // Both strokes are visible on Alice's screen before the owner echoes either one.
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2`, `${alice}:0.5,0.5,0.6,0.6`]);
+    // Flush stroke 1's echo + up and stroke 2's down + line (stroke 2 still open): both painted once.
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2`, `${alice}:0.5,0.5,0.6,0.6`]);
+    a.penUp(p2.gesture);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual(r.strokes(host, host));
+  });
 });
 
 describe("Draw: pointers and pings", () => {
@@ -840,6 +1166,128 @@ describe("Draw: pointers and pings", () => {
     const { draw: d, toHost, toBob } = setup();
     d.close();
     expect(toHost.closed && toBob.closed).toBe(true);
+  });
+
+  it("ignores pointer/ping marks for unknown share ids so fake shares cannot exhaust MAX_SHARES", () => {
+    const { draw, toHost, toBob, receive } = setup();
+    for (let i = 0; i < 20; i++) {
+      receive(toBob, { t: "move", s: `fakeshare${String(i).padStart(2, "0")}` as MemberId, x: 0.5, y: 0.5 });
+    }
+    draw.sync(alice, "screen-1", new Map([[host, null], [bob, null]]));
+    receive(toHost, { t: "move", s: alice, x: 0.2, y: 0.3 });
+    receive(toHost, { t: "ping", s: alice, x: 0.4, y: 0.5 });
+    expect(draw.scene(alice, 0).pointers).toEqual([{ author: host, x: 0.2, y: 0.3 }]);
+    expect(draw.scene(alice, 0).pings).toEqual([{ author: host, x: 0.4, y: 0.5, age: 0 }]);
+  });
+
+  it("bounds attributed ephemeral pointers independently of ink and skips pending unadvertised shares", () => {
+    const { draw, toHost, receive, tick } = setup();
+    // Pending share (not advertised yet): attributed ink creates no pointer entries.
+    receive(toHost, { t: "begin", v: "s1" });
+    for (let i = 0; i < 64; i++) {
+      const a = `history${String(i).padStart(3, "0")}` as MemberId;
+      receive(toHost, { t: "ink", v: "s1", a, m: { t: "down", g: 1, x: 0.1, y: 0.2 } });
+      receive(toHost, { t: "ink", v: "s1", a: host, m: { t: "wipe" } });
+    }
+    expect(draw.scene(host, 1).pointers).toEqual([]);
+
+    // Active share: attributed pointers are strictly bounded even without calling scene().
+    draw.sync(alice, null, new Map([[host, "s1"]]));
+    for (let i = 0; i < 64; i++) {
+      const a = `artist${String(i).padStart(4, "0")}` as MemberId;
+      receive(toHost, { t: "ink", v: "s1", a, m: { t: "down", g: 1, x: 0.1, y: 0.2 } });
+      receive(toHost, { t: "ink", v: "s1", a: host, m: { t: "wipe" } });
+    }
+    expect(draw.scene(host, 1).pointers.length).toBeLessThanOrEqual(16);
+    tick(POINTER_IDLE_MS + 1);
+    expect(draw.scene(host, POINTER_IDLE_MS + 1).pointers).toEqual([]);
+  });
+
+  it("detects an old-version peer from legacy stroke frames and clears once they leave or speak v2", () => {
+    const r = room([host, alice, bob]);
+    r.connect(host, alice);
+    r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    expect(r.get(host).draw.incompatible(host)).toEqual([]);
+    // Bob (old main tab) sends a pre-v2 stroke (no v/g) on host's share.
+    r.get(bob).ends.get(host)!.send(JSON.stringify({ t: "down", s: host, x: 0.2, y: 0.3 }));
+    r.flush();
+    expect(r.get(host).draw.incompatible(host)).toEqual([bob]);
+    // Once Bob leaves (or reloads and reconnects on v2), the incompatibility clears.
+    r.get(host).draw.linkClosed(bob);
+    expect(r.get(host).draw.incompatible(host)).toEqual([]);
+  });
+
+  it("detects an old-version share owner when an open channel sends no begin, and clears if begin arrives", () => {
+    const r = room([host, alice]);
+    // Host is an old tab: connects draw channel and advertises a stream, but never sends begin.
+    const [hToA, aToH] = pair();
+    r.get(alice).ends.set(host, aToH);
+    r.get(alice).draw.channel(host, aToH);
+    r.get(host).stream = "screen-1";
+    r.signalAt(alice);
+    expect(r.get(alice).draw.incompatible(host)).toEqual([]);
+    // After the compat wait timer fires with no begin, Alice flags host as incompatible.
+    expect(r.timers.length).toBeGreaterThan(0);
+    r.timers.shift()!();
+    expect(r.get(alice).draw.incompatible(host)).toEqual([host]);
+    // If host actually speaks v2 (late begin), the flag clears immediately.
+    hToA.send(encodeDraw({ t: "begin", v: "screen-1" }));
+    r.flush();
+    expect(r.get(alice).draw.incompatible(host)).toEqual([]);
+  });
+});
+
+describe("PenPacer", () => {
+  it("paces line sends at 8 ms, skips tiny steps, and flushes the last held point on end", () => {
+    let now = 0;
+    const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
+    const lines: [number, number][] = [];
+    const ups: number[] = [];
+    const pacer = new PenPacer({
+      now: () => now,
+      setTimeout: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimeout: (id) => {
+        (id as { cleared: boolean }).cleared = true;
+      },
+      onLine: (_g, x, y) => lines.push([x, y]),
+      onUp: (g) => ups.push(g.g),
+    });
+    const gesture = { share: host, v: "s1", g: 1 };
+    pacer.start(gesture, 0.1, 0.1);
+    // Moves inside the 8 ms window are coalesced into a single scheduled send.
+    now = 2;
+    pacer.move(0.2, 0.2);
+    now = 5;
+    pacer.move(0.3, 0.3);
+    expect(lines).toEqual([]);
+    expect(timers).toHaveLength(1);
+    expect(timers[0]!.ms).toBe(LINE_EVERY_MS - 2);
+    // Timer fires at 8 ms with the latest held point.
+    now = 8;
+    timers[0]!.fn();
+    expect(lines).toEqual([[0.3, 0.3]]);
+    // Tiny step (< MIN_STEP) is ignored even after the window.
+    now = 20;
+    pacer.move(0.3001, 0.3001);
+    expect(lines).toEqual([[0.3, 0.3]]);
+    // A real move held inside the window flushes right before penUp when ended early.
+    pacer.move(0.5, 0.5);
+    expect(lines).toEqual([[0.3, 0.3], [0.5, 0.5]]);
+    now = 23;
+    pacer.move(0.8, 0.8);
+    expect(lines).toEqual([[0.3, 0.3], [0.5, 0.5]]);
+    now = 24;
+    pacer.end();
+    expect(lines).toEqual([[0.3, 0.3], [0.5, 0.5], [0.8, 0.8]]);
+    expect(ups).toEqual([1]);
+    expect(pacer.active).toBe(false);
   });
 });
 

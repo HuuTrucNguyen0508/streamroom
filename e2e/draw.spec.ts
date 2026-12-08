@@ -145,3 +145,59 @@ test("ink on a shared screen stays until its author takes it back, and the share
     await cyCtx.close();
   }
 });
+
+test("shows a calm reload note when a peer sends legacy pre-v2 draw frames", async ({ browser, baseURL }) => {
+  const adaCtx = await browser.newContext();
+  const benCtx = await browser.newContext();
+  try {
+    // Capture Ben's real WebRTC "draw" channel so we can send one legacy main-format frame over it.
+    await benCtx.addInitScript(() => {
+      const tracked: { dc: RTCDataChannel; share: string }[] = [];
+      (window as unknown as { __drawChannels: typeof tracked }).__drawChannels = tracked;
+      const origSend = RTCDataChannel.prototype.send;
+      RTCDataChannel.prototype.send = function (data: unknown) {
+        if (this.label === "draw" && typeof data === "string") {
+          try {
+            const m = JSON.parse(data) as { s?: unknown };
+            if (typeof m.s === "string" && !tracked.some((e) => e.dc === this)) tracked.push({ dc: this, share: m.s });
+          } catch {
+            // ignore
+          }
+        }
+        return (origSend as (d: unknown) => void).call(this, data);
+      };
+    });
+
+    await adaCtx.request.post(`${baseURL}/api/host-session`, { headers: { Origin: baseURL! }, data: { passphrase } });
+    const { id } = await (await adaCtx.request.post(`${baseURL}/api/rooms`, { headers: { Origin: baseURL! } })).json();
+    const ada = await adaCtx.newPage();
+    const ben = await benCtx.newPage();
+    for (const [p, n] of [[ada, "Ada"], [ben, "Ben"]] as const) p.on("pageerror", (e) => console.log(`[${n}] pageerror: ${e.message}`));
+    await join(ada, `/r/${id}`, "Ada");
+    await join(ben, `/r/${id}`, "Ben");
+
+    await ada.getByTestId("share").click();
+    await ada.locator('[data-testid^="preset-"]').first().click();
+    await expect(ben.getByTestId("draw-toggle")).toBeVisible();
+    await expect.poll(() => ben.locator(".stage-frame video").evaluate((v: HTMLVideoElement) => v.videoWidth)).toBeGreaterThan(0);
+
+    // Hover once so Ben learns Ada's member id on the live draw channel, then send a legacy main-format stroke.
+    await penUp(ben, ada);
+    await ben.evaluate(() => {
+      const channels = (window as unknown as { __drawChannels: { dc: RTCDataChannel; share: string | null }[] }).__drawChannels;
+      const hit = channels.find((c) => c.dc.readyState === "open" && c.share);
+      if (!hit || !hit.share) throw new Error("missing open draw channel");
+      hit.dc.send(JSON.stringify({ t: "down", s: hit.share, x: 0.4, y: 0.4 }));
+    });
+
+    const note = ada.getByTestId("draw-compat-note");
+    await expect(note).toBeVisible();
+    await expect(note).toContainText("Ben is on an older version of Streamroom. Ask them to reload to draw together.");
+    await ada.screenshot({ path: "test-results/draw-compat-note.png" });
+    await note.getByRole("button", { name: "Dismiss version notice" }).click();
+    await expect(note).toHaveCount(0);
+  } finally {
+    await adaCtx.close();
+    await benCtx.close();
+  }
+});

@@ -103,7 +103,7 @@ function setup(enabled = true) {
     last().sent.length = 0;
     return gen;
   };
-  return { glass, draw, toBob, sockets, timers, stored, last, types, bobDraws, live };
+  return { glass, draw, toBob, sockets, timers, stored, last, types, bobDraws, live, tick: (ms: number) => (now += ms) };
 }
 
 const mark = (gen: number, a: MemberId, name: string, m: object) => ({ t: "mark", gen, a, name, color: colorFor(a), m });
@@ -187,17 +187,18 @@ describe("Glass", () => {
   });
 
   it("starts the snapshot over under a new generation when the queue outgrows the app", () => {
-    const { glass, last, toBob, bobDraws } = setup();
+    const { glass, last, toBob, bobDraws, tick } = setup();
     // Something to send, so the snapshot has to wait on the app.
-    bobDraws(1000, [[0.1, 0.1]]);
+    bobDraws(1, [[0.1, 0.1]]);
     glass.update(screen(STREAM), me);
     const socket = last();
     socket.readyState = 1;
     socket.bufferedAmount = GLASS_BUFFER;
     socket.receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION });
     // Bob keeps drawing (and clearing, to stay in budget) while the app can't take anything.
-    let i = 0;
+    let i = 1;
     while (socket.sent.filter((m) => m.t === "share").length === 1 && i < 100_000) {
+      tick(100);
       toBob.receive({ t: "down", s: me, v: STREAM, g: ++i, x: 0.5, y: 0.5 });
       toBob.receive({ t: "up", s: me, v: STREAM, g: i });
       if (i % 150 === 0) toBob.receive({ t: "clear", s: me, v: STREAM });
@@ -288,12 +289,14 @@ describe("Glass", () => {
   });
 
   it("tells the app when its stroke is refused, and still answers its end", () => {
-    const { draw, last, live } = setup();
+    const { draw, last, live, tick } = setup();
     const gen = live();
     for (let i = 0; i < 200; i++) {
+      tick(100);
       const pen = draw.penDown(me, 0.5, 0.5);
       if (pen.ok) draw.penUp(pen.gesture);
     }
+    tick(100);
     const notices: string[] = [];
     draw.onEvent((e) => { if (e.k === "rejected") notices.push(e.share); });
     last().sent.length = 0;
@@ -469,5 +472,128 @@ describe("Glass", () => {
   it("builds the command to start the app", () => {
     expect(glassCommand("https://streamroom.example")).toBe("streamroom-glass --origin https://streamroom.example");
     expect(glassCommand("http://localhost:5173", "DP-1")).toBe("streamroom-glass --origin http://localhost:5173 --output DP-1");
+  });
+
+  it("normalizes lone UTF-16 surrogates in display names before sending frames to Glass", () => {
+    const sockets: Socket[] = [];
+    const draw = new Draw({ selfId: () => me, now: () => 0 });
+    const toBob = new Channel();
+    draw.channel(bob, toBob);
+    draw.sync(me, STREAM, new Map([[bob, null]]));
+    const glass = new Glass({
+      draw,
+      names: () => new Map([[me, "Me"], [bob, "Bob\ud800"]]),
+      connect: (url) => { const s = new Socket(url); sockets.push(s); return s; },
+      storage: { getItem: () => "1", setItem: () => {} },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+    glass.update(screen(STREAM), me);
+    sockets[0]!.accept();
+    sockets[0]!.receive({ t: "status", gen: 1, output: "DP-2" });
+    toBob.receive({ t: "down", s: me, v: STREAM, g: 1, x: 0.1, y: 0.2 });
+    const frame = sockets[0]!.sent.at(-1)!;
+    expect(frame.name).toBe("Bob\ufffd");
+    expect(JSON.stringify(frame)).not.toMatch(/\\ud[89abcef]/i);
+  });
+
+  it("finalizes only the mapped Glass stroke on disconnect or resync, never a browser stroke", () => {
+    const { glass, draw, toBob, last, live } = setup();
+    const gen = live();
+    // Glass starts a stroke, then drops mid-stroke.
+    last().receive({ t: "ink", gen, g: 1, m: { t: "down", x: 0.1, y: 0.1 } });
+    last().receive({ t: "ink", gen, g: 1, m: { t: "line", x: 0.2, y: 0.2 } });
+    expect(draw.ownInk()!.strokes[0]!.open).toBe(true);
+    last().drop(1006);
+    expect(draw.ownInk()!.strokes[0]!.open).toBe(false);
+    expect(toBob.sent.map((d) => JSON.parse(d).m?.t).at(-1)).toBe("up");
+
+    // Reconnect: resync mid-stroke also finalizes the old Glass stroke before snapshotting.
+    glass.retry();
+    last().accept();
+    const gen2 = last().sent[0]!.gen as number;
+    last().receive({ t: "status", gen: gen2, output: "DP-2" });
+    last().receive({ t: "ink", gen: gen2, g: 2, m: { t: "down", x: 0.3, y: 0.3 } });
+    expect(draw.ownInk()!.strokes[1]!.open).toBe(true);
+    last().receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION });
+    expect(draw.ownInk()!.strokes[1]!.open).toBe(false);
+    const snapMarks = last().sent.slice(last().sent.findLastIndex((m) => m.t === "share") + 1, -1);
+    expect((snapMarks.at(-1) as { m: { t: string } }).m.t).toBe("up");
+
+    // A browser stroke in progress is untouched when Glass disconnects.
+    const gen3 = last().sent.findLast((m) => m.t === "share")!.gen as number;
+    last().receive({ t: "status", gen: gen3, output: "DP-2" });
+    const browser = draw.penDown(me, 0.7, 0.7);
+    if (!browser.ok) throw new Error("pen");
+    last().drop(1006);
+    expect(draw.ownInk()!.strokes.at(-1)!.open).toBe(true);
+  });
+
+  it("requires the current generation to be synced and placed before enabling or accepting its pen", () => {
+    const { glass, draw, last, bobDraws, timers } = setup();
+    bobDraws(1, [[0.1, 0.1]]);
+    glass.update(screen(STREAM), me);
+    const socket = last();
+    socket.readyState = 1;
+    socket.bufferedAmount = GLASS_BUFFER;
+    socket.receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION });
+    const gen = socket.sent[0]!.gen as number;
+    // Early status + ink while snapshot is still blocked must be ignored.
+    socket.receive({ t: "status", gen, output: "DP-1" });
+    expect(glass.state.k).toBe("connecting");
+    socket.receive({ t: "ink", gen, g: 1, m: { t: "down", x: 0.2, y: 0.2 } });
+    expect(draw.ownInk()!.strokes).toHaveLength(1);
+    // Once snapshot finishes and status arrives, pen is accepted and toggleable.
+    socket.bufferedAmount = 0;
+    timers.at(-1)!.fn();
+    socket.receive({ t: "status", gen, output: "DP-1" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-1", pen: false });
+    socket.receive({ t: "ink", gen, g: 1, m: { t: "down", x: 0.2, y: 0.2 } });
+    expect(draw.ownInk()!.strokes).toHaveLength(2);
+  });
+
+  it("aborts resync cleanly and never throws when sendNow hits HARD_BUFFER_LIMIT or socket.send throws", () => {
+    const { glass, draw, last } = setup();
+    const pen = draw.penDown(me, 0.1, 0.1);
+    if (pen.ok) draw.penUp(pen.gesture);
+    glass.update(screen(STREAM), me);
+    const socket = last();
+    socket.readyState = 1;
+    socket.bufferedAmount = 2 * 1024 * 1024;
+    socket.receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION });
+    expect(glass.state).toEqual({ k: "missing" });
+    expect((glass as unknown as { sync: { k: string } }).sync.k).toBe("idle");
+
+    // Throwing socket.send in sendNow is caught and transitions to missing cleanly.
+    glass.retry();
+    const s2 = last();
+    s2.readyState = 1;
+    s2.send = () => { throw new Error("socket closed"); };
+    expect(() => s2.receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION })).not.toThrow();
+    expect(glass.state).toEqual({ k: "missing" });
+    expect((glass as unknown as { sync: { k: string } }).sync.k).toBe("idle");
+  });
+
+  it("does not cache a 0x0 monitor size as permanently not-monitor", () => {
+    const { glass, sockets } = setup();
+    let w = 0;
+    let h = 0;
+    const scr = { id: STREAM, getVideoTracks: () => [{ getSettings: () => ({ displaySurface: "monitor", width: w, height: h }) }] } as unknown as MediaStream;
+    glass.update(scr, me);
+    expect(sockets).toHaveLength(0);
+    w = 2560;
+    h = 1440;
+    glass.update(scr, me);
+    expect(sockets).toHaveLength(1);
+    expect(glass.state).toEqual({ k: "connecting" });
+  });
+
+  it("toggles the desktop pen both on and off via setPen", () => {
+    const { glass, last, live } = setup();
+    const gen = live();
+    glass.setPen(true);
+    expect(last().sent.at(-1)).toEqual({ t: "pen", gen, on: true });
+    glass.setPen(false);
+    expect(last().sent.at(-1)).toEqual({ t: "pen", gen, on: false });
   });
 });

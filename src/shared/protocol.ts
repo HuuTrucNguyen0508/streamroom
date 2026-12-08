@@ -216,9 +216,14 @@ function isObject(v: unknown): v is Json {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** Replaces lone UTF-16 surrogates with U+FFFD so strings contain only Unicode scalar values. */
+export function toUnicodeScalars(s: string): string {
+  return s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (m) => (m.length === 2 ? m : "\uFFFD"));
+}
+
 export function cleanName(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const name = raw
+  const name = toUnicodeScalars(raw)
     .replace(INVISIBLE_CHARS, "")
     .replace(/[\p{Cc}]/gu, "")
     .replace(/\s+/g, " ")

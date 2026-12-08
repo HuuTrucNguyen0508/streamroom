@@ -376,7 +376,7 @@ export class Call {
     this.view = this.buildView();
     // Who shares which stream decides whose ink shows where; Glass snapshots our share's ink, so it goes second.
     this.draw.sync(this.selfId, this.state.share?.streamId ?? null, new Map([...this.remotes.values()].map((r) => [r.info.id, r.info.state.share?.streamId ?? null])));
-    this.glass.update(this.screen, this.selfId);
+    this.glass.update(this.state.share ? this.screen : null, this.selfId);
     for (const fn of this.listeners) fn(this.view);
   }
 
