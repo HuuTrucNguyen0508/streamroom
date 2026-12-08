@@ -7,7 +7,7 @@
 // Coordinates are fractions (0–1) of the shared picture, so screens and windows of any size line up.
 
 import { isMemberId, type MemberId } from "../../shared/protocol.ts";
-import { InkBoard, type InkOp, type InkStroke, isGesture, parseInkOp, round4, snapshotOps, wireOp } from "./ink.ts";
+import { InkBoard, MAX_AUTHOR_POINTS, MAX_BOARD_POINTS, MAX_STROKE_POINTS, type InkOp, type InkStroke, isGesture, parseInkOp, round4, snapshotOps, wireOp } from "./ink.ts";
 
 export const DRAW_LABEL = "draw";
 
@@ -66,6 +66,8 @@ const SNAPSHOT_RETRY_MS = 50;
 /** Rooms hold at most 10 members; pointers for more shares or authors than this are bounded. */
 const MAX_SHARES = 16;
 export const MAX_MARK_AUTHORS = 16;
+/** Keep several in-flight provisional gestures per share so quick strokes don't blink out. */
+const MAX_PROVISIONAL = 8;
 const MAX_STREAM_ID = 128;
 /** Pointer moves are dropped rather than queued behind this much unsent data. */
 const MOVE_BUFFER_LIMIT = 64 * 1024;
@@ -210,6 +212,7 @@ interface Provisional {
   v: string;
   g: number;
   points: number[];
+  limit: number;
 }
 
 interface Marks {
@@ -227,7 +230,7 @@ export class Draw {
   private own: { me: MemberId; v: string } | null = null;
   /** Our current gesture per share, from this tab's pen or Streamroom Glass. */
   private readonly gestures = new Map<MemberId, { v: string; g: number }>();
-  private readonly provisional = new Map<MemberId, Provisional>();
+  private readonly provisional = new Map<MemberId, Provisional[]>();
   private readonly marks = new Map<MemberId, Map<MemberId, Marks>>();
   /** Ink submissions and reject replies per author in the current second, on our share. Survives channel replacement. */
   private readonly rates = new Map<MemberId, Rate>();
@@ -571,11 +574,15 @@ export class Draw {
         return this.changed();
       case "reject": {
         const gesture = this.gestures.get(owner);
-        const prov = this.provisional.get(owner);
-        const ours = (gesture?.v === msg.v && gesture.g === msg.g) || (prov?.v === msg.v && prov.g === msg.g);
+        const provs = this.provisional.get(owner);
+        const provIdx = provs ? provs.findIndex((p) => p.v === msg.v && p.g === msg.g) : -1;
+        const ours = (gesture?.v === msg.v && gesture.g === msg.g) || provIdx !== -1;
         if (!ours) return;
-        if (gesture?.g === msg.g) this.gestures.delete(owner);
-        if (prov?.g === msg.g) this.provisional.delete(owner);
+        if (gesture?.v === msg.v && gesture.g === msg.g) this.gestures.delete(owner);
+        if (provs && provIdx !== -1) {
+          provs.splice(provIdx, 1);
+          if (provs.length === 0) this.provisional.delete(owner);
+        }
         // Refused because the share moved to a new stream: nothing is full, and the new stream's ink follows.
         if (this.advertised.get(owner) === msg.v) this.event({ k: "rejected", share: owner });
         return this.changed();
@@ -583,15 +590,21 @@ export class Draw {
       case "ink": {
         const slot = this.slots.get(owner);
         if (!slot || slot.v !== msg.v) return;
-        const prov = this.provisional.get(owner);
-        const drawn = (b: InkBoard) => prov !== undefined && me !== null && b.strokes.some((s) => s.a === me && s.g === prov.g);
-        const had = drawn(slot.board);
+        const provs = this.provisional.get(owner);
+        const had = provs && me !== null ? new Set(provs.filter((p) => slot.board.strokes.some((s) => s.a === me && s.g === p.g)).map((p) => p.g)) : null;
         if (slot.board.apply(msg.a, msg.m) !== "applied") return;
-        if (prov && msg.a === me && msg.m.t === "up" && msg.m.g === prov.g) this.provisional.delete(owner);
-        else if (prov && had && !drawn(slot.board)) {
-          // Undone, cleared or wiped while we were still drawing it: the rest of that gesture goes nowhere.
-          this.provisional.delete(owner);
-          if (this.gestures.get(owner)?.g === prov.g) this.gestures.delete(owner);
+        if (provs && me !== null) {
+          for (let i = provs.length - 1; i >= 0; i--) {
+            const p = provs[i]!;
+            if (msg.a === me && msg.m.t === "up" && msg.m.g === p.g) {
+              provs.splice(i, 1);
+            } else if (had?.has(p.g) && !slot.board.strokes.some((s) => s.a === me && s.g === p.g)) {
+              // Undone, cleared or wiped while we were still drawing it: the rest of that gesture goes nowhere.
+              provs.splice(i, 1);
+              if (this.gestures.get(owner)?.g === p.g) this.gestures.delete(owner);
+            }
+          }
+          if (provs.length === 0) this.provisional.delete(owner);
         }
         return this.inked(owner, msg.a, msg.m);
       }
@@ -723,9 +736,21 @@ export class Draw {
     const board = this.board(share);
     return {
       ready: this.ready(share),
-      mine: me !== null && ((board?.has(me) ?? false) || this.provisional.has(share)),
+      mine: me !== null && ((board?.has(me) ?? false) || (this.provisional.get(share)?.length ?? 0) > 0),
       any: board !== null && !board.empty,
     };
+  }
+
+  /** Remaining points our provisional stroke on `share` may hold without exceeding stroke, author, or board caps. */
+  private provisionalLimit(share: MemberId, me: MemberId, board: InkBoard): number {
+    const provs = this.provisional.get(share) ?? [];
+    let unacked = 0;
+    for (const p of provs) {
+      const committed = board.strokes.find((s) => s.a === me && s.g === p.g);
+      unacked += Math.max(0, p.points.length / 2 - (committed?.points.length ?? 0) / 2);
+    }
+    const { points: authorPoints, boardPoints } = board.usage(me);
+    return Math.max(1, Math.min(MAX_STROKE_POINTS, MAX_AUTHOR_POINTS - (authorPoints + unacked), MAX_BOARD_POINTS - (boardPoints + unacked)));
   }
 
   /** Start a stroke. Our gesture in progress on that share, from the pen or Glass, ends first. */
@@ -744,10 +769,15 @@ export class Draw {
       this.gestures.set(share, { v, g });
       return { ok: true, gesture: { share, v, g } };
     }
-    const v = this.slots.get(share)!.v;
+    const slot = this.slots.get(share)!;
+    const v = slot.v;
+    const limit = this.provisionalLimit(share, me, slot.board);
     if (!this.sendSubmit(share, { t: "down", s: share, v, g, x, y })) return { ok: false, why: "offline" };
     this.gestures.set(share, { v, g });
-    this.provisional.set(share, { v, g, points: [round4(x), round4(y)] });
+    let provs = this.provisional.get(share);
+    if (!provs) this.provisional.set(share, (provs = []));
+    provs.push({ v, g, points: [round4(x), round4(y)], limit });
+    if (provs.length > MAX_PROVISIONAL) provs.shift();
     this.changed();
     return { ok: true, gesture: { share, v, g } };
   }
@@ -759,12 +789,24 @@ export class Draw {
       this.admit(this.selfId!, { t: "line", g, x, y });
       return;
     }
-    if (!this.sendSubmit(share, { t: "line", s: share, v, g, x, y })) return;
-    const prov = this.provisional.get(share);
-    if (prov?.g === g) {
-      prov.points.push(round4(x), round4(y));
-      this.changed();
+    const prov = this.provisional.get(share)?.find((p) => p.v === v && p.g === g);
+    if (!prov) return;
+    const currentLen = prov.points.length / 2;
+    if (currentLen >= prov.limit) return;
+    const board = this.board(share);
+    const me = this.selfId;
+    if (board && me) {
+      let unacked = 0;
+      for (const p of this.provisional.get(share) ?? []) {
+        const committed = board.strokes.find((s) => s.a === me && s.g === p.g);
+        unacked += Math.max(0, p.points.length / 2 - (committed?.points.length ?? 0) / 2);
+      }
+      const { points: authorPoints, boardPoints } = board.usage(me);
+      if (authorPoints + unacked >= MAX_AUTHOR_POINTS || boardPoints + unacked >= MAX_BOARD_POINTS) return;
     }
+    if (!this.sendSubmit(share, { t: "line", s: share, v, g, x, y })) return;
+    prov.points.push(round4(x), round4(y));
+    this.changed();
   }
 
   penUp(gesture: Gesture): void {
@@ -821,14 +863,18 @@ export class Draw {
   /** What to paint on `share` at `now`. Drops pointers and pings that have gone. */
   scene(share: MemberId, now: number): Scene {
     const me = this.selfId;
-    const prov = this.provisional.get(share);
+    const slotV = this.slots.get(share)?.v;
+    const provs = (this.provisional.get(share) ?? []).filter((p) => p.v === slotV);
+    const provGs = provs.length > 0 ? new Set(provs.map((p) => p.g)) : null;
     const strokes: Scene["strokes"] = [];
     for (const s of this.board(share)?.strokes ?? []) {
-      // While our copy of the stroke is painted, the owner's echo of it isn't painted twice.
-      if (prov && s.a === me && s.g === prov.g) continue;
+      // While our copy of a stroke is painted, the owner's echo of it isn't painted twice.
+      if (provGs && s.a === me && provGs.has(s.g)) continue;
       strokes.push({ author: s.a, points: s.points });
     }
-    if (prov && me !== null && prov.v === this.slots.get(share)?.v) strokes.push({ author: me, points: prov.points });
+    if (me !== null) {
+      for (const p of provs) strokes.push({ author: me, points: p.points });
+    }
     const pointers: Scene["pointers"] = [];
     const pings: Scene["pings"] = [];
     const byAuthor = this.marks.get(share);

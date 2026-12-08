@@ -29,6 +29,7 @@ import {
   snapshotOps,
 } from "../src/web/rtc/ink.ts";
 import { isUndoKey } from "../src/web/ui/keys.ts";
+import { LINE_EVERY_MS, PenPacer } from "../src/web/ui/DrawLayer.tsx";
 
 const host = "hostmember1" as MemberId;
 const alice = "alicemember" as MemberId;
@@ -927,6 +928,117 @@ describe("Draw: our stroke on a friend's share", () => {
     expect(r.strokes(alice, host)).toEqual([]);
     expect(a.status(host)).toEqual({ ready: false, mine: false, any: false });
   });
+
+  it("caps a viewer's provisional stroke to MAX_STROKE_POINTS and remaining author/board budget and stops sending past it", () => {
+    const r = setup();
+    const a = r.get(alice).draw;
+    const toHost = r.get(alice).ends.get(host)!;
+
+    // 1. Single stroke capped at MAX_STROKE_POINTS (4000).
+    const pen = a.penDown(host, 0, 0);
+    if (!pen.ok) throw new Error("pen");
+    const sentBefore = toHost.sent.length;
+    for (let i = 1; i <= MAX_STROKE_POINTS + 100; i++) {
+      r.tick(10);
+      a.penLine(pen.gesture, (i % 100) / 100, 0.5);
+      r.flush();
+    }
+    expect(a.scene(host, r.now()).strokes[0]!.points.length / 2).toBe(MAX_STROKE_POINTS);
+    expect(toHost.sent.length - sentBefore).toBe(MAX_STROKE_POINTS - 1);
+    a.penUp(pen.gesture);
+    r.flush();
+    expect(a.scene(host, r.now()).strokes[0]!.points.length / 2).toBe(MAX_STROKE_POINTS);
+
+    // 2. Remaining author budget (10,000 total -> 6,000 left; after another 4,000 -> 2,000 left).
+    r.tick(1000);
+    const pen2 = a.penDown(host, 0, 0.2);
+    if (!pen2.ok) throw new Error("pen2");
+    for (let i = 1; i < MAX_STROKE_POINTS; i++) {
+      r.tick(10);
+      a.penLine(pen2.gesture, (i % 100) / 100, 0.2);
+      r.flush();
+    }
+    a.penUp(pen2.gesture);
+    r.flush();
+
+    r.tick(1000);
+    const pen3 = a.penDown(host, 0, 0.4);
+    if (!pen3.ok) throw new Error("pen3");
+    const sent3 = toHost.sent.length;
+    for (let i = 1; i <= 2500; i++) {
+      r.tick(10);
+      a.penLine(pen3.gesture, (i % 100) / 100, 0.4);
+      r.flush();
+    }
+    const remAuthor = MAX_AUTHOR_POINTS - MAX_STROKE_POINTS * 2; // 2000
+    expect(a.scene(host, r.now()).strokes[2]!.points.length / 2).toBe(remAuthor);
+    expect(toHost.sent.length - sent3).toBe(remAuthor - 1);
+    a.penUp(pen3.gesture);
+    r.flush();
+    expect(a.scene(host, r.now()).strokes[2]!.points.length / 2).toBe(remAuthor);
+  });
+
+  it("caps a viewer's provisional stroke to remaining board budget across authors", () => {
+    const authors = Array.from({ length: 5 }, (_, i) => `artist${String(i).padStart(5, "0")}` as MemberId);
+    const r = room([host, alice, ...authors]);
+    r.connect(host, alice);
+    for (const a of authors) r.connect(host, a);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    // Fill 49,950 points across 5 other authors (9,990 each), leaving 50 points of board room.
+    for (const a of authors) {
+      for (let s = 0; s < 3; s++) {
+        r.tick(1000);
+        const count = s < 2 ? 3500 : 2990;
+        const pen = r.get(a).draw.penDown(host, 0, 0);
+        if (!pen.ok) throw new Error("pen");
+        for (let i = 1; i < count; i++) {
+          r.tick(10);
+          r.get(a).draw.penLine(pen.gesture, (i % 100) / 100, 0.5);
+          if (i % 100 === 0) r.flush();
+        }
+        r.get(a).draw.penUp(pen.gesture);
+        r.flush();
+      }
+    }
+    const aliceDraw = r.get(alice).draw;
+    const toHost = r.get(alice).ends.get(host)!;
+    const pen = aliceDraw.penDown(host, 0.1, 0.1);
+    if (!pen.ok) throw new Error("pen");
+    const sentBefore = toHost.sent.length;
+    for (let i = 1; i <= 100; i++) {
+      r.tick(10);
+      aliceDraw.penLine(pen.gesture, (i % 100) / 100, 0.2);
+      r.flush();
+    }
+    expect(aliceDraw.scene(host, r.now()).strokes.at(-1)!.points.length / 2).toBe(50);
+    expect(toHost.sent.length - sentBefore).toBe(49);
+    aliceDraw.penUp(pen.gesture);
+    r.flush();
+    expect(aliceDraw.scene(host, r.now()).strokes.at(-1)!.points.length / 2).toBe(50);
+  });
+
+  it("keeps several in-flight provisional gestures per share so a fast second stroke does not blink out the first", () => {
+    const r = setup();
+    const a = r.get(alice).draw;
+    // Draw two strokes before any echo returns from the owner.
+    const p1 = a.penDown(host, 0.1, 0.1);
+    if (!p1.ok) throw new Error("p1");
+    a.penLine(p1.gesture, 0.2, 0.2);
+    a.penUp(p1.gesture);
+    const p2 = a.penDown(host, 0.5, 0.5);
+    if (!p2.ok) throw new Error("p2");
+    a.penLine(p2.gesture, 0.6, 0.6);
+    // Both strokes are visible on Alice's screen before the owner echoes either one.
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2`, `${alice}:0.5,0.5,0.6,0.6`]);
+    // Flush stroke 1's echo + up and stroke 2's down + line (stroke 2 still open): both painted once.
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2`, `${alice}:0.5,0.5,0.6,0.6`]);
+    a.penUp(p2.gesture);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual(r.strokes(host, host));
+  });
 });
 
 describe("Draw: pointers and pings", () => {
@@ -1077,6 +1189,57 @@ describe("Draw: pointers and pings", () => {
     expect(draw.scene(host, 1).pointers.length).toBeLessThanOrEqual(16);
     tick(POINTER_IDLE_MS + 1);
     expect(draw.scene(host, POINTER_IDLE_MS + 1).pointers).toEqual([]);
+  });
+});
+
+describe("PenPacer", () => {
+  it("paces line sends at 8 ms, skips tiny steps, and flushes the last held point on end", () => {
+    let now = 0;
+    const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
+    const lines: [number, number][] = [];
+    const ups: number[] = [];
+    const pacer = new PenPacer({
+      now: () => now,
+      setTimeout: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimeout: (id) => {
+        (id as { cleared: boolean }).cleared = true;
+      },
+      onLine: (_g, x, y) => lines.push([x, y]),
+      onUp: (g) => ups.push(g.g),
+    });
+    const gesture = { share: host, v: "s1", g: 1 };
+    pacer.start(gesture, 0.1, 0.1);
+    // Moves inside the 8 ms window are coalesced into a single scheduled send.
+    now = 2;
+    pacer.move(0.2, 0.2);
+    now = 5;
+    pacer.move(0.3, 0.3);
+    expect(lines).toEqual([]);
+    expect(timers).toHaveLength(1);
+    expect(timers[0]!.ms).toBe(LINE_EVERY_MS - 2);
+    // Timer fires at 8 ms with the latest held point.
+    now = 8;
+    timers[0]!.fn();
+    expect(lines).toEqual([[0.3, 0.3]]);
+    // Tiny step (< MIN_STEP) is ignored even after the window.
+    now = 20;
+    pacer.move(0.3001, 0.3001);
+    expect(lines).toEqual([[0.3, 0.3]]);
+    // A real move held inside the window flushes right before penUp when ended early.
+    pacer.move(0.5, 0.5);
+    expect(lines).toEqual([[0.3, 0.3], [0.5, 0.5]]);
+    now = 23;
+    pacer.move(0.8, 0.8);
+    expect(lines).toEqual([[0.3, 0.3], [0.5, 0.5]]);
+    now = 24;
+    pacer.end();
+    expect(lines).toEqual([[0.3, 0.3], [0.5, 0.5], [0.8, 0.8]]);
+    expect(ups).toEqual([1]);
+    expect(pacer.active).toBe(false);
   });
 });
 
