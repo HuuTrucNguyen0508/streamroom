@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { MemberId } from "../../shared/protocol.ts";
-import { PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type VisibleMarks } from "../rtc/draw.ts";
+import { PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type Gesture, type Scene } from "../rtc/draw.ts";
 
 /** Pointer moves go out at most this often; pen points go out as they come. */
 const MOVE_EVERY_MS = 33;
@@ -41,7 +41,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
   const onPingRef = useRef(onPing);
   onPingRef.current = onPing;
 
-  // Paint whenever the board changes, and keep painting while anything is still fading.
+  // Paint whenever the board changes, and keep painting only while a pointer or ping is still on its way out.
   useEffect(() => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
@@ -49,7 +49,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
     let frame = 0;
     const paint = () => {
       frame = 0;
-      const marks = draw.board.visible(share, performance.now());
+      const scene = draw.scene(share, performance.now());
       const dpr = window.devicePixelRatio || 1;
       const w = Math.round(canvas.clientWidth * dpr);
       const h = Math.round(canvas.clientHeight * dpr);
@@ -60,8 +60,8 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       ctx.clearRect(0, 0, w, h);
       const v = video.current;
       const rect = contentRect(w, h, v?.videoWidth ?? 0, v?.videoHeight ?? 0);
-      paintMarks(ctx, marks, (x, y) => [rect.x + x * rect.w, rect.y + y * rect.h], dpr, namesRef.current, selfRef.current);
-      if (marks.length > 0) frame = requestAnimationFrame(paint);
+      paintMarks(ctx, scene, (x, y) => [rect.x + x * rect.w, rect.y + y * rect.h], dpr, namesRef.current, selfRef.current);
+      if (scene.live) frame = requestAnimationFrame(paint);
     };
     const wake = () => {
       if (!frame) frame = requestAnimationFrame(paint);
@@ -84,7 +84,8 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !active) return;
-    let pen = false;
+    /** Our stroke in progress, once the owner's side has it. */
+    let gesture: Gesture | null = null;
     let inside = false;
     let last: { x: number; y: number } | null = null;
     let lastMoveAt = 0;
@@ -95,12 +96,17 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       if (pendingMove) clearTimeout(pendingMove);
       pendingMove = null;
     };
+    /** A stroke always ends with "up", however the press ends, so it never hangs open for everyone. */
+    const endStroke = () => {
+      if (gesture) draw.penUp(gesture);
+      gesture = null;
+      last = null;
+    };
     const leave = () => {
       cancelMove();
-      if (inside || pen) draw.send({ t: "leave", s: share });
+      endStroke();
+      if (inside) draw.send({ t: "leave", s: share });
       inside = false;
-      pen = false;
-      last = null;
     };
 
     const onDown = (ev: PointerEvent) => {
@@ -108,20 +114,23 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       const p = locate(ev, false);
       if (!p) return;
       ev.preventDefault();
-      canvas.setPointerCapture(ev.pointerId);
       cancelMove();
-      pen = true;
+      endStroke();
       inside = true;
+      // Refused (the ink is full) or not reachable (reconnecting): the controls say which, and nothing is drawn.
+      const pen = draw.penDown(share, p.x, p.y);
+      if (!pen.ok) return;
+      canvas.setPointerCapture(ev.pointerId);
+      gesture = pen.gesture;
       last = p;
-      draw.send({ t: "down", s: share, ...p });
     };
     const onMove = (ev: PointerEvent) => {
-      if (pen) {
+      if (gesture) {
         const p = locate(ev, true);
         if (!p) return;
         if (last && Math.hypot(p.x - last.x, p.y - last.y) < MIN_STEP) return;
         last = p;
-        draw.send({ t: "line", s: share, ...p });
+        draw.penLine(gesture, p.x, p.y);
         return;
       }
       const p = locate(ev, false);
@@ -141,11 +150,9 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       else pendingMove = setTimeout(send, wait);
     };
     const onUp = (ev: PointerEvent) => {
-      if (!pen) return;
-      pen = false;
-      last = null;
+      if (!gesture) return;
       if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
-      draw.send({ t: "up", s: share });
+      endStroke();
     };
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
@@ -159,14 +166,16 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
     canvas.addEventListener("pointerdown", onDown);
     canvas.addEventListener("pointermove", onMove);
     canvas.addEventListener("pointerup", onUp);
-    canvas.addEventListener("pointercancel", onUp);
+    canvas.addEventListener("pointercancel", endStroke);
+    canvas.addEventListener("lostpointercapture", endStroke);
     canvas.addEventListener("pointerleave", leave);
     window.addEventListener("keydown", onKey);
     return () => {
       canvas.removeEventListener("pointerdown", onDown);
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerup", onUp);
-      canvas.removeEventListener("pointercancel", onUp);
+      canvas.removeEventListener("pointercancel", endStroke);
+      canvas.removeEventListener("lostpointercapture", endStroke);
       canvas.removeEventListener("pointerleave", leave);
       window.removeEventListener("keydown", onKey);
       leave();
@@ -250,39 +259,34 @@ const reducedMotion = typeof matchMedia === "function" ? matchMedia("(prefers-re
  */
 export function paintMarks(
   ctx: CanvasRenderingContext2D,
-  marks: readonly VisibleMarks[],
+  scene: Scene,
   at: (x: number, y: number) => readonly [number, number],
   scale: number,
   names: ReadonlyMap<MemberId, string>,
   selfId: MemberId | null,
 ): void {
   const reduce = reducedMotion?.matches ?? false;
-  for (const m of marks) {
-    const color = colorFor(m.author);
-    const name = names.get(m.author) ?? "";
-    for (const stroke of m.strokes) paintStroke(ctx, stroke.points, stroke.alpha, color, scale, at);
-    for (const ping of m.pings) {
-      const [px, py] = at(ping.x, ping.y);
-      paintPing(ctx, px, py, ping.age, color, name, scale, reduce);
-    }
-    if (m.pointer && m.author !== selfId) {
-      const [px, py] = at(m.pointer.x, m.pointer.y);
-      paintPointer(ctx, px, py, color, name, scale);
-    }
+  for (const stroke of scene.strokes) paintStroke(ctx, stroke.points, colorFor(stroke.author), scale, at);
+  for (const ping of scene.pings) {
+    const [px, py] = at(ping.x, ping.y);
+    paintPing(ctx, px, py, ping.age, colorFor(ping.author), names.get(ping.author) ?? "", scale, reduce);
+  }
+  for (const pointer of scene.pointers) {
+    if (pointer.author === selfId) continue;
+    const [px, py] = at(pointer.x, pointer.y);
+    paintPointer(ctx, px, py, colorFor(pointer.author), names.get(pointer.author) ?? "", scale);
   }
 }
 
 function paintStroke(
   ctx: CanvasRenderingContext2D,
   points: readonly number[],
-  alpha: number,
   color: string,
   dpr: number,
   at: (x: number, y: number) => readonly [number, number],
 ): void {
   if (points.length < 2) return;
   ctx.save();
-  ctx.globalAlpha = alpha;
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   ctx.beginPath();

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
-import type { Draw } from "../rtc/draw.ts";
+import type { Draw, InkStatus } from "../rtc/draw.ts";
 import { glassCommand, type Glass, type GlassState } from "../rtc/glass.ts";
 import { canPickSpeaker, listMics, listSpeakers, replayerName } from "../rtc/media.ts";
 import { PRESETS } from "../rtc/presets.ts";
@@ -9,13 +9,13 @@ import { BoardPanel } from "./BoardPanel.tsx";
 import { ChatPanel, type Staged } from "./ChatPanel.tsx";
 import { DrawLayer, paintMarks } from "./DrawLayer.tsx";
 import { initials, useLevel } from "./hooks.ts";
+import { isUndoKey, typingIn } from "./keys.ts";
 import { downloading, latestNotice, leaveNote, strainNote } from "./notes.ts";
 import {
   CameraIcon,
   BoardIcon,
   ChatIcon,
   ChevronIcon,
-  EraserIcon,
   ExpandIcon,
   GaugeIcon,
   HeadphonesIcon,
@@ -32,6 +32,8 @@ import {
   SpeakerIcon,
   SpeakerOffIcon,
   StopScreenIcon,
+  TrashIcon,
+  UndoIcon,
   UnlockIcon,
 } from "./icons.tsx";
 import { pastedFiles } from "./preview.ts";
@@ -320,9 +322,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         setMenu(null);
         return;
       }
-      const t = e.target;
-      const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || (t instanceof HTMLElement && t.isContentEditable);
-      if (typing || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (typingIn(e.target) || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
       // A held key repeats: toggle once per press, or holding D would deafen and undeafen.
       if (e.repeat) return;
       if (e.key.toLowerCase() === "m" && view.self.hasMic) call.setMuted(!view.self.muted);
@@ -666,6 +666,9 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   );
 }
 
+/** How long the "ink is full" note stays on the picture. */
+const INK_FULL_MS = 5000;
+
 /** Phones have no M key, and in fullscreen the Unmute button is out of sight. */
 const mutedHint = (fullscreen = false) =>
   typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches
@@ -754,6 +757,33 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     setDrawing(false);
   }, [share.id]);
   const owner = share.id === "self" ? view.selfId : share.id;
+  const ink = useInkStatus(draw, owner);
+  const glassState = useGlassState(glass);
+  // Refused ink says so on the picture for a moment; switching screens takes it away.
+  const [inkFull, setInkFull] = useState(false);
+  useEffect(() => {
+    setInkFull(false);
+    if (!owner) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = draw.onEvent((e) => {
+      if (e.k !== "rejected" || e.share !== owner) return;
+      clearTimeout(timer);
+      setInkFull(true);
+      timer = setTimeout(() => setInkFull(false), INK_FULL_MS);
+    });
+    return () => { stop(); clearTimeout(timer); };
+  }, [draw, owner]);
+  // Ctrl+Z (Cmd+Z on a Mac) takes back your newest stroke on the screen in front of you.
+  useEffect(() => {
+    if (!owner) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!isUndoKey(e, typingIn(e.target))) return;
+      e.preventDefault();
+      draw.undo(owner);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [draw, owner]);
   const names = useMemo(
     () => new Map([...view.members.map((m) => [m.id, m.name] as const), ...(view.selfId ? [[view.selfId, view.name] as const] : [])]),
     [view.members, view.selfId, view.name],
@@ -783,7 +813,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, w, h);
     // Marks keep the size they have on a typical stage, whatever the picture's resolution.
-    paintMarks(ctx, draw.board.visible(owner, performance.now()), (x, y) => [x * w, y * h], Math.max(1, w / 1280), names, null);
+    paintMarks(ctx, draw.scene(owner, performance.now()), (x, y) => [x * w, y * h], Math.max(1, w / 1280), names, null);
     const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/png"));
     if (!blob) return;
     const whose = share.id === "self" ? view.name : share.name;
@@ -805,6 +835,11 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
         {share.stream && owner && (
           <DrawLayer draw={draw} share={owner} selfId={view.selfId} video={videoRef} names={names} active={drawing} onExit={stopDrawing} onPing={ping} />
         )}
+        {inkFull && (
+          <p class="stage-note is-alert ink-full" role="status" data-testid="ink-full">
+            Your ink is full here. Undo or clear to draw more.
+          </p>
+        )}
         {share.id === "self" && share.stream && <GlassNote glass={glass} />}
         <div class="stage-caption">
           <span>{share.id === "self" ? "You are sharing" : `${share.name} is sharing`}</span>
@@ -814,6 +849,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
               class="btn btn-ghost btn-sm"
               aria-pressed={drawing}
               data-testid="draw-toggle"
+              data-state={drawing && !ink.ready ? "reconnecting" : undefined}
               onClick={() => { if (!drawing) onPick(share.id); setDrawing(!drawing); }}
               aria-label={drawing ? "Stop drawing" : "Point and draw on this screen"}
               title={drawing ? "Stop drawing (Esc)" : "Point and draw. Click the screen to ping a spot."}
@@ -821,11 +857,40 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
               <PenIcon width={16} height={16} />
             </button>
           )}
+          {share.stream && owner && drawing && !ink.ready && (
+            <span class="pen-wait" role="status" data-testid="pen-reconnecting">Reconnecting…</span>
+          )}
           {share.id === "self" && share.stream && <GlassToggle glass={glass} />}
-          {drawing && owner && (
-            <button class="btn btn-ghost btn-sm" data-testid="draw-clear" onClick={() => draw.send({ t: "clear", s: owner })} aria-label="Clear your drawing" title="Clear your drawing">
-              <EraserIcon width={16} height={16} />
-            </button>
+          {share.stream && owner && (ink.mine || (share.id === "self" && (ink.any || glassState.k === "drawing"))) && (
+            <span class="ink-tools" data-testid="ink-tools">
+              {ink.mine && (
+                <>
+                  <button class="btn btn-ghost btn-sm" data-testid="draw-undo" onClick={() => draw.undo(owner)} aria-label="Undo your last stroke" title="Undo (Ctrl+Z)">
+                    <UndoIcon width={16} height={16} />
+                  </button>
+                  <button class="btn btn-ghost btn-sm" data-testid="draw-clear" onClick={() => draw.clearMine(owner)} aria-label="Clear my ink" title="Clear my ink">
+                    <TrashIcon width={16} height={16} />
+                  </button>
+                </>
+              )}
+              {share.id === "self" && ink.any && (
+                <button class="btn btn-ghost btn-sm ink-word" data-testid="draw-wipe" onClick={() => draw.wipe()} title="Clear everyone's ink on your screen">
+                  Clear all ink
+                </button>
+              )}
+              {share.id === "self" && glassState.k === "drawing" && (
+                <button
+                  class="btn btn-ghost btn-sm ink-word"
+                  data-testid="glass-pen"
+                  aria-pressed={glassState.pen}
+                  onClick={() => glass.penOn()}
+                  title={glassState.pen ? "The pen is out on your desktop. Press Done or Esc there to put it away." : "Draw straight on your desktop"}
+                >
+                  <PenIcon width={14} height={14} />
+                  Pen on desktop
+                </button>
+              )}
+            </span>
           )}
           {share.stream && owner && (
             <button class="btn btn-ghost btn-sm" data-testid="snapshot" onClick={() => void snapshot()} aria-label="Post a snapshot of this screen to the chat" title="Snapshot to chat">
@@ -1158,6 +1223,21 @@ function useRoomInfo(roomId: string): RoomInfo {
     return () => { alive = false; };
   }, [roomId]);
   return info;
+}
+
+/** Whether our ink reaches this share, and whose ink is on it. Re-renders only when that changes. */
+function useInkStatus(draw: Draw, share: MemberId | null): InkStatus {
+  const read = (): InkStatus => (share ? draw.status(share) : { ready: false, mine: false, any: false });
+  const [status, setStatus] = useState(read);
+  useEffect(() => {
+    const sync = () => {
+      const next = read();
+      setStatus((now) => (now.ready === next.ready && now.mine === next.mine && now.any === next.any ? now : next));
+    };
+    sync();
+    return draw.subscribe(sync);
+  }, [draw, share]);
+  return status;
 }
 
 function useGlassState(glass: Glass): GlassState {

@@ -2,22 +2,33 @@ import { describe, expect, it } from "vitest";
 import type { MemberId } from "../src/shared/protocol.ts";
 import {
   Draw,
-  DrawBoard,
+  INK_RATE,
+  MAX_FRAME,
+  MAX_INK_FRAME,
   MAX_PINGS,
-  MAX_STROKES,
-  MAX_STROKE_POINTS,
   PING_EVERY_MS,
   PING_MS,
   PING_RECEIVE_GAP_MS,
   POINTER_IDLE_MS,
-  STROKE_FADE_MS,
-  STROKE_HOLD_MS,
-  STROKE_STALL_MS,
+  SNAPSHOT_BUFFER,
   colorFor,
   contentRect,
   encodeDraw,
   parseDraw,
+  type Channel,
+  type DrawEvent,
+  type DrawMessage,
 } from "../src/web/rtc/draw.ts";
+import {
+  InkBoard,
+  MAX_AUTHOR_POINTS,
+  MAX_AUTHOR_STROKES,
+  MAX_BOARD_POINTS,
+  MAX_STROKE_POINTS,
+  SNAPSHOT_POINTS,
+  snapshotOps,
+} from "../src/web/rtc/ink.ts";
+import { isUndoKey } from "../src/web/ui/keys.ts";
 
 const host = "hostmember1" as MemberId;
 const alice = "alicemember" as MemberId;
@@ -27,158 +38,821 @@ describe("parseDraw", () => {
   it("round-trips every message", () => {
     for (const msg of [
       { t: "move", s: host, x: 0.25, y: 0.75 },
-      { t: "down", s: host, x: 0, y: 1 },
-      { t: "line", s: host, x: 0.5, y: 0.5 },
-      { t: "up", s: host },
       { t: "leave", s: host },
-      { t: "clear", s: host },
       { t: "ping", s: host, x: 0.4, y: 0.6 },
-    ] as const) {
+      { t: "down", s: host, v: "stream-1", g: 3, x: 0, y: 1 },
+      { t: "line", s: host, v: "stream-1", g: 3, x: 0.5, y: 0.5 },
+      { t: "up", s: host, v: "stream-1", g: 3 },
+      { t: "undo", s: host, v: "stream-1" },
+      { t: "clear", s: host, v: "stream-1" },
+      { t: "begin", v: "stream-1" },
+      { t: "end", v: "stream-1" },
+      { t: "reject", v: "stream-1", g: 9 },
+      { t: "ink", v: "stream-1", a: alice, m: { t: "down", g: 1, x: 0.1, y: 0.2 } },
+      { t: "ink", v: "stream-1", a: alice, m: { t: "wipe" } },
+      { t: "ink", v: "stream-1", a: alice, m: { t: "pts", g: 1, n: 1, p: [0.1, 0.2, 0.3, 0.4] } },
+      { t: "ink", v: "stream-1", a: alice, m: { t: "pts", g: 1, p: [0.5, 0.5] } },
+    ] as DrawMessage[]) {
       expect(parseDraw(encodeDraw(msg))).toEqual(msg);
     }
   });
 
-  it("clamps coordinates into the picture", () => {
+  it("clamps and rounds coordinates", () => {
     expect(parseDraw(JSON.stringify({ t: "move", s: host, x: -3, y: 9 }))).toEqual({ t: "move", s: host, x: 0, y: 1 });
-  });
-
-  it("rounds outgoing coordinates", () => {
     expect(encodeDraw({ t: "move", s: host, x: 0.123456789, y: 1.5 })).toBe(JSON.stringify({ t: "move", s: host, x: 0.1235, y: 1 }));
+    expect(encodeDraw({ t: "ink", v: "s", a: alice, m: { t: "pts", g: 1, n: 1, p: [0.123456, 2] } })).toContain("[0.1235,1]");
   });
 
-  it("refuses junk", () => {
+  it("refuses junk, old stroke messages and oversized frames", () => {
     expect(parseDraw("{")).toBeNull();
     expect(parseDraw(42)).toBeNull();
     expect(parseDraw(JSON.stringify(null))).toBeNull();
     expect(parseDraw(JSON.stringify({ t: "move", s: "not a member!", x: 0, y: 0 }))).toBeNull();
-    expect(parseDraw(JSON.stringify({ t: "move", s: host, x: "1", y: 0 }))).toBeNull();
-    expect(parseDraw(JSON.stringify({ t: "line", s: host, x: 0, y: null }))).toBeNull();
     expect(parseDraw(JSON.stringify({ t: "ping", s: host }))).toBeNull();
-    expect(parseDraw(JSON.stringify({ t: "erase", s: host }))).toBeNull();
-    expect(parseDraw(JSON.stringify({ t: "up", s: host, pad: "x".repeat(300) }))).toBeNull();
+    // Strokes before ink stayed had no stream or gesture.
+    expect(parseDraw(JSON.stringify({ t: "down", s: host, x: 0, y: 0 }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "down", s: host, v: "s", g: 0, x: 0, y: 0 }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "down", s: host, v: "s", g: 1.5, x: 0, y: 0 }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "undo", s: host, v: "" }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "begin", v: "x".repeat(129) }))).toBeNull();
+    // A submission can't wipe, and only the owner's broadcasts carry points.
+    expect(parseDraw(JSON.stringify({ t: "wipe", s: host, v: "s" }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "ink", v: "s", a: alice, m: { t: "pts", g: 1, p: [0.1] } }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "ink", v: "s", a: alice, m: { t: "pts", g: 1, n: 2, p: [0.1, 0.1] } }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "ink", v: "s", a: alice, m: { t: "pts", g: 1, p: Array(SNAPSHOT_POINTS * 2 + 2).fill(0.5) } }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "up", s: host, v: "s", g: 1, pad: "x".repeat(MAX_FRAME) }))).toBeNull();
+    const bigPts = JSON.stringify({ t: "ink", v: "s", a: alice, m: { t: "pts", g: 1, p: Array(SNAPSHOT_POINTS * 2).fill(0.1234) } });
+    expect(bigPts.length).toBeGreaterThan(MAX_FRAME);
+    expect(bigPts.length).toBeLessThanOrEqual(MAX_INK_FRAME);
+    expect(parseDraw(bigPts)).not.toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "ink", v: "s", a: alice, m: { t: "pts", g: 1, p: [0.1, 0.1] }, pad: "x".repeat(MAX_INK_FRAME) }))).toBeNull();
   });
 });
 
-describe("DrawBoard", () => {
-  it("keeps a finished stroke, then fades it out", () => {
-    const board = new DrawBoard();
-    board.apply(alice, { t: "down", s: host, x: 0.1, y: 0.1 }, 0);
-    board.apply(alice, { t: "line", s: host, x: 0.2, y: 0.2 }, 10);
-    board.apply(alice, { t: "up", s: host }, 20);
-    board.apply(alice, { t: "leave", s: host }, 20);
+describe("InkBoard", () => {
+  const stroke = (b: InkBoard, a: MemberId, g: number, n = 2) => {
+    b.apply(a, { t: "down", g, x: 0.1, y: 0.1 });
+    for (let i = 1; i < n; i++) b.apply(a, { t: "line", g, x: 0.2, y: 0.2 });
+    b.apply(a, { t: "up", g });
+  };
 
-    expect(board.visible(host, 20 + STROKE_HOLD_MS - 1)).toEqual([
-      { author: alice, pointer: null, strokes: [{ points: [0.1, 0.1, 0.2, 0.2], alpha: 1 }], pings: [] },
+  it("keeps strokes in the order they began, across authors", () => {
+    const b = new InkBoard();
+    b.apply(alice, { t: "down", g: 1, x: 0.1, y: 0.1 });
+    stroke(b, bob, 1);
+    b.apply(alice, { t: "line", g: 1, x: 0.3, y: 0.3 });
+    b.apply(alice, { t: "up", g: 1 });
+    expect(b.strokes.map((s) => [s.a, s.points])).toEqual([
+      [alice, [0.1, 0.1, 0.3, 0.3]],
+      [bob, [0.1, 0.1, 0.2, 0.2]],
     ]);
-    const half = board.visible(host, 20 + STROKE_HOLD_MS + STROKE_FADE_MS / 2);
-    expect(half[0]?.strokes[0]?.alpha).toBeCloseTo(0.5);
-    expect(board.visible(host, 20 + STROKE_HOLD_MS + STROKE_FADE_MS)).toEqual([]);
   });
 
-  it("pings a spot, ages the ping, then drops it", () => {
-    const board = new DrawBoard();
-    board.apply(alice, { t: "ping", s: host, x: 0.3, y: 0.7 }, 100);
-    expect(board.visible(host, 100)).toEqual([{ author: alice, pointer: null, strokes: [], pings: [{ x: 0.3, y: 0.7, age: 0 }] }]);
-    expect(board.visible(host, 100 + PING_MS - 1)[0]?.pings).toEqual([{ x: 0.3, y: 0.7, age: PING_MS - 1 }]);
-    expect(board.visible(host, 100 + PING_MS)).toEqual([]);
+  it("only starts strokes on down: points and ups for another gesture go nowhere", () => {
+    const b = new InkBoard();
+    expect(b.apply(alice, { t: "line", g: 1, x: 0.3, y: 0.3 })).toBe("ignored");
+    expect(b.apply(alice, { t: "up", g: 1 })).toBe("ignored");
+    b.apply(alice, { t: "down", g: 2, x: 0, y: 0 });
+    expect(b.apply(alice, { t: "line", g: 1, x: 0.3, y: 0.3 })).toBe("ignored");
+    expect(b.apply(bob, { t: "line", g: 2, x: 0.3, y: 0.3 })).toBe("ignored");
+    expect(b.strokes).toHaveLength(1);
+    // A new down ends the author's stroke in progress.
+    b.apply(alice, { t: "down", g: 3, x: 0.5, y: 0.5 });
+    expect(b.strokes.map((s) => s.open)).toEqual([false, true]);
   });
 
-  it("keeps a few pings per author, newest last", () => {
-    const board = new DrawBoard();
-    for (let i = 0; i < MAX_PINGS + 2; i++) board.apply(alice, { t: "ping", s: host, x: i / 10, y: 0 }, i);
-    board.apply(bob, { t: "ping", s: host, x: 0.9, y: 0.9 }, 0);
-    const [a, b] = board.visible(host, 10);
-    expect(a?.pings.map((p) => p.x)).toEqual([0.2, 0.3, 0.4]);
-    expect(b?.pings).toHaveLength(1);
+  it("undoes the newest stroke, clears one author, and wipes everyone", () => {
+    const b = new InkBoard();
+    stroke(b, alice, 1);
+    stroke(b, bob, 1);
+    stroke(b, alice, 2);
+    expect(b.apply(alice, { t: "undo" })).toBe("applied");
+    expect(b.strokes.map((s) => `${s.a}:${s.g}`)).toEqual([`${alice}:1`, `${bob}:1`]);
+    expect(b.apply(alice, { t: "clear" })).toBe("applied");
+    expect(b.strokes.map((s) => s.a)).toEqual([bob]);
+    expect(b.apply(alice, { t: "clear" })).toBe("ignored");
+    expect(b.apply(alice, { t: "undo" })).toBe("ignored");
+    expect(b.apply(alice, { t: "wipe" })).toBe("applied");
+    expect(b.empty).toBe(true);
   });
 
-  it("leaves a ping alone when the author clears their strokes, and forgets it when they leave", () => {
-    const board = new DrawBoard();
-    board.apply(alice, { t: "ping", s: host, x: 0.5, y: 0.5 }, 0);
-    board.apply(alice, { t: "clear", s: host }, 0);
-    expect(board.visible(host, 0)[0]?.pings).toHaveLength(1);
-    board.forget(alice);
-    expect(board.visible(host, 0)).toEqual([]);
+  it("holds an author to their stroke and point budget, and gives it back on undo", () => {
+    const b = new InkBoard();
+    for (let g = 1; g <= MAX_AUTHOR_STROKES; g++) stroke(b, alice, g, 1);
+    expect(b.apply(alice, { t: "down", g: 999, x: 0, y: 0 })).toBe("rejected");
+    // Someone else still has room.
+    expect(b.apply(bob, { t: "down", g: 1, x: 0, y: 0 })).toBe("applied");
+    b.apply(alice, { t: "undo" });
+    expect(b.apply(alice, { t: "down", g: 1000, x: 0, y: 0 })).toBe("applied");
+
+    const long = new InkBoard();
+    long.apply(alice, { t: "down", g: 1, x: 0, y: 0 });
+    for (let i = 0; i < MAX_STROKE_POINTS + 10; i++) long.apply(alice, { t: "line", g: 1, x: 0.5, y: 0.5 });
+    expect(long.strokes[0]!.points).toHaveLength(MAX_STROKE_POINTS * 2);
+
+    const many = new InkBoard();
+    let g = 1;
+    for (; many.strokes.reduce((n, s) => n + s.points.length / 2, 0) < MAX_AUTHOR_POINTS; g++) stroke(many, alice, g, MAX_STROKE_POINTS);
+    expect(many.strokes.reduce((n, s) => n + s.points.length / 2, 0)).toBe(MAX_AUTHOR_POINTS);
+    expect(many.apply(alice, { t: "down", g, x: 0, y: 0 })).toBe("rejected");
+    many.apply(alice, { t: "clear" });
+    expect(many.apply(alice, { t: "down", g: g + 1, x: 0, y: 0 })).toBe("applied");
   });
 
-  it("keeps an open stroke until it stalls", () => {
-    const board = new DrawBoard();
-    board.apply(alice, { t: "down", s: host, x: 0.1, y: 0.1 }, 0);
-    expect(board.visible(host, STROKE_STALL_MS - 1)[0]?.strokes[0]?.alpha).toBe(1);
-    expect(board.visible(host, STROKE_STALL_MS + STROKE_HOLD_MS + STROKE_FADE_MS)).toEqual([]);
+  it("caps the whole board, departed authors included, and frees room on erase", () => {
+    const b = new InkBoard();
+    const authors = Array.from({ length: 6 }, (_, i) => `author${String(i).padStart(5, "0")}` as MemberId);
+    for (const a of authors.slice(0, 5)) for (let g = 1; g <= 3; g++) stroke(b, a, g, 3500);
+    const total = () => b.strokes.reduce((n, s) => n + s.points.length / 2, 0);
+    expect(total()).toBe(MAX_BOARD_POINTS);
+    const late = authors[5]!;
+    expect(b.apply(late, { t: "down", g: 1, x: 0, y: 0 })).toBe("rejected");
+    b.apply(authors[0]!, { t: "undo" });
+    expect(b.apply(late, { t: "down", g: 1, x: 0, y: 0 })).toBe("applied");
   });
 
-  it("starts a stroke from a line whose down went missing", () => {
-    const board = new DrawBoard();
-    board.apply(alice, { t: "line", s: host, x: 0.3, y: 0.3 }, 0);
-    board.apply(alice, { t: "line", s: host, x: 0.4, y: 0.4 }, 1);
-    expect(board.visible(host, 2)[0]?.strokes).toEqual([{ points: [0.3, 0.3, 0.4, 0.4], alpha: 1 }]);
-  });
-
-  it("hides a pointer that stopped moving", () => {
-    const board = new DrawBoard();
-    board.apply(alice, { t: "move", s: host, x: 0.5, y: 0.5 }, 0);
-    expect(board.visible(host, POINTER_IDLE_MS - 1)[0]?.pointer).toEqual({ x: 0.5, y: 0.5 });
-    expect(board.visible(host, POINTER_IDLE_MS)).toEqual([]);
-  });
-
-  it("keeps marks apart by share and by author", () => {
-    const board = new DrawBoard();
-    board.apply(alice, { t: "down", s: host, x: 0.1, y: 0.1 }, 0);
-    board.apply(bob, { t: "down", s: host, x: 0.9, y: 0.9 }, 0);
-    board.apply(bob, { t: "down", s: alice, x: 0.5, y: 0.5 }, 0);
-    board.apply(alice, { t: "clear", s: host }, 1);
-
-    const onHost = board.visible(host, 2);
-    expect(onHost.map((m) => [m.author, m.strokes.length])).toEqual([
-      [alice, 0],
-      [bob, 1],
-    ]);
-    expect(board.visible(alice, 2).map((m) => m.author)).toEqual([bob]);
-
-    board.forget(bob);
-    expect(board.visible(alice, 3)).toEqual([]);
-    expect(board.visible(host, 3).map((m) => m.author)).toEqual([alice]);
-  });
-
-  it("caps strokes and points", () => {
-    const board = new DrawBoard();
-    for (let i = 0; i < MAX_STROKES + 5; i++) board.apply(alice, { t: "down", s: host, x: 0, y: 0 }, i);
-    expect(board.visible(host, 100)[0]?.strokes).toHaveLength(MAX_STROKES);
-
-    const long = new DrawBoard();
-    long.apply(alice, { t: "down", s: host, x: 0, y: 0 }, 0);
-    for (let i = 0; i < MAX_STROKE_POINTS + 10; i++) long.apply(alice, { t: "line", s: host, x: 0.5, y: 0.5 }, 1);
-    expect(long.visible(host, 2)[0]?.strokes[0]?.points).toHaveLength(MAX_STROKE_POINTS * 2);
-  });
-
-  it("ignores shares past a sane number", () => {
-    const board = new DrawBoard();
-    const shares = Array.from({ length: 40 }, (_, i) => `share${String(i).padStart(6, "0")}` as MemberId);
-    for (const s of shares) board.apply(alice, { t: "move", s, x: 0, y: 0 }, 0);
-    expect(shares.filter((s) => board.visible(s, 1).length > 0)).toHaveLength(16);
-  });
-
-  it("frees a share's slot when its member leaves, so drawing keeps working all evening", () => {
-    const board = new DrawBoard();
-    // Sixteen people share in turn; Alice scribbles on each, and each leaves before the share is shown again.
-    for (let i = 0; i < 16; i++) {
-      const sharer = `sharer${String(i).padStart(5, "0")}` as MemberId;
-      board.apply(alice, { t: "down", s: sharer, x: 0.5, y: 0.5 }, i);
-      board.apply(alice, { t: "up", s: sharer }, i);
-      board.forget(sharer);
+  it("rebuilds itself from its snapshot, open stroke included, in small enough frames", () => {
+    const b = new InkBoard();
+    stroke(b, alice, 1, 600);
+    stroke(b, bob, 4, 3);
+    b.apply(alice, { t: "down", g: 2, x: 0.9, y: 0.9 });
+    b.apply(alice, { t: "line", g: 2, x: 0.8, y: 0.8 });
+    const ops = snapshotOps(b.strokes, (_a, m) => JSON.stringify(m).length <= 1500);
+    for (const { m } of ops) {
+      if (m.t === "pts") expect(m.p.length / 2).toBeLessThanOrEqual(SNAPSHOT_POINTS);
+      expect(JSON.stringify(m).length).toBeLessThanOrEqual(1500);
     }
-    board.apply(alice, { t: "down", s: host, x: 0.5, y: 0.5 }, 100);
-    expect(board.visible(host, 100)).toHaveLength(1);
+    // The open stroke has no "up".
+    expect(ops.at(-1)).toEqual({ a: alice, m: { t: "pts", g: 2, n: 1, p: [0.9, 0.9, 0.8, 0.8] } });
+    const copy = new InkBoard();
+    for (const { a, m } of ops) copy.apply(a, m);
+    expect(copy.strokes).toEqual(b.strokes);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A room of Draws joined by fake data channels. Messages wait in flight until `flush`.
+
+class End implements Channel {
+  readyState: RTCDataChannelState = "open";
+  bufferedAmount = 0;
+  sent: string[] = [];
+  failSend = false;
+  closed = false;
+  peer!: End;
+  inbox: string[] = [];
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onclose: ((ev: Event) => void) | null = null;
+  onopen: ((ev: Event) => void) | null = null;
+  send(data: string) {
+    if (this.readyState !== "open" || this.failSend) throw new Error("not open");
+    this.sent.push(data);
+    this.peer.inbox.push(data);
+  }
+  close() {
+    this.closed = true;
+    this.readyState = "closed";
+  }
+  deliver(): boolean {
+    const data = this.inbox.shift();
+    if (data === undefined) return false;
+    this.onmessage?.({ data } as MessageEvent);
+    return true;
+  }
+}
+
+function pair(): [End, End] {
+  const a = new End();
+  const b = new End();
+  a.peer = b;
+  b.peer = a;
+  return [a, b];
+}
+
+interface Member {
+  id: MemberId;
+  draw: Draw;
+  events: DrawEvent[];
+  /** The stream this member shares, or null. */
+  stream: string | null;
+  ends: Map<MemberId, End>;
+  reopened: MemberId[];
+}
+
+function room(ids: MemberId[]) {
+  let now = 0;
+  const timers: (() => void)[] = [];
+  const members = new Map<MemberId, Member>();
+  for (const id of ids) {
+    const m: Member = { id, draw: null as unknown as Draw, events: [], stream: null, ends: new Map(), reopened: [] };
+    m.draw = new Draw({ selfId: () => m.id, now: () => now, reopen: (who) => m.reopened.push(who), setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} });
+    m.draw.onEvent((e) => m.events.push(e));
+    members.set(id, m);
+  }
+  const get = (id: MemberId) => members.get(id)!;
+  /** Everyone learns from signaling who shares which stream. */
+  const signal = () => {
+    for (const m of members.values()) {
+      const advertised = new Map([...members.values()].filter((o) => o !== m).map((o) => [o.id, o.stream] as const));
+      m.draw.sync(m.id, m.stream, advertised);
+    }
+  };
+  /** Signaling for one member only, as it would arrive there. */
+  const signalAt = (at: MemberId) => {
+    const m = get(at);
+    m.draw.sync(m.id, m.stream, new Map([...members.values()].filter((o) => o !== m).map((o) => [o.id, o.stream] as const)));
+  };
+  const connect = (a: MemberId, b: MemberId, state: RTCDataChannelState = "open") => {
+    const [ea, eb] = pair();
+    ea.readyState = eb.readyState = state;
+    get(a).ends.set(b, ea);
+    get(b).ends.set(a, eb);
+    get(a).draw.channel(b, ea);
+    get(b).draw.channel(a, eb);
+    return [ea, eb] as const;
+  };
+  const flush = () => {
+    for (let busy = true; busy; ) {
+      busy = false;
+      for (const m of members.values()) for (const end of m.ends.values()) while (end.deliver()) busy = true;
+    }
+  };
+  const strokes = (at: MemberId, share: MemberId) => get(at).draw.scene(share, now).strokes.map((s) => `${s.author}:${s.points.join(",")}`);
+  return { get, signal, signalAt, connect, flush, strokes, timers, tick: (ms: number) => (now += ms), now: () => now };
+}
+
+/** Draw a whole stroke through the pen API. */
+function draw(d: Draw, share: MemberId, pts: [number, number][]) {
+  const pen = d.penDown(share, ...pts[0]!);
+  if (!pen.ok) return pen;
+  for (const p of pts.slice(1)) d.penLine(pen.gesture, ...p);
+  d.penUp(pen.gesture);
+  return pen;
+}
+
+describe("Draw: the owner sequences its share's ink", () => {
+  const setup = () => {
+    const r = room([host, alice, bob]);
+    r.connect(host, alice);
+    r.connect(host, bob);
+    r.connect(alice, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    return r;
+  };
+
+  it("lands two authors and the owner's wipe in the owner's order on every board", () => {
+    const r = setup();
+    draw(r.get(alice).draw, host, [[0.1, 0.1], [0.2, 0.2]]);
+    draw(r.get(bob).draw, host, [[0.5, 0.5], [0.6, 0.6]]);
+    // The owner wipes before either friend's stroke reaches it: both arrive after, and both stay.
+    r.get(host).draw.wipe();
+    r.flush();
+    const expected = [`${alice}:0.1,0.1,0.2,0.2`, `${bob}:0.5,0.5,0.6,0.6`];
+    for (const at of [host, alice, bob]) expect(r.strokes(at, host)).toEqual(expected);
+    r.get(host).draw.wipe();
+    r.flush();
+    for (const at of [host, alice, bob]) expect(r.strokes(at, host)).toEqual([]);
   });
 
-  it("drops a share's slot once its last author leaves", () => {
-    const board = new DrawBoard();
-    const shares = Array.from({ length: 16 }, (_, i) => `share${String(i).padStart(6, "0")}` as MemberId);
-    for (const s of shares) board.apply(bob, { t: "move", s, x: 0, y: 0 }, 0);
-    board.forget(bob);
-    board.apply(alice, { t: "move", s: host, x: 0, y: 0 }, 0);
-    expect(board.visible(host, 1)).toHaveLength(1);
+  it("keeps everyone's copy identical when undo, clear and strokes race", () => {
+    const r = setup();
+    draw(r.get(alice).draw, host, [[0.1, 0.1], [0.11, 0.11]]);
+    draw(r.get(alice).draw, host, [[0.2, 0.2]]);
+    r.flush();
+    draw(r.get(bob).draw, host, [[0.3, 0.3]]);
+    r.get(alice).draw.undo(host);
+    draw(r.get(host).draw, host, [[0.9, 0.9]]);
+    r.get(bob).draw.clearMine(host);
+    r.flush();
+    const owner = r.strokes(host, host);
+    expect(owner).toEqual([`${alice}:0.1,0.1,0.11,0.11`, `${host}:0.9,0.9`]);
+    expect(r.strokes(alice, host)).toEqual(owner);
+    expect(r.strokes(bob, host)).toEqual(owner);
+  });
+
+  it("never fades ink: strokes stay put an hour later, pointers and pings still go", () => {
+    const r = setup();
+    draw(r.get(alice).draw, host, [[0.1, 0.1], [0.2, 0.2]]);
+    r.get(alice).draw.send({ t: "ping", s: host, x: 0.5, y: 0.5 });
+    r.flush();
+    expect(r.get(bob).draw.scene(host, r.now()).pointers.map((p) => p.author)).toEqual([alice]);
+    r.tick(60 * 60 * 1000);
+    const scene = r.get(bob).draw.scene(host, r.now());
+    expect(scene.strokes).toHaveLength(1);
+    expect(scene.pointers).toEqual([]);
+    expect(scene.pings).toEqual([]);
+    expect(scene.live).toBe(false);
+  });
+
+  it("refuses ink past the budget, telling only its author", () => {
+    const r = setup();
+    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) draw(r.get(alice).draw, host, [[0.5, 0.5]]);
+    r.flush();
+    const aliceEnd = r.get(alice).ends.get(host)!;
+    const bobHeard = r.get(bob).events.length;
+    r.get(alice).draw.penDown(host, 0.4, 0.4);
+    // The owner answers Alice alone.
+    r.get(host).ends.get(alice)!.deliver();
+    expect(aliceEnd.inbox.map((d) => JSON.parse(d).t)).toEqual(["reject"]);
+    r.flush();
+    expect(r.get(alice).events.filter((e) => e.k === "rejected")).toEqual([{ k: "rejected", share: host }]);
+    expect(r.get(bob).events.length).toBe(bobHeard);
+    expect(r.get(bob).ends.get(host)!.sent).toHaveLength(0);
+    // Her refused stroke shows nowhere, her own screen included.
+    expect(r.strokes(alice, host)).toHaveLength(MAX_AUTHOR_STROKES);
+    // Undo makes room.
+    r.get(alice).draw.undo(host);
+    r.flush();
+    expect(draw(r.get(alice).draw, host, [[0.4, 0.4]]).ok).toBe(true);
+    r.flush();
+    expect(r.strokes(bob, host)).toHaveLength(MAX_AUTHOR_STROKES);
+  });
+
+  it("refuses the owner's own ink past its budget, with the same notice", () => {
+    const r = setup();
+    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) draw(r.get(host).draw, host, [[0.5, 0.5]]);
+    expect(r.get(host).draw.penDown(host, 0.1, 0.1)).toEqual({ ok: false, why: "full" });
+    expect(r.get(host).events.filter((e) => e.k === "rejected")).toEqual([{ k: "rejected", share: host }]);
+  });
+
+  it("refuses a stroke drawn on a stream the owner no longer shows", () => {
+    const r = setup();
+    const alicePen = r.get(alice).draw.penDown(host, 0.1, 0.1);
+    expect(alicePen.ok).toBe(true);
+    // The owner starts a new stream before Alice's stroke arrives.
+    r.get(host).stream = "screen-2";
+    r.signalAt(host);
+    r.flush();
+    expect(r.strokes(host, host)).toEqual([]);
+    // Alice's stale stroke came back refused, and isn't painted any more.
+    expect(r.strokes(alice, host)).toEqual([]);
+    expect(r.get(alice).events.some((e) => e.k === "rejected")).toBe(false);
+    r.signal();
+    expect(draw(r.get(alice).draw, host, [[0.3, 0.3]]).ok).toBe(true);
+    r.flush();
+    expect(r.strokes(bob, host)).toEqual([`${alice}:0.3,0.3`]);
+  });
+
+  it("drops a flood of points past the rate, but never the ends of strokes", () => {
+    const r = setup();
+    const pen = r.get(alice).draw.penDown(host, 0, 0);
+    if (!pen.ok) throw new Error("pen");
+    for (let i = 0; i < INK_RATE * 2; i++) r.get(alice).draw.penLine(pen.gesture, (i % 100) / 100, 0.5);
+    r.get(alice).draw.penUp(pen.gesture);
+    r.flush();
+    const stroke = r.get(bob).draw.scene(host, r.now()).strokes[0]!;
+    // The down and the first INK_RATE - 1 points: INK_RATE submissions in that second.
+    expect(stroke.points.length / 2).toBe(INK_RATE);
+    // The "up" went through: a new stroke starts cleanly, a second later.
+    r.tick(1000);
+    expect(draw(r.get(alice).draw, host, [[0.9, 0.9]]).ok).toBe(true);
+    r.flush();
+    expect(r.strokes(bob, host)).toHaveLength(2);
+  });
+
+  it("ignores submissions for a share that isn't the receiver's", () => {
+    const r = setup();
+    r.get(alice).ends.get(bob)!.send(encodeDraw({ t: "down", s: bob, v: "screen-1", g: 1, x: 0.5, y: 0.5 }));
+    r.flush();
+    expect(r.get(bob).draw.scene(bob, 0).strokes).toEqual([]);
+  });
+
+  it("takes persistent ink for a share only from that share's owner", () => {
+    const r = setup();
+    r.get(alice).ends.get(bob)!.send(encodeDraw({ t: "ink", v: "screen-1", a: alice, m: { t: "down", g: 1, x: 0.5, y: 0.5 } }));
+    r.get(alice).ends.get(bob)!.send(encodeDraw({ t: "begin", v: "screen-1" }));
+    r.flush();
+    expect(r.strokes(bob, host)).toEqual([]);
+    // That "begin" made a board for Alice's share, but she advertises none, so nothing shows.
+    expect(r.strokes(bob, alice)).toEqual([]);
+  });
+});
+
+describe("Draw: snapshots", () => {
+  it("brings a late joiner every stroke so far, the one being drawn included, without a ghost pointer", () => {
+    const r = room([host, alice, bob]);
+    r.connect(host, alice);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    draw(r.get(alice).draw, host, [[0.1, 0.1], [0.2, 0.2]]);
+    const open = r.get(alice).draw.penDown(host, 0.5, 0.5);
+    if (!open.ok) throw new Error("pen");
+    r.get(alice).draw.penLine(open.gesture, 0.6, 0.6);
+    r.flush();
+    // Bob's channel to the host opens now.
+    r.connect(host, bob);
+    r.connect(alice, bob);
+    r.signal();
+    r.flush();
+    expect(r.strokes(bob, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2`, `${alice}:0.5,0.5,0.6,0.6`]);
+    expect(r.get(bob).draw.scene(host, r.now()).pointers).toEqual([]);
+    // The stroke in progress carries on for him.
+    r.get(alice).draw.penLine(open.gesture, 0.7, 0.7);
+    r.get(alice).draw.penUp(open.gesture);
+    r.flush();
+    expect(r.strokes(bob, host)[1]).toBe(`${alice}:0.5,0.5,0.6,0.6,0.7,0.7`);
+    expect(r.strokes(bob, host)).toEqual(r.strokes(host, host));
+  });
+
+  it("sends the snapshot once a connecting channel opens", () => {
+    const r = room([host, bob]);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    draw(r.get(host).draw, host, [[0.4, 0.4]]);
+    const [toBob] = r.connect(host, bob, "connecting");
+    expect(toBob.sent).toEqual([]);
+    toBob.readyState = toBob.peer.readyState = "open";
+    toBob.onopen?.(new Event("open"));
+    toBob.peer.onopen?.(new Event("open"));
+    r.flush();
+    expect(toBob.sent.map((d) => JSON.parse(d).t)).toEqual(["begin", "ink", "ink"]);
+    expect(r.strokes(bob, host)).toEqual([`${host}:0.4,0.4`]);
+  });
+
+  it("paces a big snapshot behind a full buffer, keeping later ink after it", () => {
+    const r = room([host, bob]);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    for (let i = 0; i < 3; i++) draw(r.get(host).draw, host, Array.from({ length: 600 }, (_, j) => [j / 600, i / 3] as [number, number]));
+    const [toBob] = r.connect(host, bob);
+    r.signal();
+    const firstBurst = toBob.sent.length;
+    expect(firstBurst).toBeGreaterThan(3);
+    // A full buffer holds the rest back, and new ink queues behind it.
+    r.flush();
+    toBob.sent.length = 0;
+    const [toBob2] = (() => {
+      const [a, b] = pair();
+      a.bufferedAmount = SNAPSHOT_BUFFER;
+      r.get(host).ends.set(bob, a);
+      r.get(bob).ends.set(host, b);
+      r.get(host).draw.channel(bob, a);
+      r.get(bob).draw.channel(host, b);
+      return [a, b];
+    })();
+    expect(toBob2.sent).toEqual([]);
+    draw(r.get(host).draw, host, [[0.9, 0.9]]);
+    expect(toBob2.sent).toEqual([]);
+    toBob2.bufferedAmount = 0;
+    r.timers.shift()!();
+    r.flush();
+    expect(r.strokes(bob, host)).toEqual(r.strokes(host, host));
+    expect(r.strokes(bob, host).at(-1)).toBe(`${host}:0.9,0.9`);
+  });
+
+  it("starts a channel over when a snapshot frame can't be sent", () => {
+    const r = room([host, bob]);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    draw(r.get(host).draw, host, [[0.4, 0.4]]);
+    const [a, b] = pair();
+    a.failSend = true;
+    r.get(host).draw.channel(bob, a);
+    r.get(bob).draw.channel(host, b);
+    expect(a.closed).toBe(true);
+    expect(r.get(host).reopened).toEqual([bob]);
+    expect(r.get(host).draw.has(bob)).toBe(false);
+  });
+});
+
+describe("Draw: a share's ink lives as long as its stream", () => {
+  const setup = () => {
+    const r = room([host, bob]);
+    r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    draw(r.get(host).draw, host, [[0.4, 0.4]]);
+    r.flush();
+    return r;
+  };
+
+  it("holds an early begin until signaling advertises its stream", () => {
+    const r = room([host, bob]);
+    r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signalAt(host);
+    draw(r.get(host).draw, host, [[0.4, 0.4]]);
+    r.flush();
+    expect(r.strokes(bob, host)).toEqual([]);
+    expect(r.get(bob).draw.status(host).ready).toBe(false);
+    r.signalAt(bob);
+    expect(r.strokes(bob, host)).toEqual([`${host}:0.4,0.4`]);
+    expect(r.get(bob).draw.status(host)).toEqual({ ready: true, mine: false, any: true });
+  });
+
+  it("keeps a newer stream's ink when signaling retires the old one late", () => {
+    const r = setup();
+    r.get(host).stream = "screen-2";
+    r.signalAt(host);
+    draw(r.get(host).draw, host, [[0.7, 0.7]]);
+    r.flush();
+    // Bob still sees screen-1 advertised: the new board waits.
+    expect(r.strokes(bob, host)).toEqual([]);
+    r.signalAt(bob);
+    expect(r.strokes(bob, host)).toEqual([`${host}:0.7,0.7`]);
+  });
+
+  it("drops the board on the owner's end, on signaling's stop, and on the owner's link closing", () => {
+    let r = setup();
+    r.get(host).stream = null;
+    r.signalAt(host);
+    r.flush();
+    r.get(host).stream = "screen-1";
+    r.signalAt(bob); // Signaling hasn't caught up, but "end" already dropped it.
+    expect(r.strokes(bob, host)).toEqual([]);
+
+    r = setup();
+    r.get(host).stream = null;
+    r.signalAt(bob);
+    r.get(host).stream = "screen-1";
+    r.signalAt(bob);
+    expect(r.strokes(bob, host)).toEqual([]);
+
+    r = setup();
+    r.get(bob).ends.get(host)!.onclose?.(new Event("close"));
+    expect(r.strokes(bob, host)).toEqual([]);
+    expect(r.get(bob).reopened).toEqual([host]);
+    expect(r.get(bob).draw.status(host).ready).toBe(false);
+  });
+
+  it("forgets a departed member's board, but not their ink on someone else's share", () => {
+    const r = room([host, alice, bob]);
+    r.connect(host, alice);
+    r.connect(host, bob);
+    r.connect(alice, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    draw(r.get(alice).draw, host, [[0.2, 0.2]]);
+    r.flush();
+    // Alice leaves: her link to Bob closes, and signaling stops listing her.
+    r.get(bob).draw.linkClosed(alice);
+    r.get(host).draw.linkClosed(alice);
+    expect(r.strokes(bob, host)).toEqual([`${alice}:0.2,0.2`]);
+  });
+
+  it("ends a departing author's stroke where it got to", () => {
+    const r = room([host, alice, bob]);
+    r.connect(host, alice);
+    r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    const pen = r.get(alice).draw.penDown(host, 0.2, 0.2);
+    if (!pen.ok) throw new Error("pen");
+    r.get(alice).draw.penLine(pen.gesture, 0.3, 0.3);
+    r.flush();
+    r.get(host).ends.get(alice)!.onclose?.(new Event("close"));
+    r.flush();
+    const bobEnd = r.get(host).ends.get(bob)!;
+    expect(bobEnd.sent.map((d) => JSON.parse(d)).at(-1)).toEqual({ t: "ink", v: "screen-1", a: alice, m: { t: "up", g: pen.gesture.g } });
+    // Alice's next down starts a fresh stroke instead of extending the old one.
+    expect(r.strokes(bob, host)).toEqual([`${alice}:0.2,0.2,0.3,0.3`]);
+  });
+
+  it("starts our own share over when our member id changes", () => {
+    const r = setup();
+    const me = r.get(host);
+    expect(me.draw.ownInk()?.strokes).toHaveLength(1);
+    const rejoined = "rejoined001" as MemberId;
+    me.id = rejoined;
+    r.signalAt(host);
+    expect(me.draw.ownInk()).toEqual({ me: rejoined, v: "screen-1", strokes: [] });
+    expect(me.draw.scene(host, 0).strokes).toEqual([]);
+  });
+});
+
+describe("Draw: our stroke on a friend's share", () => {
+  const setup = () => {
+    const r = room([host, alice, bob]);
+    r.connect(host, alice);
+    r.connect(host, bob);
+    r.connect(alice, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    return r;
+  };
+
+  it("shows it at once, once, and hands over to the owner's copy on its up", () => {
+    const r = setup();
+    const a = r.get(alice).draw;
+    const pen = a.penDown(host, 0.1, 0.1);
+    if (!pen.ok) throw new Error("pen");
+    a.penLine(pen.gesture, 0.2, 0.2);
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2`]);
+    expect(a.status(host).mine).toBe(true);
+    // The owner's echo of the first point arrives: still painted once.
+    r.flush();
+    a.penLine(pen.gesture, 0.3, 0.3);
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2,0.3,0.3`]);
+    a.penUp(pen.gesture);
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2,0.3,0.3`]);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2,0.3,0.3`]);
+    // Points after "up" go nowhere.
+    a.penLine(pen.gesture, 0.9, 0.9);
+    r.flush();
+    expect(r.strokes(host, host)).toEqual([`${alice}:0.1,0.1,0.2,0.2,0.3,0.3`]);
+  });
+
+  it("drops the stroke when the owner wipes it mid-gesture, and ignores the rest of it", () => {
+    const r = setup();
+    const a = r.get(alice).draw;
+    const pen = a.penDown(host, 0.1, 0.1);
+    if (!pen.ok) throw new Error("pen");
+    r.flush();
+    r.get(host).draw.wipe();
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([]);
+    a.penLine(pen.gesture, 0.5, 0.5);
+    a.penUp(pen.gesture);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([]);
+    expect(r.strokes(bob, host)).toEqual([]);
+  });
+
+  it("keeps the stroke when the owner's wipe came before it", () => {
+    const r = setup();
+    draw(r.get(bob).draw, host, [[0.6, 0.6]]);
+    r.flush();
+    const a = r.get(alice).draw;
+    const pen = a.penDown(host, 0.1, 0.1);
+    if (!pen.ok) throw new Error("pen");
+    r.get(host).draw.wipe();
+    r.flush();
+    a.penUp(pen.gesture);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.1,0.1`]);
+    expect(r.strokes(bob, host)).toEqual([`${alice}:0.1,0.1`]);
+  });
+
+  it("drops it when our own undo takes it back mid-gesture", () => {
+    const r = setup();
+    const a = r.get(alice).draw;
+    draw(a, host, [[0.7, 0.7]]);
+    const pen = a.penDown(host, 0.1, 0.1);
+    if (!pen.ok) throw new Error("pen");
+    a.undo(host);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([`${alice}:0.7,0.7`]);
+    a.penLine(pen.gesture, 0.2, 0.2);
+    r.flush();
+    expect(r.strokes(host, host)).toEqual([`${alice}:0.7,0.7`]);
+  });
+
+  it("starts nothing while the owner can't be reached", () => {
+    const r = room([host, alice]);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    expect(r.get(alice).draw.penDown(host, 0.1, 0.1)).toEqual({ ok: false, why: "offline" });
+    expect(r.get(alice).draw.status(host).ready).toBe(false);
+    expect(r.strokes(alice, host)).toEqual([]);
+    r.connect(host, alice);
+    r.flush();
+    expect(r.get(alice).draw.status(host).ready).toBe(true);
+  });
+
+  it("forgets it when the owner's link closes", () => {
+    const r = setup();
+    const a = r.get(alice).draw;
+    expect(a.penDown(host, 0.1, 0.1).ok).toBe(true);
+    r.get(alice).ends.get(host)!.onclose?.(new Event("close"));
+    expect(r.strokes(alice, host)).toEqual([]);
+    expect(a.status(host)).toEqual({ ready: false, mine: false, any: false });
+  });
+});
+
+describe("Draw: pointers and pings", () => {
+  const setup = () => {
+    let now = 0;
+    const draw = new Draw({ selfId: () => alice, now: () => now });
+    const [toHost, hostSide] = pair();
+    const [toBob, bobSide] = pair();
+    draw.channel(host, toHost);
+    draw.channel(bob, toBob);
+    let changes = 0;
+    draw.subscribe(() => changes++);
+    const receive = (end: End, msg: DrawMessage | string) => end.onmessage?.({ data: typeof msg === "string" ? msg : encodeDraw(msg) } as MessageEvent);
+    return { draw, toHost, toBob, hostSide, bobSide, receive, changes: () => changes, tick: (ms: number) => (now += ms) };
+  };
+
+  it("credits pointers to the channel's member, whatever the message says, and idles them out", () => {
+    const { draw, toBob, receive, changes } = setup();
+    receive(toBob, { t: "move", s: host, x: 0.1, y: 0.2 });
+    receive(toBob, "garbage");
+    expect(changes()).toBe(1);
+    expect(draw.scene(host, 0).pointers).toEqual([{ author: bob, x: 0.1, y: 0.2 }]);
+    expect(draw.scene(host, POINTER_IDLE_MS - 1).live).toBe(true);
+    expect(draw.scene(host, POINTER_IDLE_MS).pointers).toEqual([]);
+  });
+
+  it("pings a spot, ages the ping, drops it, and keeps a few per author", () => {
+    const { draw, toBob, receive, tick } = setup();
+    receive(toBob, { t: "ping", s: host, x: 0.3, y: 0.7 });
+    expect(draw.scene(host, 0).pings).toEqual([{ author: bob, x: 0.3, y: 0.7, age: 0 }]);
+    expect(draw.scene(host, PING_MS).pings).toEqual([]);
+    for (let i = 0; i < MAX_PINGS + 2; i++) {
+      tick(PING_RECEIVE_GAP_MS);
+      receive(toBob, { t: "ping", s: host, x: i / 10, y: 0 });
+    }
+    expect(draw.scene(host, PING_MS).pings.map((p) => p.x)).toEqual([0.2, 0.3, 0.4]);
+  });
+
+  it("forgets a member's pointer and pings when their link closes", () => {
+    const { draw, toBob, receive } = setup();
+    receive(toBob, { t: "move", s: host, x: 0.1, y: 0.2 });
+    toBob.onclose?.(new Event("close"));
+    expect(draw.scene(host, 0).pointers).toEqual([]);
+    receive(toBob, { t: "move", s: host, x: 0.1, y: 0.2 });
+    expect(draw.scene(host, 0).pointers).toEqual([]);
+  });
+
+  it("drops pointer moves on a backed-up channel, and skips channels that aren't open", () => {
+    const { draw, toHost, toBob } = setup();
+    toHost.bufferedAmount = 1 << 20;
+    toBob.readyState = "connecting";
+    draw.send({ t: "move", s: host, x: 0.1, y: 0.1 });
+    draw.send({ t: "leave", s: host });
+    expect(toHost.sent.map((d) => JSON.parse(d).t)).toEqual(["leave"]);
+    expect(toBob.sent).toEqual([]);
+  });
+
+  it("takes in one ping per friend per PING_RECEIVE_GAP_MS, however fast they come", () => {
+    const { draw, toHost, toBob, receive, tick } = setup();
+    const heard: string[] = [];
+    draw.onEvent((e) => { if (e.k === "mark") heard.push(e.author); });
+    receive(toBob, { t: "ping", s: host, x: 0.1, y: 0.1 });
+    for (let i = 0; i < 50; i++) receive(toBob, { t: "ping", s: host, x: 0.2, y: 0.2 });
+    receive(toHost, { t: "ping", s: host, x: 0.3, y: 0.3 });
+    tick(PING_RECEIVE_GAP_MS);
+    receive(toBob, { t: "ping", s: host, x: 0.4, y: 0.4 });
+    expect(heard).toEqual([bob, host, bob]);
+  });
+
+  it("sends at most one of our own pings per PING_EVERY_MS, across every screen", () => {
+    const { draw, toBob, tick } = setup();
+    draw.send({ t: "ping", s: host, x: 0.1, y: 0.1 });
+    draw.send({ t: "ping", s: bob, x: 0.2, y: 0.2 });
+    tick(PING_EVERY_MS - 1);
+    draw.send({ t: "ping", s: bob, x: 0.3, y: 0.3 });
+    tick(1);
+    draw.send({ t: "ping", s: bob, x: 0.4, y: 0.4 });
+    expect(toBob.sent.map((d) => JSON.parse(d).x)).toEqual([0.1, 0.4]);
+  });
+
+  it("keeps telling the other listeners when one of them throws", () => {
+    const { draw, toBob, receive, changes } = setup();
+    const heard: string[] = [];
+    const error = console.error;
+    console.error = () => {};
+    try {
+      draw.onEvent(() => { throw new Error("broken listener"); });
+      draw.onEvent((e) => heard.push(e.k));
+      receive(toBob, { t: "move", s: host, x: 0.5, y: 0.5 });
+    } finally {
+      console.error = error;
+    }
+    expect(heard).toEqual(["mark"]);
+    expect(changes()).toBe(1);
+  });
+
+  it("lets a newer channel from the same member replace the older one", () => {
+    const { draw, toBob, receive } = setup();
+    const [extra] = pair();
+    draw.channel(bob, extra);
+    expect(toBob.closed).toBe(true);
+    receive(toBob, { t: "move", s: host, x: 0.5, y: 0.5 });
+    expect(draw.scene(host, 0).pointers).toEqual([]);
+  });
+
+  it("sends nothing before joining, and closes every channel on close", () => {
+    const draw = new Draw({ selfId: () => null, now: () => 0 });
+    const [dc] = pair();
+    draw.channel(host, dc);
+    draw.send({ t: "move", s: host, x: 0, y: 0 });
+    expect(draw.penDown(host, 0, 0)).toEqual({ ok: false, why: "offline" });
+    expect(dc.sent).toEqual([]);
+    const { draw: d, toHost, toBob } = setup();
+    d.close();
+    expect(toHost.closed && toBob.closed).toBe(true);
+  });
+});
+
+describe("isUndoKey", () => {
+  const key = (over: Partial<KeyboardEvent>) => ({ key: "z", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, isComposing: false, ...over }) as KeyboardEvent;
+  it("is Ctrl+Z or Cmd+Z, outside text fields, without Shift or Alt", () => {
+    expect(isUndoKey(key({ ctrlKey: true }), false)).toBe(true);
+    expect(isUndoKey(key({ metaKey: true, key: "Z" }), false)).toBe(true);
+    expect(isUndoKey(key({ ctrlKey: true }), true)).toBe(false);
+    expect(isUndoKey(key({ ctrlKey: true, shiftKey: true }), false)).toBe(false);
+    expect(isUndoKey(key({ ctrlKey: true, altKey: true }), false)).toBe(false);
+    expect(isUndoKey(key({ ctrlKey: true, isComposing: true }), false)).toBe(false);
+    expect(isUndoKey(key({}), false)).toBe(false);
   });
 });
 
@@ -200,158 +874,5 @@ describe("colorFor", () => {
   it("is stable for a member", () => {
     expect(colorFor(alice)).toBe(colorFor(alice));
     expect(colorFor(alice)).toMatch(/^#[0-9a-f]{6}$/);
-  });
-});
-
-class Channel {
-  readyState: RTCDataChannelState = "open";
-  bufferedAmount = 0;
-  sent: string[] = [];
-  closed = false;
-  onmessage: ((ev: MessageEvent) => void) | null = null;
-  onclose: ((ev: Event) => void) | null = null;
-  send(data: string) {
-    this.sent.push(data);
-  }
-  close() {
-    this.closed = true;
-  }
-  receive(data: unknown) {
-    this.onmessage?.({ data } as MessageEvent);
-  }
-}
-
-describe("Draw", () => {
-  const setup = () => {
-    let now = 0;
-    const draw = new Draw(() => alice, () => now);
-    const toHost = new Channel();
-    const toBob = new Channel();
-    draw.channel(host, toHost);
-    draw.channel(bob, toBob);
-    let changes = 0;
-    draw.subscribe(() => changes++);
-    return { draw, toHost, toBob, changes: () => changes, tick: (ms: number) => (now += ms) };
-  };
-
-  it("shows our own marks at once and sends them to everyone", () => {
-    const { draw, toHost, toBob, changes } = setup();
-    draw.send({ t: "down", s: host, x: 0.5, y: 0.5 });
-    expect(changes()).toBe(1);
-    expect(draw.board.visible(host, 0)).toEqual([{ author: alice, pointer: { x: 0.5, y: 0.5 }, strokes: [{ points: [0.5, 0.5], alpha: 1 }], pings: [] }]);
-    expect(toHost.sent).toEqual([encodeDraw({ t: "down", s: host, x: 0.5, y: 0.5 })]);
-    expect(toBob.sent).toEqual(toHost.sent);
-  });
-
-  it("credits incoming marks to the channel's member, whatever the message says", () => {
-    const { draw, toBob, changes } = setup();
-    toBob.receive(encodeDraw({ t: "move", s: host, x: 0.1, y: 0.2 }));
-    toBob.receive("garbage");
-    expect(changes()).toBe(1);
-    expect(draw.board.visible(host, 0)).toEqual([{ author: bob, pointer: { x: 0.1, y: 0.2 }, strokes: [], pings: [] }]);
-  });
-
-  it("drops pointer moves, but not strokes, on a backed-up channel", () => {
-    const { draw, toHost, toBob } = setup();
-    toHost.bufferedAmount = 1 << 20;
-    draw.send({ t: "move", s: host, x: 0.1, y: 0.1 });
-    draw.send({ t: "up", s: host });
-    expect(toHost.sent.map((d) => JSON.parse(d).t)).toEqual(["up"]);
-    expect(toBob.sent.map((d) => JSON.parse(d).t)).toEqual(["move", "up"]);
-  });
-
-  it("skips channels that aren't open yet", () => {
-    const { draw, toHost } = setup();
-    toHost.readyState = "connecting";
-    draw.send({ t: "move", s: host, x: 0.1, y: 0.1 });
-    expect(toHost.sent).toEqual([]);
-  });
-
-  it("forgets a member's marks when its link closes", () => {
-    const { draw, toBob } = setup();
-    toBob.receive(encodeDraw({ t: "down", s: host, x: 0.1, y: 0.2 }));
-    toBob.onclose?.(new Event("close"));
-    expect(draw.board.visible(host, 0)).toEqual([]);
-    toBob.receive(encodeDraw({ t: "down", s: host, x: 0.1, y: 0.2 }));
-    expect(draw.board.visible(host, 0)).toEqual([]);
-  });
-
-  it("tells every event listener about each mark, until it unsubscribes", () => {
-    const { draw, toBob } = setup();
-    const a: string[] = [];
-    const b: string[] = [];
-    const stopA = draw.onEvent((e) => a.push(e.k === "mark" ? `${e.author}:${e.msg.t}` : e.k));
-    draw.onEvent((e) => b.push(e.k === "mark" ? `${e.author}:${e.msg.t}` : e.k));
-    toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.5, y: 0.5 }));
-    stopA();
-    draw.send({ t: "ping", s: host, x: 0.1, y: 0.1 });
-    expect(a).toEqual([`${bob}:ping`]);
-    expect(b).toEqual([`${bob}:ping`, `${alice}:ping`]);
-  });
-
-  it("takes in one ping per friend per PING_RECEIVE_GAP_MS, however fast they come", () => {
-    const { draw, toHost, toBob, tick } = setup();
-    const heard: string[] = [];
-    draw.onEvent((e) => { if (e.k === "mark") heard.push(e.author); });
-    toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.1, y: 0.1 }));
-    for (let i = 0; i < 50; i++) toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.2, y: 0.2 }));
-    // Another friend isn't held back by Bob's flood.
-    toHost.receive(encodeDraw({ t: "ping", s: host, x: 0.3, y: 0.3 }));
-    // Pings sent the full gap apart can arrive closer together; they still get through.
-    tick(PING_RECEIVE_GAP_MS);
-    toBob.receive(encodeDraw({ t: "ping", s: host, x: 0.4, y: 0.4 }));
-    expect(heard).toEqual([bob, host, bob]);
-    expect(draw.board.visible(host, PING_RECEIVE_GAP_MS).find((m) => m.author === bob)?.pings.map((p) => p.x)).toEqual([0.1, 0.4]);
-  });
-
-  it("sends at most one of our own pings per PING_EVERY_MS, across every screen", () => {
-    const { draw, toBob, tick } = setup();
-    draw.send({ t: "ping", s: host, x: 0.1, y: 0.1 });
-    draw.send({ t: "ping", s: bob, x: 0.2, y: 0.2 }); // Switched tabs right away: held back.
-    tick(PING_EVERY_MS - 1);
-    draw.send({ t: "ping", s: bob, x: 0.3, y: 0.3 });
-    tick(1);
-    draw.send({ t: "ping", s: bob, x: 0.4, y: 0.4 });
-    expect(toBob.sent.map((d) => JSON.parse(d).x)).toEqual([0.1, 0.4]);
-    expect(draw.board.visible(bob, PING_EVERY_MS)[0]?.pings.map((p) => p.x)).toEqual([0.4]);
-  });
-
-  it("keeps telling the other listeners when one of them throws", () => {
-    const { draw, toBob, changes } = setup();
-    const heard: string[] = [];
-    const error = console.error;
-    console.error = () => {};
-    try {
-      draw.onEvent(() => { throw new Error("broken listener"); });
-      draw.onEvent((e) => heard.push(e.k));
-      toBob.receive(encodeDraw({ t: "move", s: host, x: 0.5, y: 0.5 }));
-    } finally {
-      console.error = error;
-    }
-    expect(heard).toEqual(["mark"]);
-    expect(changes()).toBe(1);
-  });
-
-  it("refuses a second channel from the same member", () => {
-    const { draw } = setup();
-    const extra = new Channel();
-    draw.channel(bob, extra);
-    expect(extra.closed).toBe(true);
-  });
-
-  it("sends nothing before joining", () => {
-    const draw = new Draw(() => null, () => 0);
-    const dc = new Channel();
-    draw.channel(host, dc);
-    draw.send({ t: "move", s: host, x: 0, y: 0 });
-    expect(dc.sent).toEqual([]);
-  });
-
-  it("closes every channel on close", () => {
-    const { draw, toHost, toBob } = setup();
-    draw.send({ t: "down", s: host, x: 0, y: 0 });
-    draw.close();
-    expect(toHost.closed && toBob.closed).toBe(true);
-    expect(draw.board.visible(host, 0)).toEqual([]);
   });
 });
