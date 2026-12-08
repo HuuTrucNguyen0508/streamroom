@@ -131,23 +131,31 @@ Like chat, the board lives only in server memory. It disappears when the last pe
 
 ## Point and draw
 
-Press the pen in a shared screen's caption to point and draw on it. Everyone watching that screen sees your pointer with your name, and your strokes in your color. Hold the mouse button, or touch and drag, to draw. A stroke stays for a few seconds after you let go, then fades. The eraser clears your own strokes, and **Esc** or the pen puts the pen down. Clicks pass through to the page again once the pen is down.
+Press the pen in a shared screen's caption to point and draw on it. Everyone watching that screen sees your pointer with your name, and your ink in your color. Hold the mouse button, or touch and drag, to draw. **Esc** or the pen puts the pen down, and clicks pass through to the page again.
+
+Ink stays until you take it back. **Undo** (the hooked arrow, or **Ctrl+Z**, **Cmd+Z** on a Mac) removes your last stroke, and **Clear my ink** (the bin) removes all of yours. Both show whenever you have ink on the screen in front of you, with the pen up or down. Nobody else can erase your ink, except the person sharing: on their own screen they get **Clear all ink**, which clears everyone's ink on it at once. Friends who join later see the ink that's already there.
+
+Ink belongs to one share. When the person sharing stops, or starts sharing something else, its ink goes. Leaving the room doesn't take your ink off someone else's screen. Each person can keep up to 200 strokes on one screen, and one screen holds a set amount of ink from everyone together. When you reach either limit, the picture says "Your ink is full here. Undo or clear to draw more." If your connection to the person sharing is coming back after a drop, the pen says **Reconnecting…** and draws nothing until it's back.
 
 To say "look here" without the pen, click the picture. A ring in your color, with your name, pulses at that spot for a few seconds on that screen in everyone's Streamroom (a popped-out picture shows the video alone, without marks). Pinging needs a mouse or touch; there's no keyboard way to pick a spot. A click that only brings the Streamroom window to the front, a click that takes you out of the chat box, and a drag across the picture don't ping. A friend watching a different screen gets a lit tab and a note such as "Ada pinged Ben's screen", but their stage doesn't move; screen readers announce a ping on the screen you're watching. The person sharing hears a short double tone when a friend pings their screen, so they know to look even from another app. Room sounds and Deafen apply to it, and like the other tones it's skipped while they share system audio. With Streamroom Glass on, the ring also appears on their desktop.
 
 The camera in the caption posts a snapshot of the screen to the chat, with the marks that are on it at that moment. It's an ordinary picture file under your name: friends see it in the chat and can save it while you stay in the room, as with any file you send. Pictures larger than 1920 pixels on either side are scaled down.
 
-Pointers, strokes and pings travel directly between browsers on a `draw` data channel, as fractions of the shared picture, so they line up on any screen size. They are never stored.
+Pointers and pings travel directly between browsers on a `draw` data channel, as fractions of the shared picture, so they line up on any screen size. Ink goes to the browser of the person sharing, which keeps that screen's ink in one order and passes it on to everyone watching, so every screen shows the same ink. None of it is stored on the server.
 
-### Marks on the sharer's desktop
+### Marks and a pen on the sharer's desktop
 
-The person sharing sees the marks on their own preview in Streamroom. To see them on their real desktop as well, over whatever app they're using, they can run [Streamroom Glass](glass/README.md), a small app that draws the marks on a see-through layer that clicks and typing pass straight through. It works on Linux desktops with Wayland layer-shell support. It's tested on Hyprland, and Sway and KDE Plasma should work too; GNOME doesn't support it. There's no Windows version yet.
+The person sharing sees the marks on their own preview in Streamroom. To see them on their real desktop as well, over whatever app they're using, and to draw straight on the desktop, they can run [Streamroom Glass](glass/README.md). It's a small app that draws the marks on a see-through layer. It works on Linux desktops with Wayland layer-shell support. It's tested on Hyprland, and Sway and KDE Plasma should work too; GNOME doesn't support it. There's no Windows version yet.
 
 1. Build it once with `cargo build --release` in `glass/`, and copy `glass/target/release/streamroom-glass` to a folder on your `PATH`, such as `~/.local/bin`.
 2. Share an entire screen in Chrome or Edge, then select **Show marks on my desktop** next to the pen on your own share. The note above the button shows the command to run, with your Streamroom address filled in. **Copy** copies it.
-3. Run the command. The button lights up once the marks show on your desktop.
+3. Run the command. The button lights up once the marks show on your desktop, ink already drawn included.
+
+To draw on your desktop, select **Pen on desktop** in your share's caption. The first time for each Streamroom tab, Streamroom Glass asks on your desktop first: select **Start drawing** there. A small toolbar then sits at the top of the screen with **Undo**, **Clear mine**, **Clear all** and **Done**. While the pen is out, Streamroom Glass takes the mouse and the **Esc** key, and your strokes reach your friends like ink drawn in the browser. **Done** or **Esc** puts the pen away, and clicks and typing pass straight through to your apps again. You can also bind a key to it: on Hyprland, add `bind = SUPER, P, exec, streamroom-glass --toggle` to your config.
 
 The browser asks once for permission to reach apps on this computer. If you block it, Streamroom can't reach the app; allow it again in the site settings next to the address bar. The switch stays on for your next shares. Viewers don't install anything.
+
+This Streamroom needs Streamroom Glass 0.2. An older build says it doesn't match this Streamroom: build it again with `cargo build --release` and copy it over the old one.
 
 On Linux, the marks on your desktop are also in your shared screen, so viewers see each mark twice: their own copy right away, and the one in the video a moment later. Other people's pointers trail behind them the same way.
 
