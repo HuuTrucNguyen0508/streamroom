@@ -274,7 +274,19 @@ function room(ids: MemberId[]) {
   const members = new Map<MemberId, Member>();
   for (const id of ids) {
     const m: Member = { id, draw: null as unknown as Draw, events: [], stream: null, ends: new Map(), reopened: [] };
-    m.draw = new Draw({ selfId: () => m.id, now: () => now, reopen: (who) => m.reopened.push(who), setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} });
+    m.draw = new Draw({
+      selfId: () => m.id,
+      now: () => now,
+      reopen: (who) => m.reopened.push(who),
+      setTimeout: (fn) => {
+        timers.push(fn);
+        return fn;
+      },
+      clearTimeout: (handle) => {
+        const idx = timers.indexOf(handle as () => void);
+        if (idx !== -1) timers.splice(idx, 1);
+      },
+    });
     m.draw.onEvent((e) => m.events.push(e));
     members.set(id, m);
   }
@@ -1189,6 +1201,42 @@ describe("Draw: pointers and pings", () => {
     expect(draw.scene(host, 1).pointers.length).toBeLessThanOrEqual(16);
     tick(POINTER_IDLE_MS + 1);
     expect(draw.scene(host, POINTER_IDLE_MS + 1).pointers).toEqual([]);
+  });
+
+  it("detects an old-version peer from legacy stroke frames and clears once they leave or speak v2", () => {
+    const r = room([host, alice, bob]);
+    r.connect(host, alice);
+    r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    expect(r.get(host).draw.incompatible(host)).toEqual([]);
+    // Bob (old main tab) sends a pre-v2 stroke (no v/g) on host's share.
+    r.get(bob).ends.get(host)!.send(JSON.stringify({ t: "down", s: host, x: 0.2, y: 0.3 }));
+    r.flush();
+    expect(r.get(host).draw.incompatible(host)).toEqual([bob]);
+    // Once Bob leaves (or reloads and reconnects on v2), the incompatibility clears.
+    r.get(host).draw.linkClosed(bob);
+    expect(r.get(host).draw.incompatible(host)).toEqual([]);
+  });
+
+  it("detects an old-version share owner when an open channel sends no begin, and clears if begin arrives", () => {
+    const r = room([host, alice]);
+    // Host is an old tab: connects draw channel and advertises a stream, but never sends begin.
+    const [hToA, aToH] = pair();
+    r.get(alice).ends.set(host, aToH);
+    r.get(alice).draw.channel(host, aToH);
+    r.get(host).stream = "screen-1";
+    r.signalAt(alice);
+    expect(r.get(alice).draw.incompatible(host)).toEqual([]);
+    // After the compat wait timer fires with no begin, Alice flags host as incompatible.
+    expect(r.timers.length).toBeGreaterThan(0);
+    r.timers.shift()!();
+    expect(r.get(alice).draw.incompatible(host)).toEqual([host]);
+    // If host actually speaks v2 (late begin), the flag clears immediately.
+    hToA.send(encodeDraw({ t: "begin", v: "screen-1" }));
+    r.flush();
+    expect(r.get(alice).draw.incompatible(host)).toEqual([]);
   });
 });
 

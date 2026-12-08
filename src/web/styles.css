@@ -854,11 +854,54 @@ select.input {
   pointer-events: none;
 }
 
-.glass-note {
+.stage-corner-notes {
   position: absolute;
   left: 0.75rem;
   bottom: 3.4rem;
+  z-index: 3;
   max-width: min(36rem, calc(100% - 1.5rem));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  pointer-events: none;
+}
+
+.stage-corner-notes > * {
+  pointer-events: auto;
+}
+
+.draw-compat-note {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.55rem 0.55rem 0.55rem 0.85rem;
+  border-radius: var(--r-md);
+  background: rgb(21 19 42 / 0.9);
+  backdrop-filter: blur(8px);
+  box-shadow: inset 3px 0 0 var(--tungsten);
+  color: var(--paper);
+  font-size: 0.875rem;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.draw-compat-note p {
+  margin: 0;
+  max-width: 56ch;
+}
+
+.draw-compat-note .btn {
+  flex-shrink: 0;
+  color: var(--dust);
+}
+
+.draw-compat-note .btn:hover {
+  color: var(--paper);
+}
+
+.glass-note {
+  max-width: 100%;
   display: grid;
   gap: 0.45rem;
   padding: 0.6rem 0.85rem;

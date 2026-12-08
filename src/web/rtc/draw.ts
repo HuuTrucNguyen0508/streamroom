@@ -63,6 +63,8 @@ export const SNAPSHOT_BUFFER = 256 * 1024;
 /** Queued owner frames past this size reset the peer's channel so it catches up with a fresh snapshot. */
 export const OUT_QUEUE_LIMIT = 1024 * 1024;
 const SNAPSHOT_RETRY_MS = 50;
+/** How long an open draw channel for an advertised share may go without `begin` before we assume an older tab. */
+export const COMPAT_WAIT_MS = 3000;
 /** Rooms hold at most 10 members; pointers for more shares or authors than this are bounded. */
 const MAX_SHARES = 16;
 export const MAX_MARK_AUTHORS = 16;
@@ -129,6 +131,25 @@ export function parseDraw(data: unknown): DrawMessage | null {
   }
 }
 
+/** Recognizes a stroke or clear frame from a pre-persistent-ink tab (`main`), which lacks `v`/`g`. */
+export function isLegacyDraw(data: unknown): MemberId | null {
+  if (typeof data !== "string" || data.length > 200) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const m = v as Record<string, unknown>;
+  if (!isMemberId(m.s) || m.v !== undefined) return null;
+  if (m.t === "down" || m.t === "line") {
+    return coord(m.x) !== null && coord(m.y) !== null && m.g === undefined ? m.s : null;
+  }
+  if ((m.t === "up" && m.g === undefined) || m.t === "clear") return m.s;
+  return null;
+}
+
 export function encodeDraw(msg: DrawMessage): string {
   if (msg.t === "ink") return JSON.stringify({ ...msg, m: wireOp(msg.m) });
   return JSON.stringify("x" in msg ? { ...msg, x: round4(msg.x), y: round4(msg.y) } : msg);
@@ -192,6 +213,15 @@ interface Out {
   queue: string[];
   bytes: number;
   timer: unknown;
+  /** True once any persistent-ink (v2) message arrived on this channel. */
+  v2: boolean;
+  /** True if a pre-v2 stroke/clear frame arrived on this channel. */
+  legacy: boolean;
+  /** Shares targeted by pre-v2 frames from this peer. */
+  legacyShares: Set<MemberId>;
+  /** True if this peer advertised a share while open and never sent `begin`. */
+  noBegin: boolean;
+  beginTimer: unknown;
 }
 
 interface Rate {
@@ -261,7 +291,7 @@ export class Draw {
       this.lost(member, false);
       old.close();
     }
-    const out: Out = { dc, queue: [], bytes: 0, timer: null };
+    const out: Out = { dc, queue: [], bytes: 0, timer: null, v2: false, legacy: false, legacyShares: new Set(), noBegin: false, beginTimer: null };
     this.outs.set(member, out);
     dc.onmessage = (ev) => {
       if (this.outs.get(member) === out) this.receive(member, ev.data);
@@ -270,9 +300,15 @@ export class Draw {
       if (this.outs.get(member) === out) this.lost(member, true);
     };
     dc.onopen = () => {
-      if (this.outs.get(member) === out) this.snapshotTo(member);
+      if (this.outs.get(member) === out) {
+        this.snapshotTo(member);
+        this.checkCompat(member);
+      }
     };
-    if (dc.readyState === "open") this.snapshotTo(member);
+    if (dc.readyState === "open") {
+      this.snapshotTo(member);
+      this.checkCompat(member);
+    }
   }
 
   has(member: MemberId): boolean {
@@ -291,6 +327,8 @@ export class Draw {
     out.dc.onclose = null;
     out.dc.onopen = null;
     this.clearQueue(out);
+    if (out.beginTimer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.beginTimer as number);
+    out.beginTimer = null;
     this.outs.delete(member);
     this.lastPing.delete(member);
     // Keep this.rates for the current share so channel replacement cannot refresh an author's rate window.
@@ -315,6 +353,46 @@ export class Draw {
     } catch {
       // Already closing.
     }
+  }
+
+  private clearCompatTimer(out: Out): void {
+    if (out.beginTimer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.beginTimer as number);
+    out.beginTimer = null;
+  }
+
+  /** Watches an open channel to an advertising owner: if no `begin` arrives, they're likely on an older tab. */
+  private checkCompat(owner: MemberId): void {
+    const out = this.outs.get(owner);
+    if (!out) return;
+    const adv = this.advertised.get(owner);
+    if (out.dc.readyState !== "open" || !adv || this.slots.get(owner)?.v === adv || out.v2) {
+      this.clearCompatTimer(out);
+      if (out.noBegin) {
+        out.noBegin = false;
+        this.changed();
+      }
+      return;
+    }
+    if (out.beginTimer !== null || out.noBegin) return;
+    out.beginTimer = (this.deps.setTimeout ?? setTimeout)(() => {
+      out.beginTimer = null;
+      if (this.outs.get(owner) !== out || out.dc.readyState !== "open") return;
+      if (this.advertised.get(owner) !== adv || this.slots.get(owner)?.v === adv || out.v2) return;
+      out.noBegin = true;
+      this.changed();
+    }, COMPAT_WAIT_MS);
+  }
+
+  /** Peers on `share` detected as running an incompatible older draw protocol. */
+  incompatible(share: MemberId): MemberId[] {
+    const list: MemberId[] = [];
+    const owner = this.outs.get(share);
+    if (owner && (owner.noBegin || owner.legacy)) list.push(share);
+    for (const [member, out] of this.outs) {
+      if (member === share) continue;
+      if (out.legacyShares.has(share)) list.push(member);
+    }
+    return list;
   }
 
   private clearQueue(out: Out): void {
@@ -436,11 +514,13 @@ export class Draw {
       // A stop or a new stream retires the stream it replaces, not ink already waiting for the new one.
       if (this.slots.get(member)?.v === v) this.dropSlot(member);
       this.advertised.delete(member);
+      this.checkCompat(member);
       changed = true;
     }
     for (const [member, v] of advertised) {
       if (v === null || this.advertised.get(member) === v) continue;
       this.advertised.set(member, v);
+      this.checkCompat(member);
       changed = true;
     }
     if (changed) this.changed();
@@ -473,8 +553,18 @@ export class Draw {
   // Incoming
 
   private receive(member: MemberId, data: unknown): void {
+    const out = this.outs.get(member);
     const msg = parseDraw(data);
-    if (!msg) return;
+    if (!msg) {
+      const legacyShare = out ? isLegacyDraw(data) : null;
+      if (out && legacyShare !== null && this.isKnownShare(legacyShare)) {
+        const before = out.legacy && out.legacyShares.has(legacyShare);
+        out.legacy = true;
+        if (out.legacyShares.size < MAX_SHARES) out.legacyShares.add(legacyShare);
+        if (!before) this.changed();
+      }
+      return;
+    }
     switch (msg.t) {
       case "move":
       case "leave":
@@ -493,10 +583,22 @@ export class Draw {
       case "up":
       case "undo":
       case "clear":
+        if (out) this.markV2(out);
         return this.submitted(member, msg);
       default:
+        if (out) this.markV2(out);
         return this.fromOwner(member, msg);
     }
+  }
+
+  private markV2(out: Out): void {
+    const wasIncompat = out.legacy || out.noBegin || out.legacyShares.size > 0;
+    out.v2 = true;
+    out.legacy = false;
+    out.noBegin = false;
+    out.legacyShares.clear();
+    this.clearCompatTimer(out);
+    if (wasIncompat) this.changed();
   }
 
   private rateFor(author: MemberId): Rate {
