@@ -64,7 +64,7 @@ That surface has an empty input region and never takes keyboard focus while the 
 
 - The app listens on 127.0.0.1 only and accepts connections only from the `--origin` addresses, with a `Host` of `127.0.0.1:47291` or `localhost:47291`.
 - One tab at a time: a newer tab takes over and the older one stops trying. A tab that takes over has to be allowed with **Start drawing** again.
-- `--toggle` talks to the running app over `$XDG_RUNTIME_DIR/streamroom-glass.sock`, which only your user can open. The app removes it when it exits normally; a file left behind after a crash is replaced at the next start.
+- `--toggle` talks to the running app over `$XDG_RUNTIME_DIR/streamroom-glass.sock`, which only your user can open. The app checks that `$XDG_RUNTIME_DIR` belongs to your user and isn't group- or world-writable, removes the socket when it exits normally, and replaces only a stale socket left behind after a crash.
 - It sends your Streamroom tab only your own pen strokes and whether the pen is open. It doesn't read the screen, send input anywhere else or keep anything.
 
 Known limits:
