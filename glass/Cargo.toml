@@ -1,10 +1,10 @@
 [package]
 name = "streamroom-glass"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Draws Streamroom pointers and pen strokes on the sharer's real desktop"
+description = "Draws Streamroom pointers and ink on the sharer's real desktop, and lets them draw there"
 publish = false
 
 [dependencies]

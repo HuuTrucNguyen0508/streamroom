@@ -142,8 +142,10 @@ fn run(id: u64, ws: &mut WebSocket<TcpStream>, outgoing: &Receiver<Out>, emit: &
         }
         match ws.read() {
             Ok(Message::Text(text)) => match protocol::parse(&text) {
-                Some(msg) => emit(Event::Message(id, msg)),
-                None => {
+                Ok(Some(msg)) => emit(Event::Message(id, msg)),
+                // A kind of mark from a newer tab.
+                Ok(None) => {}
+                Err(_) => {
                     close(ws, 1008, "malformed message");
                     return;
                 }
@@ -259,6 +261,34 @@ mod tests {
             }
         };
         assert_eq!(closed, Some(1008));
+    }
+
+    #[test]
+    fn a_mark_of_an_unknown_kind_is_skipped_and_the_connection_stays() {
+        let (port, _outbox, rx) = server();
+        let mut ws = connect(port, ORIGIN, &format!("127.0.0.1:{port}")).unwrap();
+        read_text(&mut ws);
+        let Event::Connected(id) = next(&rx) else { panic!() };
+        let laser =
+            r##"{"t":"mark","gen":1,"a":"abcDEF12","name":"A","color":"#ffffff","m":{"t":"laser","x":0,"y":0}}"##;
+        ws.send(Message::text(laser)).unwrap();
+        ws.send(Message::text(r#"{"t":"stop","gen":7}"#)).unwrap();
+        assert_eq!(next(&rx), Event::Message(id, Inbound::Stop { generation: 7 }));
+    }
+
+    #[test]
+    fn a_full_snapshot_frame_gets_through() {
+        let (port, _outbox, rx) = server();
+        let mut ws = connect(port, ORIGIN, &format!("127.0.0.1:{port}")).unwrap();
+        read_text(&mut ws);
+        let Event::Connected(id) = next(&rx) else { panic!() };
+        let p = vec!["0.1234"; protocol::MAX_PTS_POINTS * 2].join(",");
+        let frame = format!(
+            r##"{{"t":"mark","gen":1,"a":"abcDEF12","name":"A","color":"#ffffff","m":{{"t":"pts","g":1,"n":1,"p":[{p}]}}}}"##
+        );
+        assert!(frame.len() > 1024);
+        ws.send(Message::text(frame)).unwrap();
+        assert!(matches!(next(&rx), Event::Message(i, Inbound::Mark { .. }) if i == id));
     }
 
     #[test]

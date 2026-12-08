@@ -1,5 +1,6 @@
-//! Streamroom Glass: draws the pointers and pen strokes from a Streamroom call on the real desktop
-//! of the person sharing their screen. Their Streamroom tab sends the marks over a loopback WebSocket.
+//! Streamroom Glass: draws the pointers, pings and ink from a Streamroom call on the real desktop of
+//! the person sharing their screen, and lets them draw there too. Their Streamroom tab and Glass talk
+//! over a loopback WebSocket.
 
 mod app;
 mod board;
@@ -7,6 +8,9 @@ mod monitor;
 mod protocol;
 mod render;
 mod server;
+#[cfg(unix)]
+mod toggle;
+mod toolbar;
 #[cfg(target_os = "linux")]
 mod wayland;
 
@@ -15,13 +19,15 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: streamroom-glass --origin <url> [--origin <url>...] [--output <name>]
+       streamroom-glass --toggle
 
-Draws everyone's pointers and pen strokes from a Streamroom call on the screen you share.
-Turn on \"Show marks on my desktop\" on your own share in Streamroom, then run this.
+Draws everyone's pointers and ink from a Streamroom call on the screen you share, and gives you a
+pen to draw on it. Turn on \"Show marks on my desktop\" on your own share in Streamroom, then run this.
 
   --origin <url>   The Streamroom address you use, exactly as in the address bar, without a path,
                    for example https://streamroom.example.com. Only pages there may connect.
   --output <name>  The monitor you share, when two of them have the same shape (e.g. DP-1).
+  --toggle         Put the pen on or away in the Streamroom Glass that is running. Bind it to a key.
   -h, --help       Show this help.
   -V, --version    Show the version.";
 
@@ -44,6 +50,7 @@ fn main() -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
+            "--toggle" => return toggle(),
             "-V" | "--version" => {
                 println!("streamroom-glass {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
@@ -68,6 +75,23 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),
     }
+}
+
+#[cfg(unix)]
+fn toggle() -> ExitCode {
+    let Some(path) = toggle::path() else { return fail("--toggle needs XDG_RUNTIME_DIR, which isn't set") };
+    match toggle::send(&path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("streamroom-glass: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn toggle() -> ExitCode {
+    fail("--toggle isn't available on this system yet")
 }
 
 #[cfg(target_os = "linux")]

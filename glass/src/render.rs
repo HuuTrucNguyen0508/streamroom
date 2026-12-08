@@ -1,14 +1,35 @@
-//! Paints the board the way src/web/ui/DrawLayer.tsx does: a dark edge under each colored stroke,
-//! and each pointer as an arrow with a name pill.
+//! Paints the board the way src/web/ui/DrawLayer.tsx does (a dark edge under each coloured stroke,
+//! pings as springing rings, pointers as arrows with a name pill), plus the pen toolbar.
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::board::VisibleMarks;
+use crate::board::{PING_FADE_MS, PING_MS, VisibleMarks};
+use crate::toolbar::{self, Button, Toolbar, View};
 
 const EDGE: [u8; 4] = [10, 9, 20, 140]; // rgb(10 9 20 / 0.55)
 const ARROW_EDGE: [u8; 4] = [10, 9, 20, 217]; // rgb(10 9 20 / 0.85)
 const LABEL_TEXT: [u8; 3] = [0x15, 0x13, 0x2a];
+/// A ping's ring grows to full size over this long.
+const PING_GROW_MS: f64 = 450.0;
+/// A fainter echo rolls out from the ring this often, as long as it can finish before the ping is gone.
+const PING_ECHO_MS: f64 = 900.0;
+
+// The Streamroom palette (src/web/styles.css).
+const INK: [u8; 3] = [0x15, 0x13, 0x2a];
+const VELVET_HI: [u8; 3] = [0x2b, 0x26, 0x49];
+const SEAM: [u8; 3] = [0x34, 0x30, 0x5a];
+const PAPER: [u8; 3] = [0xed, 0xe7, 0xda];
+const DUST: [u8; 3] = [0x99, 0x93, 0xb5];
+const FLARE: [u8; 3] = [0xef, 0x6f, 0x5e];
+
+/// What to paint over the cleared pixmap.
+pub struct Scene<'a> {
+    pub marks: &'a [VisibleMarks<'a>],
+    /// The stroke Glass paints itself, in the sharer's colour.
+    pub provisional: Option<(&'a [f32], [u8; 3])>,
+    pub toolbar: Option<(&'a Toolbar, View)>,
+}
 
 pub struct Renderer {
     font: Option<FontVec>,
@@ -19,20 +40,37 @@ impl Renderer {
         Self { font }
     }
 
-    /// Paints `marks` over a cleared `pixmap`. `scale` is device pixels per logical pixel.
-    pub fn paint(&self, pixmap: &mut Pixmap, marks: &[VisibleMarks<'_>], scale: f32) {
+    /// A label's width at the toolbar's size, in logical pixels. None without a font.
+    pub fn measure(&self, label: &str) -> Option<f32> {
+        let font = self.font.as_ref()?.as_scaled(PxScale::from(toolbar::LABEL_PX));
+        Some(label.chars().map(|c| font.h_advance(font.glyph_id(c))).sum())
+    }
+
+    /// Paints `scene` over a cleared `pixmap`. `scale` is device pixels per logical pixel.
+    pub fn paint(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, scale: f32) {
         pixmap.fill(Color::TRANSPARENT);
         let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-        for m in marks {
+        for m in scene.marks {
             for s in &m.strokes {
-                paint_stroke(pixmap, s.points, s.alpha, m.color, scale, w, h);
+                paint_stroke(pixmap, s, m.color, scale, w, h);
+            }
+        }
+        if let Some((points, color)) = scene.provisional {
+            paint_stroke(pixmap, points, color, scale, w, h);
+        }
+        for m in scene.marks {
+            for p in &m.pings {
+                self.paint_ping(pixmap, p.x * w, p.y * h, p.age, m.color, m.name, scale);
             }
         }
         // Pointers above every stroke, so a pointer is never hidden by someone's line.
-        for m in marks {
+        for m in scene.marks {
             if let Some((x, y)) = m.pointer {
                 self.paint_pointer(pixmap, x * w, y * h, m.color, m.name, scale);
             }
+        }
+        if let Some((bar, view)) = &scene.toolbar {
+            self.paint_toolbar(pixmap, bar, view, scale);
         }
     }
 
@@ -48,33 +86,223 @@ impl Renderer {
         pixmap.fill_path(&arrow, &paint(rgba(color, 255)), FillRule::Winding, t, None);
         let edge = Stroke { width: 1.5, line_join: LineJoin::Round, ..Stroke::default() };
         pixmap.stroke_path(&arrow, &paint(ARROW_EDGE), &edge, t, None);
+        self.paint_name(pixmap, x + 14.0 * scale, y + 16.0 * scale, name, color, 1.0, scale);
+    }
 
-        let (Some(font), false) = (&self.font, name.is_empty()) else { return };
-        let font = font.as_scaled(PxScale::from(12.0 * scale));
-        let text_w: f32 = name.chars().map(|c| font.h_advance(font.glyph_id(c))).sum();
-        let (pill_x, pill_y) = (x + 14.0 * scale, y + 16.0 * scale);
-        let pill = rounded_rect(pill_x, pill_y, text_w + 14.0 * scale, 20.0 * scale, 10.0 * scale);
-        if let Some(pill) = pill {
-            pixmap.fill_path(&pill, &paint(rgba(color, 255)), FillRule::Winding, Transform::identity(), None);
+    /// A ring that springs open around a dot, with fainter echoes rolling outward until it fades.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_ping(&self, pixmap: &mut Pixmap, x: f32, y: f32, age: f64, color: [u8; 3], name: &str, scale: f32) {
+        let t = (age / PING_GROW_MS).min(1.0);
+        let grow = (1.0 - (1.0 - t).powi(3)) as f32;
+        let alpha = ((PING_MS - age) / PING_FADE_MS).clamp(0.0, 1.0) as f32;
+        let r = 6.0 + 12.0 * grow;
+        let ring = |pixmap: &mut Pixmap, radius: f32, width: f32, alpha: f32| {
+            let Some(circle) = PathBuilder::from_circle(x, y, radius * scale) else { return };
+            let line = |w: f32| Stroke { width: w * scale, ..Stroke::default() };
+            pixmap.stroke_path(&circle, &paint(fade(EDGE, alpha)), &line(width + 2.5), Transform::identity(), None);
+            pixmap.stroke_path(
+                &circle,
+                &paint(fade(rgba(color, 255), alpha)),
+                &line(width),
+                Transform::identity(),
+                None,
+            );
+        };
+        // An echo starts only if it can finish before the ping is gone, so none is cut off mid-roll.
+        if age - age % PING_ECHO_MS + PING_ECHO_MS <= PING_MS {
+            let echo = ((age % PING_ECHO_MS) / PING_ECHO_MS) as f32;
+            ring(pixmap, r + 22.0 * echo, 2.0, alpha * (1.0 - echo) * 0.7);
         }
-        // Centered on the pill's middle, as `textBaseline = "middle"` at y + 26.5 does.
-        let baseline = y + 26.5 * scale + (font.ascent() + font.descent()) / 2.0;
-        let mut pen = pill_x + 7.0 * scale;
-        for c in name.chars() {
+        ring(pixmap, r, 3.5, alpha);
+        if let Some(dot) = PathBuilder::from_circle(x, y, 3.5 * scale) {
+            pixmap.fill_path(
+                &dot,
+                &paint(fade(rgba(color, 255), alpha)),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            let edge = Stroke { width: 1.5 * scale, ..Stroke::default() };
+            pixmap.stroke_path(&dot, &paint(fade(ARROW_EDGE, alpha)), &edge, Transform::identity(), None);
+        }
+        if let Some(text) = self.text_width(name, 12.0 * scale) {
+            // The name goes on the left where the right edge would cut it off.
+            let pill = text + 14.0 * scale;
+            let left = x + 24.0 * scale + pill > pixmap.width() as f32;
+            let px = if left { x - 24.0 * scale - pill } else { x + 24.0 * scale };
+            self.paint_name(pixmap, px, y - 10.0 * scale, name, color, alpha, scale);
+        }
+    }
+
+    fn text_width(&self, text: &str, px: f32) -> Option<f32> {
+        let font = self.font.as_ref().filter(|_| !text.is_empty())?.as_scaled(PxScale::from(px));
+        Some(text.chars().map(|c| font.h_advance(font.glyph_id(c))).sum())
+    }
+
+    /// A name pill with its top-left corner at (x, y), in device pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_name(&self, pixmap: &mut Pixmap, x: f32, y: f32, name: &str, color: [u8; 3], alpha: f32, scale: f32) {
+        let Some(text_w) = self.text_width(name, 12.0 * scale) else { return };
+        if let Some(pill) = rounded_rect(x, y, text_w + 14.0 * scale, 20.0 * scale, 10.0 * scale) {
+            let fill = paint(fade(rgba(color, 255), alpha));
+            pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
+        }
+        self.paint_text(pixmap, x + 7.0 * scale, y + 10.5 * scale, name, 12.0 * scale, LABEL_TEXT, alpha);
+    }
+
+    /// Text starting at `x`, centred on `middle`, in device pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_text(&self, pixmap: &mut Pixmap, x: f32, middle: f32, text: &str, px: f32, color: [u8; 3], alpha: f32) {
+        let Some(font) = &self.font else { return };
+        let font = font.as_scaled(PxScale::from(px));
+        // As `textBaseline = "middle"` does.
+        let baseline = middle + (font.ascent() + font.descent()) / 2.0;
+        let mut pen = x;
+        for c in text.chars() {
             let id = font.glyph_id(c);
             let glyph = id.with_scale_and_position(font.scale(), ab_glyph::point(pen, baseline));
             pen += font.h_advance(id);
             if let Some(outline) = font.outline_glyph(glyph) {
                 let b = outline.px_bounds();
                 outline.draw(|gx, gy, coverage| {
-                    blend(pixmap, b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, LABEL_TEXT, coverage);
+                    blend(pixmap, b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, color, coverage * alpha);
                 });
+            }
+        }
+    }
+
+    /// The pen toolbar: a dark pill with a lamp in the sharer's colour, quiet buttons, and the way
+    /// out (Done, or Start drawing) lit in that colour.
+    fn paint_toolbar(&self, pixmap: &mut Pixmap, bar: &Toolbar, view: &View, s: f32) {
+        let id = Transform::identity();
+        let r = bar.pill;
+        let (x, y, w, h) = (r.x * s, r.y * s, r.w * s, r.h * s);
+        // A soft shadow, so the pill reads on a white page as well as a dark one.
+        for (grow, a) in [(3.0, 22), (2.0, 30), (1.0, 40)] {
+            let g = grow * s;
+            if let Some(p) = rounded_rect(x - g, y - g + 2.0 * s, w + 2.0 * g, h + 2.0 * g, h / 2.0 + g) {
+                pixmap.fill_path(&p, &paint([10, 9, 20, a]), FillRule::Winding, id, None);
+            }
+        }
+        if let Some(p) = rounded_rect(x, y, w, h, h / 2.0) {
+            pixmap.fill_path(&p, &paint(rgba(INK, 242)), FillRule::Winding, id, None);
+        }
+        if let Some(p) = rounded_rect(x + 0.5 * s, y + 0.5 * s, w - s, h - s, h / 2.0 - 0.5 * s) {
+            pixmap.stroke_path(&p, &paint(rgba(SEAM, 255)), &Stroke { width: s, ..Stroke::default() }, id, None);
+        }
+        // The lamp: this is your ink.
+        let (lx, ly) = (x + 19.0 * s, y + h / 2.0);
+        for (radius, a) in [(9.0, 46), (4.5, 255)] {
+            if let Some(c) = PathBuilder::from_circle(lx, ly, radius * s) {
+                pixmap.fill_path(&c, &paint(rgba(view.accent, a)), FillRule::Winding, id, None);
+            }
+        }
+        if let Some(sx) = bar.separator {
+            let mut pb = PathBuilder::new();
+            pb.move_to(sx * s, y + 12.0 * s);
+            pb.line_to(sx * s, y + h - 12.0 * s);
+            if let Some(line) = pb.finish() {
+                pixmap.stroke_path(&line, &paint(rgba(SEAM, 255)), &Stroke { width: s, ..Stroke::default() }, id, None);
+            }
+        }
+        for &(b, r) in &bar.buttons {
+            let enabled = view.enabled(b);
+            let hover = enabled && view.hover == Some(b);
+            let pressed = enabled && view.pressed == Some(b);
+            let danger = b == Button::ClearAll && (hover || pressed);
+            let back = if b.lit() {
+                Some(rgba(
+                    if pressed {
+                        mix(view.accent, INK, 0.2)
+                    } else if hover {
+                        mix(view.accent, PAPER, 0.2)
+                    } else {
+                        view.accent
+                    },
+                    255,
+                ))
+            } else if danger {
+                Some(rgba(FLARE, if pressed { 72 } else { 41 }))
+            } else if pressed {
+                Some(rgba(SEAM, 255))
+            } else if hover {
+                Some(rgba(VELVET_HI, 255))
+            } else {
+                None
+            };
+            let (bx, by, bw, bh) = (r.x * s, r.y * s, r.w * s, r.h * s);
+            if let Some(back) = back
+                && let Some(p) = rounded_rect(bx, by, bw, bh, bh / 2.0)
+            {
+                pixmap.fill_path(&p, &paint(back), FillRule::Winding, id, None);
+            }
+            let (fg, alpha) = match () {
+                _ if b.lit() => (INK, 1.0),
+                _ if !enabled => (DUST, 0.55),
+                _ if danger => (FLARE, 1.0),
+                _ => (PAPER, 1.0),
+            };
+            let labelled = self.font.is_some();
+            let icon_x = if labelled { r.x + 11.0 } else { r.x + (r.w - toolbar::ICON) / 2.0 };
+            if let Some(icon) = icon(b) {
+                let t = Transform::from_scale(s, s).post_translate(icon_x * s, (r.y + (r.h - toolbar::ICON) / 2.0) * s);
+                let line =
+                    Stroke { width: 1.75, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                pixmap.stroke_path(&icon, &paint(fade(rgba(fg, 255), alpha)), &line, t, None);
+            }
+            if labelled {
+                let tx = (icon_x + toolbar::ICON + toolbar::ICON_GAP) * s;
+                self.paint_text(pixmap, tx, by + bh / 2.0, b.label(), toolbar::LABEL_PX * s, fg, alpha);
             }
         }
     }
 }
 
-fn paint_stroke(pixmap: &mut Pixmap, points: &[f32], alpha: f32, color: [u8; 3], scale: f32, w: f32, h: f32) {
+/// Each button's icon, drawn as lines in a 16×16 box.
+fn icon(b: Button) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    let mut poly = |points: &[(f32, f32)], close: bool| {
+        pb.move_to(points[0].0, points[0].1);
+        for &(x, y) in &points[1..] {
+            pb.line_to(x, y);
+        }
+        if close {
+            pb.close();
+        }
+    };
+    match b {
+        Button::Undo => {
+            poly(&[(6.5, 3.0), (3.0, 6.5), (6.5, 10.0)], false);
+            pb.move_to(3.0, 6.5);
+            pb.line_to(10.0, 6.5);
+            pb.cubic_to(13.6, 6.5, 13.6, 13.0, 10.0, 13.0);
+            pb.line_to(6.0, 13.0);
+        }
+        Button::ClearMine => {
+            poly(&[(2.5, 4.5), (13.5, 4.5)], false);
+            poly(&[(6.0, 4.5), (6.0, 2.5), (10.0, 2.5), (10.0, 4.5)], false);
+            poly(&[(4.0, 4.5), (4.8, 13.5), (11.2, 13.5), (12.0, 4.5)], false);
+            poly(&[(6.7, 7.0), (6.9, 11.0)], false);
+            poly(&[(9.3, 7.0), (9.1, 11.0)], false);
+        }
+        Button::ClearAll => {
+            // A broom: everyone's ink, swept.
+            poly(&[(13.5, 2.5), (9.4, 6.6)], false);
+            poly(&[(8.0, 5.2), (10.8, 8.0), (7.6, 13.3), (2.7, 8.4)], true);
+            poly(&[(6.2, 6.4), (9.6, 9.8)], false);
+            poly(&[(7.3, 7.5), (4.3, 10.0)], false);
+            poly(&[(8.5, 8.7), (6.0, 11.7)], false);
+        }
+        Button::Done => poly(&[(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)], false),
+        Button::Start => {
+            poly(&[(10.5, 2.8), (13.2, 5.5), (5.8, 12.9), (2.5, 13.5), (3.1, 10.2)], true);
+            poly(&[(9.0, 4.3), (11.7, 7.0)], false);
+        }
+    }
+    pb.finish()
+}
+
+fn paint_stroke(pixmap: &mut Pixmap, points: &[f32], color: [u8; 3], scale: f32, w: f32, h: f32) {
     if points.len() < 2 {
         return;
     }
@@ -88,18 +316,20 @@ fn paint_stroke(pixmap: &mut Pixmap, points: &[f32], alpha: f32, color: [u8; 3],
         pb.line_to(p[0] * w, p[1] * h);
     }
     let Some(path) = pb.finish() else { return };
-    let a = |base: u8| (base as f32 * alpha).round() as u8;
     let line = |width: f32| Stroke {
         width: width * scale,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
-    pixmap.stroke_path(&path, &paint([EDGE[0], EDGE[1], EDGE[2], a(EDGE[3])]), &line(6.0), Transform::identity(), None);
-    pixmap.stroke_path(&path, &paint(rgba(color, a(255))), &line(3.5), Transform::identity(), None);
+    pixmap.stroke_path(&path, &paint(EDGE), &line(6.0), Transform::identity(), None);
+    pixmap.stroke_path(&path, &paint(rgba(color, 255)), &line(3.5), Transform::identity(), None);
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
     let r = r.min(w / 2.0).min(h / 2.0);
     // Quarter circles from cubic Béziers.
     const K: f32 = 0.552_284_8;
@@ -114,12 +344,20 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.line_to(x, y + r);
     pb.cubic_to(x, y + r - K * r, x + r - K * r, y, x + r, y);
     pb.close();
-    Rect::from_xywh(x, y, w, h)?;
     pb.finish()
 }
 
 fn rgba([r, g, b]: [u8; 3], a: u8) -> [u8; 4] {
     [r, g, b, a]
+}
+
+fn fade([r, g, b, a]: [u8; 4], alpha: f32) -> [u8; 4] {
+    [r, g, b, (a as f32 * alpha.clamp(0.0, 1.0)).round() as u8]
+}
+
+/// `a` moved `t` of the way to `b`.
+fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
 }
 
 fn paint(c: [u8; 4]) -> Paint<'static> {
@@ -129,7 +367,7 @@ fn paint(c: [u8; 4]) -> Paint<'static> {
     p
 }
 
-/// Source-over one opaque-colored pixel with `coverage` onto the premultiplied pixmap.
+/// Source-over one coloured pixel with `coverage` onto the premultiplied pixmap.
 fn blend(pixmap: &mut Pixmap, x: i32, y: i32, [r, g, b]: [u8; 3], coverage: f32) {
     let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
     if x < 0 || y < 0 || x >= w || y >= h || coverage <= 0.0 {
@@ -143,7 +381,8 @@ fn blend(pixmap: &mut Pixmap, x: i32, y: i32, [r, g, b]: [u8; 3], coverage: f32)
     }
 }
 
-/// The system's UI font, for name labels. None means pills without names.
+/// The system's UI font, for names and the toolbar. None means pills without names and a toolbar of
+/// icons.
 pub fn system_font() -> Option<FontVec> {
     font_paths().into_iter().find_map(|path| FontVec::try_from_vec(std::fs::read(path).ok()?).ok())
 }
@@ -174,44 +413,127 @@ fn font_paths() -> Vec<std::path::PathBuf> {
 mod tests {
     use super::*;
     use crate::board::{Board, Mark};
+    use crate::toolbar::Kind;
+
+    fn rgba_at(p: &Pixmap, x: u32, y: u32) -> (u8, u8, u8, u8) {
+        let c = p.pixel(x, y).unwrap().demultiply();
+        (c.red(), c.green(), c.blue(), c.alpha())
+    }
 
     fn alpha_at(p: &Pixmap, x: u32, y: u32) -> u8 {
         p.pixel(x, y).unwrap().alpha()
     }
 
+    fn render(board: &Board, now: f64, provisional: Option<(&[f32], [u8; 3])>, size: (u32, u32)) -> Pixmap {
+        let mut pixmap = Pixmap::new(size.0, size.1).unwrap();
+        let marks = board.visible(now, None, None);
+        Renderer::new(system_font()).paint(&mut pixmap, &Scene { marks: &marks, provisional, toolbar: None }, 1.0);
+        pixmap
+    }
+
     #[test]
-    fn paints_strokes_and_pointers_where_the_fractions_say() {
+    fn paints_strokes_and_pointers_where_the_fractions_say_and_ink_never_fades() {
         let mut board = Board::default();
         let c = [0xef, 0x6f, 0x5e];
-        for m in [Mark::Down { x: 0.25, y: 0.5 }, Mark::Line { x: 0.75, y: 0.5 }, Mark::Up] {
+        for m in [Mark::Down { g: 1, x: 0.25, y: 0.5 }, Mark::Line { g: 1, x: 0.75, y: 0.5 }, Mark::Up { g: 1 }] {
             board.apply("someone1", "Sam", c, m, 0.0);
         }
         board.apply("other111", "Ola", c, Mark::Move { x: 0.1, y: 0.1 }, 0.0);
-        let mut pixmap = Pixmap::new(400, 200).unwrap();
-        Renderer::new(system_font()).paint(&mut pixmap, &board.visible(0.0, None), 1.0);
-        // On the line, fully colored; well off it, untouched.
-        let on = pixmap.pixel(200, 100).unwrap();
-        assert_eq!((on.red(), on.green(), on.blue(), on.alpha()), (0xef, 0x6f, 0x5e, 255));
+        let pixmap = render(&board, 0.0, None, (400, 200));
+        // On the line, fully coloured; well off it, untouched.
+        assert_eq!(rgba_at(&pixmap, 200, 100), (0xef, 0x6f, 0x5e, 255));
         assert_eq!(alpha_at(&pixmap, 200, 150), 0);
         assert_eq!(alpha_at(&pixmap, 50, 100), 0);
         // The arrow's tip sits at the pointer's spot (40, 20) and points down-right.
         assert!(alpha_at(&pixmap, 42, 30) > 0);
         assert_eq!(alpha_at(&pixmap, 36, 16), 0);
+        // An hour later the ink is still all there; the pointers are gone.
+        board.prune(3_600_000.0);
+        let later = render(&board, 3_600_000.0, None, (400, 200));
+        assert_eq!(rgba_at(&later, 200, 100), (0xef, 0x6f, 0x5e, 255));
+        assert_eq!(alpha_at(&later, 42, 30), 0);
     }
 
     #[test]
-    fn fading_strokes_get_lighter_and_cleared_pixels_stay_clear() {
+    fn the_provisional_stroke_is_painted_in_the_sharers_colour() {
+        let accent = [0x8f, 0xb4, 0xff];
+        let pixmap = render(&Board::default(), 0.0, Some((&[0.1, 0.5, 0.9, 0.5], accent)), (200, 100));
+        assert_eq!(rgba_at(&pixmap, 100, 50), (0x8f, 0xb4, 0xff, 255));
+        assert_eq!(alpha_at(&pixmap, 100, 80), 0);
+    }
+
+    #[test]
+    fn a_ping_springs_open_and_fades_out() {
         let mut board = Board::default();
-        for m in [Mark::Down { x: 0.5, y: 0.5 }, Mark::Line { x: 0.6, y: 0.5 }, Mark::Up, Mark::Leave] {
-            board.apply("someone1", "", [255, 255, 255], m, 0.0);
-        }
-        let mut pixmap = Pixmap::new(100, 100).unwrap();
+        let c = [0x6f, 0xd3, 0xc4];
+        board.apply("someone1", "", c, Mark::Ping { x: 0.5, y: 0.5 }, 0.0);
+        // Grown (r = 18 at 450 ms) and opaque: ring and dot in the author's colour, the gap between clear.
+        let grown = render(&board, PING_GROW_MS, None, (200, 200));
+        assert_eq!(rgba_at(&grown, 100 + 18, 100), (0x6f, 0xd3, 0xc4, 255));
+        assert_eq!(rgba_at(&grown, 100, 100), (0x6f, 0xd3, 0xc4, 255));
+        assert_eq!(alpha_at(&grown, 100 + 11, 100), 0);
+        // Early on the ring is still small.
+        let early = render(&board, 0.0, None, (200, 200));
+        assert_eq!(alpha_at(&early, 100 + 18, 100), 0);
+        assert!(alpha_at(&early, 100 + 6, 100) > 0);
+        // Fading near the end, then gone.
+        let fading = render(&board, PING_MS - PING_FADE_MS / 2.0, None, (200, 200));
+        let a = alpha_at(&fading, 100 + 18, 100);
+        assert!(a > 0 && a < 255, "{a}");
+        board.prune(PING_MS);
+        let gone = render(&board, PING_MS, None, (200, 200));
+        assert!(gone.data().iter().all(|&b| b == 0));
+    }
+
+    fn toolbar_pixmap(view: View) -> (Pixmap, Toolbar) {
         let r = Renderer::new(None);
-        r.paint(&mut pixmap, &board.visible(2900.0, None), 1.0);
-        let fading = alpha_at(&pixmap, 55, 50);
-        assert!(fading > 0 && fading < 255, "{fading}");
-        board.prune(4000.0);
-        r.paint(&mut pixmap, &board.visible(4000.0, None), 1.0);
-        assert!(pixmap.data().iter().all(|&b| b == 0));
+        let bar = Toolbar::layout(view.kind, 600.0, &|s| r.measure(s));
+        let mut pixmap = Pixmap::new(600, 100).unwrap();
+        r.paint(&mut pixmap, &Scene { marks: &[], provisional: None, toolbar: Some((&bar, view)) }, 1.0);
+        (pixmap, bar)
+    }
+
+    fn view(kind: Kind) -> View {
+        View { kind, accent: [0x8f, 0xb4, 0xff], hover: None, pressed: None, mine: true, any: true }
+    }
+
+    /// A point inside button `b`, left of its icon.
+    fn inside(bar: &Toolbar, b: Button) -> (u32, u32) {
+        let r = bar.buttons.iter().find(|x| x.0 == b).unwrap().1;
+        ((r.x + 5.0) as u32, (r.y + r.h / 2.0) as u32)
+    }
+
+    #[test]
+    fn the_toolbar_is_a_dark_pill_with_done_lit_in_the_sharers_colour() {
+        let (pixmap, bar) = toolbar_pixmap(view(Kind::Pen));
+        let (px, py) = ((bar.pill.x + bar.pill.w / 2.0) as u32, (bar.pill.y + 3.0) as u32);
+        let (r, g, b, a) = rgba_at(&pixmap, px, py);
+        assert!(a > 230 && r < 0x30 && g < 0x30 && b < 0x50, "{:?}", (r, g, b, a));
+        let (dx, dy) = inside(&bar, Button::Done);
+        assert_eq!(rgba_at(&pixmap, dx, dy), (0x8f, 0xb4, 0xff, 255));
+        // The lamp.
+        assert_eq!(rgba_at(&pixmap, (bar.pill.x + 19.0) as u32, (bar.pill.y + 22.0) as u32), (0x8f, 0xb4, 0xff, 255));
+        // Nothing outside the pill but its shadow.
+        assert_eq!(alpha_at(&pixmap, 5, 90), 0);
+        let (ux, uy) = inside(&bar, Button::Undo);
+        let idle = rgba_at(&pixmap, ux, uy);
+        // Hover lights a button up; Clear all warns.
+        let (hovered, _) = toolbar_pixmap(View { hover: Some(Button::Undo), ..view(Kind::Pen) });
+        assert_ne!(rgba_at(&hovered, ux, uy), idle);
+        let (cx, cy) = inside(&bar, Button::ClearAll);
+        let (danger, _) = toolbar_pixmap(View { hover: Some(Button::ClearAll), ..view(Kind::Pen) });
+        let (r, g, b, _) = rgba_at(&danger, cx, cy);
+        assert!(r > g && r > b, "{:?}", (r, g, b));
+        // A disabled button doesn't light up.
+        let (disabled, _) = toolbar_pixmap(View { hover: Some(Button::Undo), mine: false, ..view(Kind::Pen) });
+        assert_eq!(rgba_at(&disabled, ux, uy), idle);
+    }
+
+    #[test]
+    fn asking_shows_only_start_drawing_lit() {
+        let (pixmap, bar) = toolbar_pixmap(view(Kind::Ask));
+        assert_eq!(bar.buttons.len(), 1);
+        let (sx, sy) = inside(&bar, Button::Start);
+        assert_eq!(rgba_at(&pixmap, sx, sy), (0x8f, 0xb4, 0xff, 255));
     }
 }
