@@ -522,8 +522,8 @@ impl Glass {
             overlay.pixmap = Pixmap::new(pw, ph);
         }
         let Some(pixmap) = overlay.pixmap.as_mut() else { return };
-        let scene =
-            Scene { marks: &marks, provisional: provisional.as_ref().map(|(p, c)| (&p[..], *c)), toolbar: scene_bar };
+        let previews: Vec<_> = provisional.iter().map(|(points, color)| (points.as_slice(), *color)).collect();
+        let scene = Scene { marks: &marks, provisional: &previews, toolbar: scene_bar };
         self.renderer.paint(pixmap, &scene, overlay.scale as f32);
 
         let stride = pw as i32 * 4;
@@ -786,7 +786,9 @@ impl PointerHandler for Glass {
 struct Keys;
 
 fn is_escape(input: Input, key: u32, state: WEnum<wl_keyboard::KeyState>) -> bool {
-    input == Input::All && key == KEY_ESC && state == WEnum::Value(wl_keyboard::KeyState::Pressed)
+    matches!(input, Input::Keyboard | Input::All)
+        && key == KEY_ESC
+        && state == WEnum::Value(wl_keyboard::KeyState::Pressed)
 }
 
 impl Dispatch2<wl_keyboard::WlKeyboard, Glass> for Keys {

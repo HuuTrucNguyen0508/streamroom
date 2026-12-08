@@ -351,7 +351,17 @@ impl Board {
 
     /// What to paint at `now`. `hide_pointer_of` is the sharer, whose real cursor is already on screen;
     /// `hide_stroke` is a stroke Glass is painting itself for now.
+    #[cfg(test)]
     pub fn visible(&self, now: f64, hide_pointer_of: Option<&str>, hide_stroke: Option<u64>) -> Vec<VisibleMarks<'_>> {
+        self.visible_except(now, hide_pointer_of, hide_stroke.as_slice())
+    }
+
+    pub fn visible_except(
+        &self,
+        now: f64,
+        hide_pointer_of: Option<&str>,
+        hide_strokes: &[u64],
+    ) -> Vec<VisibleMarks<'_>> {
         self.authors
             .iter()
             .map(|a| VisibleMarks {
@@ -364,7 +374,7 @@ impl Board {
                 strokes: a
                     .strokes
                     .iter()
-                    .filter(|s| Some(s.serial) != hide_stroke)
+                    .filter(|s| !hide_strokes.contains(&s.serial))
                     .map(|s| VisibleStroke { serial: s.serial, points: &s.points })
                     .collect(),
                 pings: a
