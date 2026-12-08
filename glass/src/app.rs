@@ -17,6 +17,7 @@ pub const LINE_EVERY_MS: f64 = 8.0;
 /// "Start drawing" goes away by itself after this long, so it never sits on the screen forever.
 pub const ASK_MS: f64 = 20_000.0;
 const FOCUS_MS: f64 = 5_000.0;
+const MAX_RELEASED_PREVIEWS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Share {
@@ -140,6 +141,7 @@ pub struct App {
     /// The seat has a pointer, and a keyboard.
     seat: (bool, bool),
     next_g: u64,
+    released: VecDeque<Gesture>,
     press: Press,
     hover: Option<Button>,
     /// Messages for the tab: (connection, frame).
@@ -163,6 +165,7 @@ impl App {
             overlay: false,
             seat: (false, false),
             next_g: 1,
+            released: VecDeque::new(),
             press: Press::None,
             hover: None,
             outgoing: Vec::new(),
@@ -212,21 +215,23 @@ impl App {
                     }
                     Inbound::Mark { generation, author, name, color, mark, glass_g } if current(generation) => {
                         if self.share.as_ref().is_some_and(|s| s.me == author)
-                            && let Pen::On { gesture: Some(gesture) } = &mut self.pen
+                            && let Pen::On { gesture } = &mut self.pen
                         {
-                            match mark {
-                                Mark::Down { g, x, y } if glass_g == Some(gesture.g) => {
-                                    gesture.echo = Some(g);
-                                    gesture.confirm(x, y);
+                            for gesture in self.released.iter_mut().chain(gesture) {
+                                match mark {
+                                    Mark::Down { g, x, y } if glass_g == Some(gesture.g) => {
+                                        gesture.echo = Some(g);
+                                        gesture.confirm(x, y);
+                                    }
+                                    Mark::Line { g, x, y } if gesture.echo == Some(g) => gesture.confirm(x, y),
+                                    _ => {}
                                 }
-                                Mark::Line { g, x, y } if gesture.echo == Some(g) => gesture.confirm(x, y),
-                                _ => {}
                             }
                         }
                         self.mark(&author, &name, color, mark, now)
                     }
                     Inbound::Wipe { generation } if current(generation) => {
-                        self.cancel();
+                        self.erase_previews(None);
                         self.board.wipe()
                     }
                     Inbound::Forget { generation, author } if current(generation) => self.board.forget(&author),
@@ -255,15 +260,15 @@ impl App {
     }
 
     fn mark(&mut self, author: &str, name: &str, color: Color, mark: Mark, now: f64) -> bool {
-        // My own clear, or an undo that takes the copy of the stroke I'm painting, ends that stroke.
         if self.share.as_ref().is_some_and(|s| s.me == author) {
-            let takes_mine = match mark {
-                Mark::Clear => true,
-                Mark::Undo => self.copy().is_some_and(|c| self.board.last_stroke(author) == Some(c)),
-                _ => false,
-            };
-            if takes_mine {
-                self.cancel();
+            match mark {
+                Mark::Clear => self.erase_previews(None),
+                Mark::Undo => {
+                    if let Some(serial) = self.board.last_stroke(author) {
+                        self.erase_previews(Some(serial));
+                    }
+                }
+                _ => {}
             }
         }
         self.board.apply(author, name, color, mark, now)
@@ -273,7 +278,9 @@ impl App {
     fn finish(&mut self, g: u64) -> bool {
         let Pen::On { gesture } = &mut self.pen else { return false };
         if gesture.as_ref().is_none_or(|x| x.g != g) {
-            return false;
+            let before = self.released.len();
+            self.released.retain(|preview| preview.g != g);
+            return self.released.len() != before;
         }
         if gesture.take().is_some_and(|x| x.held) {
             self.press = Press::Ignored;
@@ -292,10 +299,26 @@ impl App {
         }
     }
 
-    /// The tab's copy of the stroke Glass is painting, once the board has it.
-    fn copy(&self) -> Option<u64> {
-        let Pen::On { gesture: Some(gesture) } = &self.pen else { return None };
-        self.board.stroke_serial(&self.share.as_ref()?.me, gesture.echo?)
+    fn erase_previews(&mut self, serial: Option<u64>) {
+        let (Some(share), Pen::On { gesture }) = (&self.share, &self.pen) else { return };
+        let removes = |g: &Gesture| {
+            g.echo
+                .and_then(|echo| self.board.stroke_serial(&share.me, echo))
+                .is_some_and(|copy| serial.is_none_or(|serial| copy == serial))
+        };
+        let cancel_active = gesture.as_ref().is_some_and(removes);
+        self.released.retain(|g| !removes(g));
+        if cancel_active {
+            self.cancel();
+        }
+    }
+
+    fn previews(&self) -> impl Iterator<Item = &Gesture> {
+        let current = match &self.pen {
+            Pen::On { gesture } => gesture.as_ref(),
+            _ => None,
+        };
+        self.released.iter().chain(current)
     }
 
     // The pen.
@@ -314,6 +337,7 @@ impl App {
             self.end(now);
         }
         self.pen = next;
+        self.released.clear();
         self.press = Press::None;
         self.hover = None;
     }
@@ -546,6 +570,12 @@ impl App {
         let Pen::On { gesture } = &mut self.pen else { return };
         let g = self.next_g;
         self.next_g += 1;
+        if let Some(previous) = gesture.take() {
+            if self.released.len() == MAX_RELEASED_PREVIEWS {
+                self.released.pop_front();
+            }
+            self.released.push_back(previous);
+        }
         *gesture = Some(Gesture {
             g,
             unconfirmed: VecDeque::from([(x, y)]),
@@ -636,17 +666,24 @@ impl App {
     /// the tab's copy of the stroke Glass paints itself.
     pub fn visible(&self, now: f64) -> Vec<VisibleMarks<'_>> {
         let me = self.share.as_ref().map(|s| s.me.as_str());
-        self.board.visible(now, me, self.copy())
+        let hidden: Vec<_> = me
+            .into_iter()
+            .flat_map(|me| self.previews().filter_map(move |g| self.board.stroke_serial(me, g.echo?)))
+            .collect();
+        self.board.visible_except(now, me, &hidden)
     }
 
-    /// The stroke Glass paints itself, in the sharer's colour, on top of the board.
-    pub fn provisional(&self) -> Option<(Vec<f32>, Color)> {
-        let Pen::On { gesture: Some(g) } = &self.pen else { return None };
-        let share = self.share.as_ref()?;
-        let (accepted, room) = g.echoed_ink(&self.board, &share.me);
-        let mut points = accepted.to_vec();
-        points.extend(g.unconfirmed.iter().copied().chain(g.pending).take(room).flat_map(|(x, y)| [x, y]));
-        (!points.is_empty()).then_some((points, share.color))
+    /// The strokes Glass is painting ahead of the tab, in gesture order.
+    pub fn provisional(&self) -> Vec<(Vec<f32>, Color)> {
+        let Some(share) = &self.share else { return Vec::new() };
+        self.previews()
+            .filter_map(|g| {
+                let (accepted, room) = g.echoed_ink(&self.board, &share.me);
+                let mut points = accepted.to_vec();
+                points.extend(g.unconfirmed.iter().copied().chain(g.pending).take(room).flat_map(|(x, y)| [x, y]));
+                (!points.is_empty()).then_some((points, share.color))
+            })
+            .collect()
     }
 
     pub fn target<'a>(&self, outputs: &'a [Output]) -> Target<'a> {
@@ -1026,7 +1063,7 @@ mod tests {
         let visible = app.visible(20.0);
         assert_eq!(visible[0].strokes.iter().map(|s| s.points).collect::<Vec<_>>(), [&[0.1, 0.2][..]]);
         app.handle(me(Mark::Undo), 21.0);
-        assert_eq!(app.provisional(), Some((vec![0.2, 0.2], ACCENT)));
+        assert_eq!(app.provisional(), [(vec![0.2, 0.2], ACCENT)]);
         app.handle(me(Mark::Down { g: 11, x: 0.9, y: 0.2 }), 22.0); // Browser stroke, no tag.
         app.handle(echo(2, 12, 0.2, 0.2), 23.0);
         let visible = app.visible(23.0);
@@ -1042,7 +1079,7 @@ mod tests {
             let x = if i % 2 == 0 { 100.0 } else { 200.0 };
             app.pointer(Pointer::Motion { x, y: 100.0 }, None, SIZE, i as f64 * LINE_EVERY_MS);
         }
-        assert_eq!(app.provisional().unwrap().0.len() / 2, 4_000);
+        assert_eq!(app.provisional()[0].0.len() / 2, 4_000);
     }
 
     #[test]
@@ -1074,19 +1111,19 @@ mod tests {
             app.pointer(Pointer::Motion { x: 200.0, y: 100.0 }, None, SIZE, 8.0);
             app.pointer(Pointer::Motion { x: 300.0, y: 100.0 }, None, SIZE, 16.0);
             app.pointer(Pointer::Motion { x: 400.0, y: 100.0 }, None, SIZE, 24.0);
-            assert_eq!(app.provisional(), Some((vec![0.1, 0.2, 0.2, 0.2, 0.3, 0.2], ACCENT)));
+            assert_eq!(app.provisional(), [(vec![0.1, 0.2, 0.2, 0.2, 0.3, 0.2], ACCENT)]);
 
             // The tab dropped the first line but accepted the second, freeing one more point.
             app.handle(echo(1, 93, 0.1, 0.2), 25.0);
             app.handle(msg(1, mark_by(1, ME, Mark::Line { g: 93, x: 0.3, y: 0.2 })), 25.0);
-            assert_eq!(app.provisional(), Some((vec![0.1, 0.2, 0.3, 0.2], ACCENT)));
+            assert_eq!(app.provisional(), [(vec![0.1, 0.2, 0.3, 0.2], ACCENT)]);
             app.pointer(Pointer::Motion { x: 400.0, y: 100.0 }, None, SIZE, 26.0);
-            assert_eq!(app.provisional(), Some((vec![0.1, 0.2, 0.3, 0.2, 0.4, 0.2], ACCENT)));
+            assert_eq!(app.provisional(), [(vec![0.1, 0.2, 0.3, 0.2, 0.4, 0.2], ACCENT)]);
             app.pointer(Pointer::Release, None, SIZE, 27.0);
             app.handle(msg(1, mark_by(1, ME, Mark::Up { g: 93 })), 28.0);
-            assert_eq!(app.provisional(), Some((vec![0.1, 0.2, 0.3, 0.2], ACCENT)));
+            assert_eq!(app.provisional(), [(vec![0.1, 0.2, 0.3, 0.2], ACCENT)]);
             app.handle(msg(1, Inbound::InkEnd { generation: 1, g: 1 }), 28.0);
-            assert_eq!(app.provisional(), None);
+            assert!(app.provisional().is_empty());
             assert_eq!(app.board.stroke_points(ME, 93), Some((&[0.1, 0.2, 0.3, 0.2][..], false)));
         }
     }
@@ -1117,7 +1154,7 @@ mod tests {
         let mut app = ready();
         pen_on(&mut app);
         drag(&mut app, &[(100.0, 100.0), (200.0, 100.0)], 0.0, 10.0);
-        assert_eq!(app.provisional(), Some((vec![0.1, 0.2, 0.2, 0.2], ACCENT)));
+        assert_eq!(app.provisional(), [(vec![0.1, 0.2, 0.2, 0.2], ACCENT)]);
         // The tab's copy arrives on the board; only one of the two is painted.
         let me = |m| msg(1, mark_by(1, ME, m));
         app.handle(echo(1, 40, 0.1, 0.2), 0.0);
@@ -1127,12 +1164,48 @@ mod tests {
         // inkEnd for another gesture changes nothing; for this one, the board's copy takes over.
         assert!(!app.handle(msg(1, Inbound::InkEnd { generation: 1, g: 9 }), 0.0));
         app.handle(msg(1, Inbound::InkEnd { generation: 1, g: 1 }), 0.0);
-        assert_eq!(app.provisional(), None);
+        assert!(app.provisional().is_empty());
         assert_eq!(app.visible(0.0)[0].strokes.len(), 1);
         // A refused stroke just goes.
         drag(&mut app, &[(100.0, 100.0), (200.0, 100.0)], 50.0, 10.0);
         app.handle(msg(1, Inbound::InkRejected { generation: 1, g: 2 }), 0.0);
-        assert_eq!(app.provisional(), None);
+        assert!(app.provisional().is_empty());
+    }
+
+    #[test]
+    fn erase_sequenced_before_desktop_down_keeps_the_drag() {
+        for erase in [Inbound::Wipe { generation: 1 }, mark_by(1, ME, Mark::Clear)] {
+            let mut app = ready();
+            pen_on(&mut app);
+            app.handle(msg(1, mark_by(1, ME, Mark::Down { g: 100, x: 0.1, y: 0.1 })), 10.0);
+            app.pointer(Pointer::Press { x: 200.0, y: 100.0 }, None, SIZE, 20.0);
+            sent(&mut app);
+            app.handle(msg(1, erase), 30.0);
+            assert!(!app.provisional().is_empty(), "an earlier erase removed the new desktop preview");
+            assert!(sent(&mut app).is_empty());
+            app.handle(echo(1, 101, 0.2, 0.2), 35.0);
+            app.pointer(Pointer::Motion { x: 400.0, y: 200.0 }, None, SIZE, 50.0);
+            assert_eq!(sent(&mut app), [r#"{"g":1,"gen":1,"m":{"t":"line","x":0.4,"y":0.4},"t":"ink"}"#]);
+        }
+    }
+
+    #[test]
+    fn fast_desktop_strokes_remain_visible_until_their_own_echoes() {
+        let mut app = ready();
+        pen_on(&mut app);
+        drag(&mut app, &[(200.0, 100.0), (400.0, 200.0)], 20.0, 12.0);
+        app.pointer(Pointer::Press { x: 600.0, y: 300.0 }, None, SIZE, 50.0);
+        let previews: Vec<_> = app.provisional().into_iter().map(|(points, _)| points).collect();
+        assert_eq!(previews, [vec![0.2, 0.2, 0.4, 0.4], vec![0.6, 0.6]]);
+
+        app.handle(echo(1, 101, 0.2, 0.2), 60.0);
+        assert!(app.visible(60.0).iter().all(|author| author.strokes.is_empty()));
+        app.handle(msg(1, mark_by(1, ME, Mark::Line { g: 101, x: 0.4, y: 0.4 })), 61.0);
+        app.handle(msg(1, mark_by(1, ME, Mark::Up { g: 101 })), 62.0);
+        app.handle(msg(1, Inbound::InkEnd { generation: 1, g: 1 }), 63.0);
+        let previews: Vec<_> = app.provisional().into_iter().map(|(points, _)| points).collect();
+        assert_eq!(previews, [vec![0.6, 0.6]]);
+        assert_eq!(app.visible(63.0)[0].strokes[0].points, [0.2, 0.2, 0.4, 0.4]);
     }
 
     #[test]
@@ -1144,7 +1217,6 @@ mod tests {
             app.handle(msg(1, mark_by(1, ME, Mark::Clear)), 0.0);
         };
         let undo_it = |app: &mut App| {
-            app.handle(echo(1, 7, 0.1, 0.2), 0.0);
             app.handle(msg(1, mark_by(1, ME, Mark::Undo)), 0.0);
         };
         for erase in [wipe as fn(&mut App), clear_mine, undo_it] {
@@ -1152,14 +1224,15 @@ mod tests {
             pen_on(&mut app);
             let bar = bar(&app);
             app.pointer(Pointer::Press { x: 100.0, y: 100.0 }, bar.as_ref(), SIZE, 0.0);
+            app.handle(echo(1, 7, 0.1, 0.2), 0.0);
             sent(&mut app);
             erase(&mut app);
-            assert_eq!(app.provisional(), None);
+            assert!(app.provisional().is_empty());
             assert_eq!(sent(&mut app), [r#"{"g":1,"gen":1,"m":{"t":"up"},"t":"ink"}"#]);
             app.pointer(Pointer::Motion { x: 300.0, y: 100.0 }, bar.as_ref(), SIZE, 20.0);
             app.pointer(Pointer::Release, bar.as_ref(), SIZE, 30.0);
             assert!(sent(&mut app).is_empty());
-            assert_eq!(app.provisional(), None);
+            assert!(app.provisional().is_empty());
         }
         // Someone else's clear, or my undo of an older stroke, leaves it alone.
         let mut app = ready();
@@ -1169,7 +1242,7 @@ mod tests {
         app.pointer(Pointer::Press { x: 100.0, y: 100.0 }, bar.as_ref(), SIZE, 0.0);
         app.handle(msg(1, mark(1, Mark::Clear)), 0.0);
         app.handle(msg(1, mark_by(1, ME, Mark::Undo)), 0.0);
-        assert!(app.provisional().is_some());
+        assert!(!app.provisional().is_empty());
     }
 
     #[test]
@@ -1185,7 +1258,7 @@ mod tests {
             sent(&mut app),
             [r#"{"g":1,"gen":1,"m":{"t":"up"},"t":"ink"}"#, r#"{"gen":1,"on":false,"t":"pen"}"#,]
         );
-        assert_eq!(app.provisional(), None);
+        assert!(app.provisional().is_empty());
         // Leaving the surface mid-drag ends the stroke too.
         app.toggle(3.0);
         app.keyboard_focus(true, 3.0);

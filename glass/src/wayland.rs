@@ -266,6 +266,14 @@ mod tests {
     use crate::toolbar::{Button, Kind};
 
     #[test]
+    fn escape_cancels_keyboard_capture_while_focus_is_pending() {
+        assert!(is_escape(Input::Keyboard, KEY_ESC, WEnum::Value(wl_keyboard::KeyState::Pressed)));
+        assert!(is_escape(Input::All, KEY_ESC, WEnum::Value(wl_keyboard::KeyState::Pressed)));
+        assert!(!is_escape(Input::None, KEY_ESC, WEnum::Value(wl_keyboard::KeyState::Pressed)));
+        assert!(!is_escape(Input::Keyboard, KEY_ESC, WEnum::Value(wl_keyboard::KeyState::Released)));
+    }
+
+    #[test]
     fn a_failed_region_constructor_cannot_supply_an_input_region() {
         use smithay_client_toolkit::error::GlobalError;
         use std::os::unix::net::UnixStream;
@@ -514,9 +522,9 @@ impl Glass {
             overlay.pixmap = Pixmap::new(pw, ph);
         }
         let Some(pixmap) = overlay.pixmap.as_mut() else { return };
-        let scene =
-            Scene { marks: &marks, provisional: provisional.as_ref().map(|(p, c)| (&p[..], *c)), toolbar: scene_bar };
-        self.renderer.paint(pixmap, &scene, overlay.scale as f32);
+        let previews: Vec<_> = provisional.iter().map(|(points, color)| (points.as_slice(), *color)).collect();
+        let scene = Scene { marks: &marks, provisional: &previews, toolbar: scene_bar };
+        let ink_pending = self.renderer.paint(pixmap, &scene, overlay.scale as f32);
 
         let stride = pw as i32 * 4;
         let pool = match &mut self.pool {
@@ -546,7 +554,7 @@ impl Glass {
             let capture_started = wanted.clicks == Clicks::All && overlay.applied.clicks != Clicks::All;
             overlay.applied = wanted;
             overlay.frame_pending = true;
-            self.dirty = false;
+            self.dirty = ink_pending;
             if capture_started {
                 let _ = self.conn.flush();
                 self.app.pen_capture_committed();
@@ -777,6 +785,12 @@ impl PointerHandler for Glass {
 /// The keyboard's user data: Glass only listens for Esc, so it needs no keymap.
 struct Keys;
 
+fn is_escape(input: Input, key: u32, state: WEnum<wl_keyboard::KeyState>) -> bool {
+    matches!(input, Input::Keyboard | Input::All)
+        && key == KEY_ESC
+        && state == WEnum::Value(wl_keyboard::KeyState::Pressed)
+}
+
 impl Dispatch2<wl_keyboard::WlKeyboard, Glass> for Keys {
     fn event(
         &self,
@@ -800,9 +814,7 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Glass> for Keys {
             wl_keyboard::Event::Leave { surface, .. } if glass.is_overlay(&surface) => {
                 glass.app.keyboard_focus(false, now);
             }
-            wl_keyboard::Event::Key { key: KEY_ESC, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. }
-                if glass.app.input() == Input::All =>
-            {
+            wl_keyboard::Event::Key { key, state, .. } if is_escape(glass.app.input(), key, state) => {
                 glass.app.escape(now);
             }
             _ => return,
