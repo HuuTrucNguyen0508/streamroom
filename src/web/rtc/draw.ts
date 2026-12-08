@@ -880,10 +880,22 @@ export class Draw {
 
   private mark(author: MemberId, msg: PointerMessage): void {
     const now = this.now();
+    if (msg.t === "leave") {
+      const byAuthor = this.marks.get(msg.s);
+      const marks = byAuthor?.get(author);
+      if (!marks || !marks.pointer) return;
+      marks.pointer = null;
+      if (marks.pings.length === 0) {
+        byAuthor!.delete(author);
+        if (byAuthor!.size === 0) this.marks.delete(msg.s);
+      }
+      this.event({ k: "mark", author, msg });
+      this.changed();
+      return;
+    }
     const marks = this.marksFor(msg.s, author, now);
     if (!marks) return;
     if (msg.t === "move") marks.pointer = { x: msg.x, y: msg.y, at: now };
-    else if (msg.t === "leave") marks.pointer = null;
     else {
       marks.pings.push({ x: msg.x, y: msg.y, at: now });
       if (marks.pings.length > MAX_PINGS) marks.pings.shift();

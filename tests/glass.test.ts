@@ -219,6 +219,7 @@ describe("Glass", () => {
     toBob.receive({ t: "move", s: me, x: 0.2, y: 0.2 });
     toBob.receive({ t: "ping", s: me, x: 0.5, y: 0.5 });
     toBob.receive({ t: "undo", s: me, v: STREAM });
+    draw.send({ t: "move", s: me, x: 0.3, y: 0.3 });
     draw.send({ t: "leave", s: me });
     draw.wipe();
     bobDraws(2, [[0.1, 0.1]]);
@@ -230,6 +231,7 @@ describe("Glass", () => {
       // A real ping now, which the app rings itself.
       mark(gen, bob, "Bob", { t: "ping", x: 0.5, y: 0.5 }),
       mark(gen, bob, "Bob", { t: "undo" }),
+      mark(gen, me, "Me", { t: "move", x: 0.3, y: 0.3 }),
       mark(gen, me, "Me", { t: "leave" }),
       mark(gen, bob, "Bob", { t: "down", g: 2, x: 0.1, y: 0.1 }),
       mark(gen, bob, "Bob", { t: "up", g: 2 }),
@@ -609,5 +611,24 @@ describe("Glass", () => {
     expect(last().sent.map((m) => (m.t === "mark" ? (m.m as { t: string }).t : m.t))).toEqual(["down", "up", "forget"]);
     expect(last().sent.at(-1)).toEqual({ t: "forget", gen, a: bob });
     expect(draw.scene(me, 0).pointers).toEqual([]);
+  });
+
+  it("drops leave frames while snapshotting so leave or move+leave spam cannot overflow GLASS_QUEUE_LIMIT", () => {
+    const { glass, draw, toBob, last } = setup();
+    draw.penDown(me, 0.1, 0.1);
+    glass.update(screen(STREAM), me);
+    const socket = last();
+    socket.readyState = 1;
+    socket.bufferedAmount = GLASS_BUFFER;
+    socket.receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION });
+    expect(socket.sent.filter((m) => m.t === "share")).toHaveLength(1);
+
+    for (let i = 0; i < 15_000; i++) toBob.receive({ t: "leave", s: me });
+    for (let i = 0; i < 15_000; i++) {
+      toBob.receive({ t: "move", s: me, x: 0.2, y: 0.3 });
+      toBob.receive({ t: "leave", s: me });
+    }
+    expect(socket.sent.filter((m) => m.t === "share")).toHaveLength(1);
+    expect((glass as unknown as { sync: { bytes?: number } }).sync.bytes).toBe(0);
   });
 });

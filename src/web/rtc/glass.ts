@@ -253,7 +253,7 @@ export class Glass {
         const msg: PointerMessage = event.msg;
         if (msg.s !== share.me) return;
         const m = msg.t === "leave" ? { t: "leave" } : { t: msg.t, x: msg.x, y: msg.y };
-        return this.out(this.markFrame(share.gen, event.author, m), msg.t === "move");
+        return this.out(this.markFrame(share.gen, event.author, m), msg.t === "move" || (msg.t === "leave" && this.sync.k !== "synced"));
       }
       case "forget":
         return this.out({ t: "forget", gen: share.gen, a: event.member });

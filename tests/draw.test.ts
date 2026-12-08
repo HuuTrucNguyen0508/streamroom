@@ -1454,6 +1454,23 @@ describe("Draw: pointers and pings", () => {
     r3.flush();
     expect(r3.get(host).draw.incompatible(host)).toEqual([]);
   });
+
+  it("ignores leave when the author has no pointer without allocating or notifying listeners", () => {
+    const { draw, toBob, receive, changes } = setup();
+    const heard: DrawEvent[] = [];
+    draw.onEvent((e) => heard.push(e));
+    receive(toBob, { t: "leave", s: host });
+    expect(heard).toEqual([]);
+    expect(changes()).toBe(0);
+    expect((draw as unknown as { marks: Map<unknown, unknown> }).marks.size).toBe(0);
+    // Once a pointer exists, leave clears it once and subsequent leaves are ignored.
+    receive(toBob, { t: "move", s: host, x: 0.2, y: 0.3 });
+    receive(toBob, { t: "leave", s: host });
+    receive(toBob, { t: "leave", s: host });
+    expect(heard.map((e) => (e.k === "mark" ? e.msg.t : e.k))).toEqual(["move", "leave"]);
+    expect(changes()).toBe(2);
+    expect((draw as unknown as { marks: Map<unknown, unknown> }).marks.size).toBe(0);
+  });
 });
 
 describe("PenPacer", () => {
