@@ -331,8 +331,8 @@ export class Draw {
     }
   }
 
-  /** Sends to one friend, behind any snapshot still going out to them. False when it couldn't. */
-  private sendTo(member: MemberId, msg: DrawMessage): boolean {
+  /** Sends a persistent ink message to one friend, failing the channel on transport error so a fresh snapshot converges. */
+  private sendTo(member: MemberId, msg: DrawMessage, deferFail?: MemberId[]): boolean {
     const out = this.outs.get(member);
     if (!out || out.dc.readyState !== "open") return false;
     const data = encodeDraw(msg);
@@ -344,13 +344,16 @@ export class Draw {
       out.dc.send(data);
       return true;
     } catch {
-      // Closing; onclose cleans up.
+      if (deferFail) deferFail.push(member);
+      else this.fail(member);
       return false;
     }
   }
 
   private broadcast(msg: OwnerMessage): void {
-    for (const member of this.outs.keys()) this.sendTo(member, msg);
+    const failed: MemberId[] = [];
+    for (const member of [...this.outs.keys()]) this.sendTo(member, msg, failed);
+    for (const member of failed) this.fail(member);
   }
 
   // ---------------------------------------------------------------------------

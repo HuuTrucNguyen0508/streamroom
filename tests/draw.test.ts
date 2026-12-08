@@ -223,6 +223,7 @@ class End implements Channel {
   bufferedAmount = 0;
   sent: string[] = [];
   failSend = false;
+  failWhen: ((msg: DrawMessage) => boolean) | null = null;
   closed = false;
   peer!: End;
   inbox: string[] = [];
@@ -230,7 +231,9 @@ class End implements Channel {
   onclose: ((ev: Event) => void) | null = null;
   onopen: ((ev: Event) => void) | null = null;
   send(data: string) {
-    if (this.readyState !== "open" || this.failSend) throw new Error("not open");
+    if (this.readyState !== "open" || this.failSend || this.failWhen?.(JSON.parse(data) as DrawMessage)) {
+      throw new DOMException("buffer full", "OperationError");
+    }
     this.sent.push(data);
     this.peer.inbox.push(data);
   }
@@ -540,6 +543,62 @@ describe("Draw: snapshots", () => {
     expect(a.closed).toBe(true);
     expect(r.get(host).reopened).toEqual([bob]);
     expect(r.get(host).draw.has(bob)).toBe(false);
+  });
+
+  it("replaces the channel and resnapshots when a live wipe fails to send, so boards converge", () => {
+    const r = room([host, alice]);
+    const [toAlice, toHost] = r.connect(host, alice);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    draw(r.get(host).draw, host, [[0.1, 0.2]]);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual([`${host}:0.1,0.2`]);
+
+    toAlice.failWhen = (m) => m.t === "ink" && m.m.t === "wipe";
+    r.get(host).draw.wipe();
+    // Failed wipe fails Alice's channel and requests reopen.
+    expect(toAlice.closed).toBe(true);
+    expect(r.get(host).reopened).toEqual([alice]);
+    expect(r.get(host).draw.has(alice)).toBe(false);
+    // Remote side sees the channel close, then the impolite side reopens a fresh pair.
+    toHost.onclose?.(new Event("close"));
+    expect(r.get(alice).draw.ready(host)).toBe(false);
+
+    draw(r.get(host).draw, host, [[0.3, 0.4]]);
+    r.connect(host, alice);
+    r.flush();
+    expect(r.strokes(host, host)).toEqual([`${host}:0.3,0.4`]);
+    expect(r.strokes(alice, host)).toEqual([`${host}:0.3,0.4`]);
+    expect(r.get(alice).draw.ready(host)).toBe(true);
+  });
+
+  it("recovers via channel replacement when an author's up fails to send, reconciling provisional ink", () => {
+    const r = room([host, alice]);
+    const [toAlice, toHost] = r.connect(host, alice);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+    const pen = r.get(alice).draw.penDown(host, 0.1, 0.2);
+    if (!pen.ok) throw new Error("pen");
+    r.flush();
+
+    toHost.failWhen = (m) => m.t === "up";
+    r.get(alice).draw.penUp(pen.gesture);
+    // Author immediately drops the failed channel and surfaces offline/reconnecting, with no stuck provisional stroke.
+    expect(toHost.closed).toBe(true);
+    expect(r.get(alice).reopened).toEqual([host]);
+    expect(r.get(alice).draw.ready(host)).toBe(false);
+    expect(r.get(alice).draw.status(host).mine).toBe(false);
+    // Owner learns the channel closed and ends Alice's open stroke.
+    toAlice.onclose?.(new Event("close"));
+    expect(r.get(host).draw.ownInk()!.strokes[0]!.open).toBe(false);
+    // Reopening brings a fresh snapshot so both boards converge.
+    r.connect(host, alice);
+    r.flush();
+    expect(r.strokes(alice, host)).toEqual(r.strokes(host, host));
+    expect(r.get(alice).draw.ready(host)).toBe(true);
+    expect(r.get(alice).draw.status(host).mine).toBe(true);
   });
 });
 
