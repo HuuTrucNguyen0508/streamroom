@@ -255,8 +255,8 @@ describe("Glass", () => {
       { t: "inkEnd", gen, g: 7 },
     ]);
     // Friends get it from us like any of our strokes.
-    expect(toBob.sent.map((d) => JSON.parse(d).m?.t)).toEqual([undefined, "down", "line", "up"]);
-    expect(JSON.parse(toBob.sent[1]!)).toEqual({ t: "ink", v: STREAM, a: me, m: { t: "down", g, x: 0.1, y: 0.2 } });
+    expect(toBob.sent.map((d) => JSON.parse(d).m?.t)).toEqual([undefined, undefined, "down", "line", "up"]);
+    expect(JSON.parse(toBob.sent[2]!)).toEqual({ t: "ink", v: STREAM, a: me, m: { t: "down", g, x: 0.1, y: 0.2 } });
     // Stale generations and junk do nothing.
     last().receive({ t: "ink", gen: gen - 1, g: 8, m: { t: "down", x: 0.5, y: 0.5 } });
     send({ g: 0, m: { t: "down", x: 0.5, y: 0.5 } });

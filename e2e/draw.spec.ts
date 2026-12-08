@@ -150,7 +150,7 @@ test("shows a calm reload note when a peer sends legacy pre-v2 draw frames", asy
   const adaCtx = await browser.newContext();
   const benCtx = await browser.newContext();
   try {
-    // Capture Ben's real WebRTC "draw" channel so we can send one legacy main-format frame over it.
+    // Capture Ben's real WebRTC "draw" channel and suppress v2 `hi` so Ben behaves like an older `main` tab.
     await benCtx.addInitScript(() => {
       const tracked: { dc: RTCDataChannel; share: string }[] = [];
       (window as unknown as { __drawChannels: typeof tracked }).__drawChannels = tracked;
@@ -158,7 +158,8 @@ test("shows a calm reload note when a peer sends legacy pre-v2 draw frames", asy
       RTCDataChannel.prototype.send = function (data: unknown) {
         if (this.label === "draw" && typeof data === "string") {
           try {
-            const m = JSON.parse(data) as { s?: unknown };
+            const m = JSON.parse(data) as { t?: unknown; s?: unknown };
+            if (m.t === "hi") return;
             if (typeof m.s === "string" && !tracked.some((e) => e.dc === this)) tracked.push({ dc: this, share: m.s });
           } catch {
             // ignore
