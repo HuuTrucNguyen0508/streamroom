@@ -479,44 +479,72 @@ mod tests {
     fn drag_frame_at_4k() {
         use std::{hint::black_box, time::Instant};
 
-        let mut board = Board::default();
-        for author in 0..5 {
-            for stroke in 0..10 {
-                let points = (0..1000)
-                    .flat_map(|i| {
-                        let x = 0.02 + i as f32 * 0.00095;
-                        let y = (author * 10 + stroke) as f32 * 0.019 + 0.02 + (i as f32 * 0.05).sin() * 0.008;
-                        [x, y]
-                    })
-                    .collect();
-                let id = author.to_string();
-                board.apply(&id, "", [80, 146, 230], Mark::Pts { g: stroke + 1, new: true, points }, 0.0);
-                board.apply(&id, "", [80, 146, 230], Mark::Up { g: stroke + 1 }, 0.0);
+        let blue = [80, 146, 230];
+        let orange = [235, 144, 71];
+        let mut met_budget = true;
+        for scale in [1.0, 2.0] {
+            let mut board = Board::default();
+            for author in 0..5 {
+                for stroke in 0..10 {
+                    if author == 4 && stroke >= 8 {
+                        continue;
+                    }
+                    let points = (0..1000)
+                        .flat_map(|i| {
+                            let x = 0.02 + i as f32 * 0.00095;
+                            let y = (author * 10 + stroke) as f32 * 0.019 + 0.02 + (i as f32 * 0.05).sin() * 0.008;
+                            [x, y]
+                        })
+                        .collect();
+                    let id = author.to_string();
+                    let g = stroke + 1;
+                    assert!(board.apply(&id, "", blue, Mark::Pts { g, new: true, points }, 0.0));
+                    assert!(board.apply(&id, "", blue, Mark::Up { g }, 0.0));
+                }
             }
-        }
-        let marks = board.visible(0.0, None, None);
-        assert_eq!(marks.iter().flat_map(|m| &m.strokes).map(|s| s.points.len() / 2).sum::<usize>(), 50_000);
 
-        let mut renderer = Renderer::new(None);
-        let mut pixmap = Pixmap::new(3840, 2160).unwrap();
-        let mut canvas = vec![0; pixmap.data().len()];
-        let mut times = Vec::new();
-        for frame in 0..=20 {
-            let points = [0.1, 0.2, 0.6, 0.25 + frame as f32 * 0.005];
-            let scene = Scene { marks: &marks, provisional: Some((&points, [235, 144, 71])), toolbar: None };
-            let start = Instant::now();
-            renderer.paint(&mut pixmap, &scene, 1.0);
-            for (dst, src) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(pixmap.data().as_chunks::<4>().0) {
-                *dst = [src[2], src[1], src[0], src[3]];
+            let mut sharer = Renderer::new(None);
+            let mut friend = Renderer::new(None);
+            let mut pixmap = Pixmap::new(3840, 2160).unwrap();
+            let mut canvas = vec![0; pixmap.data().len()];
+            let mut times = [Vec::new(), Vec::new()];
+            for frame in 0..=20 {
+                let x = 0.1 + frame as f32 * 0.015;
+                let local = [0.1, 0.92, x, 0.92];
+                let mark = if frame == 0 { Mark::Down { g: 1, x, y: 0.92 } } else { Mark::Line { g: 1, x, y: 0.92 } };
+                assert!(board.apply("friend", "", orange, mark, 0.0));
+                for (i, renderer) in [&mut sharer, &mut friend].into_iter().enumerate() {
+                    let start = Instant::now();
+                    let marks =
+                        board.visible(6000.0, None, (i == 0).then(|| board.stroke_serial("friend", 1)).flatten());
+                    let scene =
+                        Scene { marks: &marks, provisional: (i == 0).then_some((&local[..], orange)), toolbar: None };
+                    renderer.paint(&mut pixmap, &scene, scale);
+                    for (dst, src) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(pixmap.data().as_chunks::<4>().0) {
+                        *dst = [src[2], src[1], src[0], src[3]];
+                    }
+                    black_box(&canvas);
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let count = marks.iter().flat_map(|m| &m.strokes).map(|s| s.points.len() / 2).sum::<usize>();
+                    assert_eq!(count, 48_000 + i * (frame + 1));
+                    let offset = ((1987 * 3840) + (3840.0 * x) as usize) * 4;
+                    assert!(canvas[offset + 2] > 170);
+                    if frame > 0 {
+                        times[i].push(ms);
+                    }
+                }
             }
-            black_box(&canvas);
-            if frame != 0 {
-                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            for (name, samples) in ["sharer", "friend"].into_iter().zip(&mut times) {
+                samples.sort_by(f64::total_cmp);
+                let median = (samples[9] + samples[10]) / 2.0;
+                eprintln!(
+                    "4K scale {scale} {name}, 48k retained points, ms: min {:.3}, median {median:.3}, max {:.3}",
+                    samples[0], samples[19]
+                );
+                met_budget &= median < 16.0;
             }
-            assert!(canvas.iter().skip(3).step_by(4).any(|&a| a > 0));
         }
-        times.sort_by(f64::total_cmp);
-        eprintln!("4K drag frame, 50,000 committed points, ms: {times:.3?}");
+        assert!(met_budget, "the release median must fit the 16 ms frame budget");
     }
 
     fn rgba_at(p: &Pixmap, x: u32, y: u32) -> (u8, u8, u8, u8) {
