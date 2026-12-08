@@ -1,7 +1,7 @@
 // Signaling protocol shared by the server and the browser.
 // Everything that crosses the wire is parsed here; the rest of the code trusts these types.
 
-import { BOARD_MAX_UPDATE_BASE64, isBoardUpdate } from "./board.ts";
+import { BOARD_MAX_UPDATE_BASE64, BOARD_SPLIT_ID_RE, MAX_BOARD_SPLIT_PIECES, isBoardUpdate } from "./board.ts";
 
 /** Seats per room: the host picks a number when creating it. Mesh calls get heavy past ~10. */
 export const DEFAULT_SEATS = 3;
@@ -14,7 +14,7 @@ export function parseSeats(v: unknown): number | null {
   return typeof n === "number" && Number.isInteger(n) && n >= MIN_SEATS && n <= MAX_SEATS ? n : null;
 }
 export const MAX_NON_BOARD_MESSAGE_BYTES = 64 * 1024;
-export const MAX_MESSAGE_BYTES = BOARD_MAX_UPDATE_BASE64 + 128;
+export const MAX_MESSAGE_BYTES = BOARD_MAX_UPDATE_BASE64 + 256;
 /** Clients ping this often. */
 export const PING_INTERVAL_MS = 20_000;
 /**
@@ -146,7 +146,8 @@ export type ClientMessage =
    * `keep`: a live tab reconnecting after a drop asks to keep its member id, so friends' file cards
    * and screen pins still point at it. A reload never sends it: its files and links are gone.
    */
-  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string }
+  /** `voter`: the browser's voter secret, shared by its tabs; see `voterKey`. */
+  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string; voter?: string; boardVersion?: number }
   | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
@@ -157,15 +158,21 @@ export type ClientMessage =
 export type JoinError = "full" | "locked";
 export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | "slow_down";
 
+/** Groups pieces of one split notes edit so the server validates and commits them atomically. */
+export interface BoardSplit {
+  id: string;
+  index: number;
+  count: number;
+}
 /** One base64 Yjs update with a sequence number local to the tab. */
-export type BoardUpdate = { t: "board"; seq: number; generation: number; update: string };
-export type BoardRejection = { code: "board_full" | "board_invalid"; message: string };
+export type BoardUpdate = { t: "board"; seq: number; generation: number; update: string; split?: BoardSplit };
+export type BoardRejection = { code: "board_full" | "board_invalid" | "board_upgrade"; message: string };
 /** The last batch settled for this writer, in the generation it was sent from. */
 export type BoardSettlement = Pick<BoardUpdate, "seq" | "generation"> & ({ code: "ok" } | BoardRejection);
 /** The current Yjs history and the receiving tab's last settled batch. */
-export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null };
+export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null; ballotRev?: number };
 export type BoardReply =
-  | { t: "board-reply"; seq: number; code: "ok" }
+  | { t: "board-reply"; seq: number; code: "ok"; ballotRev?: number }
   | { t: "board-reply"; seq: number; code: "board_slow_down" }
   | ({ t: "board-reply"; seq: number; code: "board_stale" } & BoardSnapshot)
   | ({ t: "board-reply"; seq: number } & BoardRejection & BoardSnapshot);
@@ -175,7 +182,7 @@ export type ServerMessage =
    * `board`: the room's whole board as one update. `boardEpoch` names this room's lifetime: a room
    * that emptied and started again at the same invite has a new one, and a board of its own.
    */
-  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null }
+  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null; boardSplitStaging?: true; boardBallotRev?: number }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
   /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
@@ -323,10 +330,12 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const name = cleanName(v.name);
       const state = parseState(v.state);
       if (!isRoomId(v.room) || name === null || state === null) return null;
-      const { boardWriter } = v;
+      const { boardWriter, voter, boardVersion } = v;
       if (boardWriter !== undefined && (typeof boardWriter !== "string" || !ID_128_RE.test(boardWriter))) return null;
+      if (voter !== undefined && (typeof voter !== "string" || !ID_128_RE.test(voter))) return null;
+      if (boardVersion !== undefined && (typeof boardVersion !== "number" || !Number.isSafeInteger(boardVersion) || boardVersion < 1)) return null;
       const resume = typeof v.resume === "string" && TOKEN_RE.test(v.resume) ? v.resume : null;
-      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}) };
+      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}), ...(voter ? { voter } : {}), ...(boardVersion !== undefined ? { boardVersion } : {}) };
     }
     case "signal": {
       const data = parseSignal(v.data);
@@ -343,12 +352,22 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       const body = parseChatBody(v.body);
       return body === null ? null : { t: "chat", body };
     }
-    case "board":
-      return typeof v.seq === "number" && Number.isSafeInteger(v.seq) && v.seq > 0
-          && typeof v.generation === "number" && Number.isSafeInteger(v.generation) && v.generation >= 0
-          && isBoardUpdate(v.update)
-        ? { t: "board", seq: v.seq, generation: v.generation, update: v.update }
-        : null;
+    case "board": {
+      if (typeof v.seq !== "number" || !Number.isSafeInteger(v.seq) || v.seq <= 0
+        || typeof v.generation !== "number" || !Number.isSafeInteger(v.generation) || v.generation < 0
+        || !isBoardUpdate(v.update)) return null;
+      let split: BoardSplit | undefined;
+      if (v.split !== undefined) {
+        if (!isObject(v.split)
+          || typeof v.split.id !== "string" || !BOARD_SPLIT_ID_RE.test(v.split.id)
+          || typeof v.split.index !== "number" || !Number.isSafeInteger(v.split.index) || v.split.index < 0
+          || typeof v.split.count !== "number" || !Number.isSafeInteger(v.split.count)
+          || v.split.count < 2 || v.split.count > MAX_BOARD_SPLIT_PIECES
+          || v.split.index >= v.split.count) return null;
+        split = { id: v.split.id, index: v.split.index, count: v.split.count };
+      }
+      return { t: "board", seq: v.seq, generation: v.generation, update: v.update, ...(split ? { split } : {}) };
+    }
     case "ping":
       return { t: "ping" };
     default:

@@ -28,18 +28,40 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm cf:typecheck
       - run: pnpm test
+        env:
+          WRANGLER_SEND_METRICS: "false"
       - run: pnpm build
       - name: Bun server smoke test
         run: |
-          HOST_PASSPHRASE=ci-smoke PORT=18080 bun src/server/main.ts &
+          rooms_dir="$(mktemp -d)"
+          ROOMS_FILE="$rooms_dir/rooms.json" HOST_PASSPHRASE=ci-smoke PORT=18080 bun src/server/main.ts &
           server_pid=$!
-          trap 'kill "$server_pid"; wait "$server_pid" || true' EXIT
+          trap 'kill "$server_pid"; wait "$server_pid" || true; rm -rf "$rooms_dir"' EXIT
           for attempt in $(seq 1 30); do
             if curl --fail http://127.0.0.1:18080/healthz; then break; fi
             sleep 1
           done
           curl --fail http://127.0.0.1:18080/healthz
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/ice)" = 403
+      - name: Board and Votes headless e2e
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          for spec in e2e/board.spec.ts e2e/votes.spec.ts; do
+            rooms_dir="$(mktemp -d)"
+            ROOMS_FILE="$rooms_dir/rooms.json" HOST_PASSPHRASE=streamroom-test-only TURN_SECRET="" PORT=8099 bun src/server/main.ts &
+            server_pid=$!
+            trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; rm -rf "$rooms_dir"' EXIT
+            for attempt in $(seq 1 30); do
+              if curl -sf http://127.0.0.1:8099/healthz >/dev/null; then break; fi
+              sleep 0.5
+            done
+            curl --fail http://127.0.0.1:8099/healthz
+            E2E_BASE_URL=http://127.0.0.1:8099 E2E_HOST_PASSPHRASE=streamroom-test-only pnpm exec playwright test "$spec"
+            kill "$server_pid"
+            wait "$server_pid" || true
+            rm -rf "$rooms_dir"
+            trap - EXIT
+          done
       - run: pnpm cf:check
       - run: docker build .
 

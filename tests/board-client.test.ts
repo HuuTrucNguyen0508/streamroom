@@ -1,9 +1,9 @@
 import * as Y from "yjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
-import { BOARD_COMPACT_POSITION, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { BOARD_COMPACT_POSITION, BOARD_PROTOCOL_VERSION, BOARD_SPLIT_TIMEOUT_MS, MAX_BOARD_ITEMS, MAX_BOARD_NEW_CLIENTS, MAX_BOARD_OWNERS, MAX_BOARD_UPDATE_BYTES, MAX_BOARD_UPDATE_DELETE_RANGES, MAX_BOARD_UPDATE_STRUCTS, MAX_BOARD_WRITERS, MAX_ITEM_TEXT, MAX_NOTES, fromBase64, toBase64 } from "../src/shared/board.ts";
 import { RESUME_GRACE_MS, type BoardReply, type BoardUpdate, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
-import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, Board, boardMarkdown, mapIndex, type NotesChange } from "../src/web/rtc/board.ts";
+import { BOARD_ACK_MS, BOARD_FLUSH_MS, BOARD_SAVING_MS, MAX_BOARD_PENDING_BYTES, REFUSALS, Board, boardMarkdown, compositionSplice, mapIndex, mapSplice, type NotesChange } from "../src/web/rtc/board.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const state: MemberState = { muted: false, hasMic: true, share: null };
@@ -49,7 +49,11 @@ function room(now = Date.now) {
     if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
     p.resume = joined.msg.resume;
     deliver(r.effects.filter((e) => e !== joined));
-    p.board.joined(joined.msg.boardEpoch, { board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled });
+    p.board.joined(joined.msg.boardEpoch, {
+      board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled,
+      splitStaging: joined.msg.boardSplitStaging === true,
+      ...(joined.msg.boardBallotRev !== undefined ? { ballotRev: joined.msg.boardBallotRev } : {}),
+    });
   };
 
   return {
@@ -294,6 +298,44 @@ describe("Board sync", () => {
     expect(bo.board.content.notes).toBe("");
   });
 
+  it("splits large offline queues of scattered note edits and checklist adds to stay under update caps", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.editNotes("a".repeat(2000));
+    settle();
+
+    // Go offline and queue 400 scattered note inserts plus 60 checklist item adds (> MAX_BOARD_UPDATE_STRUCTS each).
+    r.drop(bo);
+    let cur = bo.board.content.notes;
+    for (let i = 0; i < 400; i++) {
+      const at = (i * 17) % (cur.length + 1);
+      cur = `${cur.slice(0, at)}b${cur.slice(at)}`;
+      expect(bo.board.editNotes(cur)).toBeNull();
+    }
+    for (let i = 0; i < 60; i++) expect(bo.board.addItem(`Task ${i}`)).toBeNull();
+
+    bo.sent.length = 0;
+    r.rejoin(bo);
+    for (let i = 0; i < 30 && bo.board.unsent; i++) {
+      serverTime += 5_000;
+      settle();
+    }
+    expect(r.errors).toEqual([]);
+    expect(bo.board.unsent).toBe(false);
+    expect(bo.sent.length).toBeGreaterThan(2);
+    for (const { update } of bo.sent) {
+      const decoded = Y.decodeUpdate(fromBase64(update)!);
+      let ranges = 0;
+      for (const list of decoded.ds.clients.values()) ranges += list.length;
+      expect(decoded.structs.length).toBeLessThanOrEqual(MAX_BOARD_UPDATE_STRUCTS);
+      expect(ranges).toBeLessThanOrEqual(MAX_BOARD_UPDATE_DELETE_RANGES);
+    }
+    expect(ada.board.content.notes).toBe(cur);
+    expect(ada.board.content.items).toHaveLength(60);
+  });
+
   it("retries the refused batch in order until both tabs and the server converge", () => {
     let serverTime = 0;
     const r = room(() => serverTime);
@@ -316,7 +358,7 @@ describe("Board sync", () => {
     serverTime += 200;
     settle();
     const server = r.arrive("Server snapshot");
-    for (const board of [ada.board, bo.board, server.board]) expect(board.content).toEqual({ notes: "First, then second", items: [] });
+    for (const board of [ada.board, bo.board, server.board]) expect(board.content).toEqual({ notes: "First, then second", items: [], votes: [] });
     expect(ada.sent[1]).toEqual(ada.sent[0]);
     expect(ada.sent[2]?.seq).toBeGreaterThan(ada.sent[0]!.seq);
     expect(ada.board.pending).toBe(false);
@@ -542,16 +584,20 @@ describe("Board sync", () => {
       vi.advanceTimersByTime(BOARD_FLUSH_MS * 10);
       r.deliverUpdate(seeder, { t: "board", generation: 0, seq: ++seq, update: toBase64(bytes) });
     });
-    seed.transact(() => {
-      notes.insert(0, "字".repeat(MAX_NOTES - 2));
-      seed.getArray("items").push(Array.from({ length: MAX_BOARD_ITEMS }, (_, i) => {
-        const row = new Y.Map();
-        for (const [key, value] of Object.entries({
-          id: String(i), text: `${i}`.padEnd(MAX_ITEM_TEXT, "行"), by: "Seed", done: false, doneBy: null, pos: "V",
-        })) row.set(key, value);
-        return row;
-      }));
-    });
+    seed.transact(() => { notes.insert(0, "字".repeat(MAX_NOTES - 2)); });
+    for (let i = 0; i < MAX_BOARD_ITEMS; i += 30) {
+      const count = Math.min(30, MAX_BOARD_ITEMS - i);
+      seed.transact(() => {
+        seed.getArray("items").push(Array.from({ length: count }, (_, j) => {
+          const row = new Y.Map();
+          const idx = i + j;
+          for (const [key, value] of Object.entries({
+            id: String(idx), text: `${idx}`.padEnd(MAX_ITEM_TEXT, "行"), by: "Seed", done: false, doneBy: null, pos: "V",
+          })) row.set(key, value);
+          return row;
+        }));
+      });
+    }
     let changes = 0;
     while (Y.encodeStateAsUpdate(seed).byteLength < 188 * 1024) {
       seed.transact(() => {
@@ -669,6 +715,525 @@ describe("Board sync", () => {
     expect(ada.board.pending).toBe(true);
   });
 
+  it("keeps split notes edits atomic when the pending budget refuses a later piece", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    // Build > 2048 non-contiguous Yjs note fragments so clearing or replacing must split.
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      const fx = r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+      expect(fx.some((e) => e.kind === "send" && e.to === seed.conn && e.msg.t === "board-reply" && e.msg.code === "ok")).toBe(true);
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const original = "a".repeat(count);
+    expect(ada.board.content.notes).toBe(original);
+
+    // Go offline and fill Ada's queue close to MAX_BOARD_PENDING_BYTES using checklist edits, leaving
+    // room for the first half of a split clear/paste (~6 KiB) but not the whole split (~12 KiB).
+    r.drop(ada);
+    expect(ada.board.addItem("filler")).toBeNull();
+    const itemId = ada.board.content.items[0]!.id;
+    const queuedOf = () => (ada.board as unknown as { queuedBytes: number }).queuedBytes;
+    const queueLenOf = () => (ada.board as unknown as { queue: unknown[] }).queue.length;
+    for (let i = 0; queuedOf() < MAX_BOARD_PENDING_BYTES - 7_500; i++) {
+      const ch = String.fromCharCode(0x4e00 + (i % 1000));
+      expect(ada.board.setItemText(itemId, ch.repeat(MAX_ITEM_TEXT))).toBeNull();
+    }
+    const queueBefore = queueLenOf();
+    const bytesBefore = queuedOf();
+
+    // Attempt a split replacement over the >2048 fragments: must fail atomically with a draft.
+    const attempted = "fresh replacement text";
+    expect(ada.board.editNotes(attempted)).toBe("sync_pending");
+    expect(ada.board.content.notes).toBe(original);
+    expect(queueLenOf()).toBe(queueBefore);
+    expect(queuedOf()).toBe(bytesBefore);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([attempted]);
+
+    // Also attempt a split clear: must fail atomically with an empty-text draft and intact notes.
+    expect(ada.board.editNotes("")).toBe("sync_pending");
+    expect(ada.board.content.notes).toBe(original);
+    expect(queueLenOf()).toBe(queueBefore);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([attempted, ""]);
+
+    // Reconnect and drain: a fresh reader must still see the full untouched notes.
+    r.rejoin(ada);
+    for (let i = 0; i < 40 && ada.board.unsent; i++) {
+      serverTime += 5_000;
+      settle();
+    }
+    expect(ada.board.unsent).toBe(false);
+    const fresh = r.arrive("Fresh");
+    expect(fresh.board.content.notes).toBe(original);
+    expect(ada.board.content.notes).toBe(original);
+  });
+
+  it("restores the full attempted text as a draft when the server refuses a later piece of a split notes edit", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const replacement = "R".repeat(18_000);
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes(replacement)).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    const firstPiece = ada.heldUpdates.shift()!;
+
+    // Deliver piece 1 (pure delete of half the fragments); server holds it without broadcasting or committing.
+    serverTime += 1000;
+    r.deliverUpdate(ada, firstPiece);
+    expect(bo.board.content.notes).toBe("a".repeat(count));
+    // Meanwhile Bo inserts enough text that piece 2's insert pushes notes over MAX_NOTES.
+    bo.board.editNotes(bo.board.content.notes + "B".repeat(3_000));
+    serverTime += 1000;
+    settle();
+
+    // Release piece 2: server refuses with board_full, drops staged piece 1, and Ada gets the full attempted text as a draft.
+    const rest = ada.heldUpdates.splice(0);
+    ada.heldUpdates = null;
+    for (const u of rest) {
+      serverTime += 1000;
+      r.deliverUpdate(ada, u);
+    }
+    settle();
+    const expected = "a".repeat(count) + "B".repeat(3_000);
+    expect(r.arrive("Fresh").board.content.notes).toBe(expected);
+    expect(bo.board.content.notes).toBe(expected);
+    expect(ada.board.content.notes).toBe(expected);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([replacement]);
+    expect(ada.notices[0]).toContain("Couldn't share your notes edit.");
+  });
+
+  it("drops a whole offline split notes replacement atomically when a later piece conflicts on rebase after compaction", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 5200;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const replacement = "Ada's replacement";
+
+    // Ada goes offline and queues a replacement over 5,200 fragmented chars (splits into 4 pieces).
+    r.drop(ada);
+    expect(ada.board.editNotes(replacement)).toBeNull();
+
+    // Bo prepends "BO" and the server compacts to generation 1.
+    serverTime += 1000;
+    expect(bo.board.editNotes("BO" + bo.board.content.notes)).toBeNull();
+    settle();
+    const compactDoc = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c-split-rebase", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    compactDoc.getArray("items").push([compactRow]);
+    const compactor = r.arrive("Compactor");
+    serverTime += 1000;
+    r.deliverUpdate(compactor, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(compactDoc)) });
+    compactDoc.destroy();
+
+    // Ada rejoins: the conflicting split replacement must drop as a whole, leaving all 5,202 chars intact.
+    serverTime += 1000;
+    r.rejoin(ada);
+    for (let i = 0; i < 10 && ada.board.unsent; i++) {
+      serverTime += 1000;
+      settle();
+    }
+    const expected = "BO" + "a".repeat(count);
+    expect(r.arrive("Fresh").board.content.notes).toBe(expected);
+    expect(bo.board.content.notes).toBe(expected);
+    expect(ada.board.content.notes).toBe(expected);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([replacement]);
+  });
+
+  it("replays a whole split notes edit on compaction while a non-final piece is in flight with no prior receipt", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    // Ada has no prior receipt; her first board write is a split notes replacement.
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes("Replaced cleanly")).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    expect(ada.heldUpdates[0]!.split).toMatchObject({ index: 0 });
+    expect(ada.heldUpdates[0]!.split!.count).toBeGreaterThan(1);
+
+    // Another member compacts the board to generation 1 while piece 0 is still in flight.
+    const compactDoc = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c-nonfinal-split", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    compactDoc.getArray("items").push([compactRow]);
+    const compactor = r.arrive("Compactor");
+    serverTime += 1000;
+    r.deliverUpdate(compactor, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(compactDoc)) });
+    compactDoc.destroy();
+
+    // Release the held gen-0 piece 0 (stale) and let the replayed gen-1 split settle.
+    const held = ada.heldUpdates;
+    ada.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(ada, u);
+    for (let i = 0; i < 10 && ada.board.unsent; i++) {
+      serverTime += 1000;
+      settle();
+    }
+
+    expect(ada.board.content.notes).toBe("Replaced cleanly");
+    expect(bo.board.content.notes).toBe("Replaced cleanly");
+    expect(r.arrive("Fresh").board.content.notes).toBe("Replaced cleanly");
+    expect(ada.board.refusedNotes).toEqual([]);
+    expect(ada.notices).toEqual([]);
+  });
+
+  it("recovers automatically when a >15 s stall between split pieces expires server staging", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes("Recovered after stall")).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    const piece0 = ada.heldUpdates.shift()!;
+    expect(piece0.split).toMatchObject({ index: 0 });
+    // Deliver piece 0 so it stages on the server and queues piece 1.
+    r.deliverUpdate(ada, piece0);
+    vi.advanceTimersByTime(5);
+    expect(ada.heldUpdates).toHaveLength(1);
+    expect(ada.heldUpdates[0]!.split).toMatchObject({ index: 1 });
+
+    // Stall past BOARD_SPLIT_TIMEOUT_MS on a live socket, then deliver piece 1 and let recovery finish.
+    serverTime += BOARD_SPLIT_TIMEOUT_MS + 1000;
+    const held = ada.heldUpdates;
+    ada.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(ada, u);
+    for (let i = 0; i < 10 && ada.board.unsent; i++) {
+      serverTime += 1000;
+      settle();
+    }
+
+    expect(ada.board.content.notes).toBe("Recovered after stall");
+    expect(bo.board.content.notes).toBe("Recovered after stall");
+    expect(r.arrive("Fresh").board.content.notes).toBe("Recovered after stall");
+    expect(ada.board.refusedNotes).toEqual([]);
+    expect(ada.notices).toEqual([]);
+  });
+
+  it("keeps a split notes edit as a draft instead of sending pieces to an old server without split staging", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    // Connect a new Board to a simulated old server (joined omits boardSplitStaging).
+    const sentToOld: BoardUpdate[] = [];
+    const oldNotices: string[] = [];
+    const newClient = new Board({
+      send: (u) => { sentToOld.push(u); },
+      changed: () => {},
+      notice: (m) => { oldNotices.push(m); },
+      name: () => "Ada",
+    });
+    const initial = r.rooms.join("probe-old", ROOM, "Probe", state, null);
+    const joinedMsg = initial.effects.find((e) => e.kind === "send" && e.to === "probe-old" && e.msg.t === "joined");
+    if (joinedMsg?.kind !== "send" || joinedMsg.msg.t !== "joined") throw new Error("join failed");
+    r.rooms.leave("probe-old", true);
+    newClient.joined(joinedMsg.msg.boardEpoch, {
+      board: joinedMsg.msg.board, generation: joinedMsg.msg.boardGeneration, settled: null,
+    });
+
+    // Sol's repro: replacing 2,600 fragmented chars with 18,000 chars must stay a draft and send nothing.
+    const bigReplacement = "R".repeat(18_000);
+    expect(newClient.editNotes(bigReplacement)).toBe("split_unsupported");
+    settle();
+    expect(sentToOld).toEqual([]);
+    expect(newClient.content.notes).toBe("a".repeat(count));
+    expect(newClient.refusedNotes.map((d) => d.text)).toEqual([bigReplacement]);
+    expect(newClient.unsent).toBe(false);
+
+    // Also verify: a queued offline split from a new server turns into a draft with notice if rejoining an old server.
+    const ada = r.arrive("Ada");
+    r.drop(ada);
+    expect(ada.board.editNotes(bigReplacement)).toBeNull();
+    ada.sent.length = 0;
+    ada.board.joined(joinedMsg.msg.boardEpoch, {
+      board: joinedMsg.msg.board, generation: joinedMsg.msg.boardGeneration, settled: null,
+    });
+    settle();
+    expect(ada.sent).toEqual([]);
+    expect(ada.board.content.notes).toBe("a".repeat(count));
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([bigReplacement]);
+    expect(ada.notices).toEqual([REFUSALS.split_unsupported]);
+    expect(ada.board.unsent).toBe(false);
+  });
+
+  it("handles a board_upgrade refusal cleanly without data loss or a retry loop", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    ada.board.editNotes("original");
+    settle();
+
+    // Simulate an old client (boardVersion = 1) connecting to the new server and trying to edit notes.
+    const oldSent: BoardUpdate[] = [];
+    const oldNotices: string[] = [];
+    const oldBoard = new Board({
+      send: (u) => {
+        oldSent.push(u);
+        for (const e of r.rooms.board("old-conn", u)) {
+          if (e.kind === "send" && e.to === "old-conn" && e.msg.t === "board-reply") oldBoard.reply(e.msg);
+        }
+      },
+      changed: () => {},
+      notice: (m) => { oldNotices.push(m); },
+      name: () => "Old",
+    });
+    const joinRes = r.rooms.join("old-conn", ROOM, "Old", state, null, false, oldBoard.writerId, undefined, 1);
+    const joinedMsg = joinRes.effects.find((e) => e.kind === "send" && e.to === "old-conn" && e.msg.t === "joined");
+    if (joinedMsg?.kind !== "send" || joinedMsg.msg.t !== "joined") throw new Error("join failed");
+    oldBoard.joined(joinedMsg.msg.boardEpoch, {
+      board: joinedMsg.msg.board, generation: joinedMsg.msg.boardGeneration, settled: null,
+      splitStaging: joinedMsg.msg.boardSplitStaging === true,
+    });
+    expect(BOARD_PROTOCOL_VERSION).toBeGreaterThan(1);
+
+    expect(oldBoard.editNotes("old tab edit")).toBeNull();
+    settle();
+    settle();
+    expect(oldSent).toHaveLength(1);
+    expect(oldBoard.unsent).toBe(false);
+    expect(oldBoard.content.notes).toBe("original");
+    expect(ada.board.content.notes).toBe("original");
+    expect(oldBoard.refusedNotes.map((d) => d.text)).toEqual(["old tab edit"]);
+    expect(oldNotices).toEqual(["Couldn't share your notes edit. Refresh the page to keep editing the board."]);
+  });
+
+  it("restarts an interrupted split notes replacement cleanly after disconnecting mid-split", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 2600;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const replacement = "cleanly replaced after drop";
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes(replacement)).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    const firstPiece = ada.heldUpdates.shift()!;
+
+    // Piece 0 is staged on the server, then Ada drops before piece 1 is sent.
+    serverTime += 1000;
+    r.deliverUpdate(ada, firstPiece);
+    expect(bo.board.content.notes).toBe("a".repeat(count));
+    r.drop(ada);
+    ada.heldUpdates = null;
+
+    // On rejoin, Ada rebases and replays the full replacement atomically from piece 0.
+    serverTime += 1000;
+    r.rejoin(ada);
+    for (let i = 0; i < 10 && ada.board.unsent; i++) {
+      serverTime += 1000;
+      settle();
+    }
+    expect(ada.board.unsent).toBe(false);
+    expect(r.arrive("Fresh").board.content.notes).toBe(replacement);
+    expect(bo.board.content.notes).toBe(replacement);
+    expect(ada.board.content.notes).toBe(replacement);
+    expect(ada.board.refusedNotes).toEqual([]);
+  });
+
+  it("drops remaining pieces and keeps the full attempted draft when the first piece of a split notes edit is refused", () => {
+    let serverTime = 0;
+    const r = room(() => serverTime);
+    const seed = r.arrive("Seed");
+    const doc = new Y.Doc();
+    let seq = 1;
+    const count = 5200;
+    for (let i = 0; i < count; i += 100) {
+      let delta: Uint8Array | undefined;
+      const capture = (u: Uint8Array) => { delta = u; };
+      doc.on("update", capture);
+      doc.transact(() => {
+        const notes = doc.getText("notes");
+        for (let j = 0; j < 100; j++) {
+          notes.insert(notes.length, "ab");
+          notes.delete(notes.length - 1, 1);
+        }
+      });
+      doc.off("update", capture);
+      serverTime += 1000;
+      r.rooms.board(seed.conn, { t: "board", generation: 0, seq: seq++, update: toBase64(delta!) });
+    }
+    doc.destroy();
+
+    const ada = r.arrive("Ada");
+    const original = "a".repeat(count);
+    const replacement = "final full text";
+    ada.heldUpdates = [];
+    expect(ada.board.editNotes(replacement)).toBeNull();
+    vi.advanceTimersByTime(BOARD_FLUSH_MS);
+    expect(ada.heldUpdates).toHaveLength(1);
+    const first = ada.heldUpdates.shift()!;
+
+    // Simulate the server refusing piece 1 (e.g., board_full) while pieces 2..4 are still queued.
+    ada.heldUpdates = null;
+    const snap = r.arrive("Snap");
+    ada.board.reply({
+      t: "board-reply",
+      seq: first.seq,
+      code: "board_full",
+      message: "The board has reached its storage limit.",
+      board: toBase64(Y.encodeStateAsUpdate((snap.board as unknown as { doc: Y.Doc }).doc)),
+      generation: 0,
+      settled: { seq: first.seq, generation: 0, code: "board_full", message: "The board has reached its storage limit." },
+    });
+    settle();
+
+    expect(ada.board.unsent).toBe(false);
+    expect(ada.board.content.notes).toBe(original);
+    expect(r.arrive("Fresh").board.content.notes).toBe(original);
+    expect(ada.board.refusedNotes.map((d) => d.text)).toEqual([replacement]);
+  });
+
   it("holds updates back instead of going over the server's rate limit", () => {
     const r = room();
     const ada = r.arrive("Ada");
@@ -781,6 +1346,508 @@ describe("Board sync", () => {
     expect(bo.content.notes).toBe("Early note");
     bo.close();
   });
+
+  it("keeps a lost offline checklist rewrite as a copyable draft and notifies the writer", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.addItem("Bring snacks");
+    ada.board.addItem("Bring drinks");
+    settle();
+    const [snacks, drinks] = ada.board.content.items;
+
+    r.drop(bo);
+    ada.board.remove(snacks!.id);
+    settle();
+    bo.board.setItemText(snacks!.id, "Bring tacos and salsa");
+    bo.board.setDone(drinks!.id, true);
+    r.rejoin(bo);
+    settle();
+
+    expect(bo.board.content.items).toEqual([{ ...drinks!, done: true, doneBy: "Bo" }]);
+    expect(ada.board.content.items).toEqual(bo.board.content.items);
+    expect(bo.board.refusedItems.map((d) => d.text)).toEqual(["Bring tacos and salsa"]);
+    expect(bo.notices).toEqual(["That checklist item was removed while you were editing it. Your text is saved in Unshared checklist draft."]);
+    bo.board.dismissRefusedItem(bo.board.refusedItems[0]!.id);
+    expect(bo.board.refusedItems).toEqual([]);
+  });
+
+  it("keeps a concurrent checklist rewrite as a draft when the server refuses a write to a removed row", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.addItem("Bring snacks");
+    ada.board.addItem("Bring drinks");
+    settle();
+    const [snacks, drinks] = ada.board.content.items;
+
+    bo.heldUpdates = [];
+    bo.board.setItemText(snacks!.id, "Bring guacamole");
+    bo.board.setDone(drinks!.id, true);
+    settle();
+    ada.board.remove(snacks!.id);
+    settle();
+    const held = bo.heldUpdates;
+    bo.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(bo, u);
+    settle();
+
+    expect(bo.board.content.items).toEqual([{ ...drinks!, done: true, doneBy: "Bo" }]);
+    expect(ada.board.content.items).toEqual(bo.board.content.items);
+    expect(bo.board.refusedItems.map((d) => d.text)).toEqual(["Bring guacamole"]);
+    expect(bo.notices).toEqual(["Couldn't share your checklist edit. That checklist item was removed. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it("keeps authored checklist text when a refused batch also ticks or moves the same row", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.board.addItem("Bring snacks");
+    ada.board.addItem("Bring drinks");
+    settle();
+    const [snacks, drinks] = ada.board.content.items;
+
+    // Bo renames snacks twice and ticks it in one batch while Ada removes snacks.
+    bo.heldUpdates = [];
+    bo.board.setItemText(snacks!.id, "Bring salsa");
+    bo.board.setItemText(snacks!.id, "Bring chips and salsa");
+    bo.board.setDone(snacks!.id, true);
+    settle();
+    ada.board.remove(snacks!.id);
+    settle();
+    const held = bo.heldUpdates;
+    bo.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(bo, u);
+    settle();
+
+    expect(bo.board.content.items).toEqual([drinks!]);
+    expect(bo.board.refusedItems.map((d) => d.text)).toEqual(["Bring chips and salsa"]);
+    expect(bo.notices).toEqual(["Couldn't share your checklist edit. That checklist item was removed. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it.each(["before-ack", "after-ack"] as const)("keeps the losing author's checklist text as a draft on concurrent rename (%s)", (when) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    // Deterministic staging clientID ordering so "before-ack" makes Bo lose at ACK and "after-ack" makes Ada lose after her ACK.
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = when === "before-ack" ? 200_000 : 100_000;
+    stagingOf(bo.board).clientID = when === "before-ack" ? 100_000 : 200_000;
+    ada.board.addItem("Bring snacks");
+    settle();
+    const snacks = ada.board.content.items[0]!;
+
+    // Ada's rename reaches the server and is ACKed before Bo's concurrent rename is released.
+    bo.heldUpdates = [];
+    ada.board.setItemText(snacks.id, "Ada's crisps");
+    bo.board.setItemText(snacks.id, "Bo's nachos");
+    settle();
+    expect(ada.board.unsent).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Ada's crisps");
+    const held = bo.heldUpdates;
+    bo.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(bo, u);
+    settle();
+
+    const expectedWinner = when === "before-ack" ? "Ada's crisps" : "Bo's nachos";
+    const loser = when === "before-ack" ? bo : ada;
+    const winnerTab = when === "before-ack" ? ada : bo;
+    const lostText = when === "before-ack" ? "Bo's nachos" : "Ada's crisps";
+    expect(ada.board.content.items[0]!.text).toBe(expectedWinner);
+    expect(bo.board.content.items[0]!.text).toBe(expectedWinner);
+    expect(loser.board.refusedItems.map((d) => d.text)).toEqual([lostText]);
+    expect(loser.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+    expect(winnerTab.board.refusedItems).toEqual([]);
+
+    // Sequential rename after seeing the settled text must not create a spurious draft.
+    loser.board.dismissRefusedItem(loser.board.refusedItems[0]!.id);
+    loser.notices.length = 0;
+    winnerTab.notices.length = 0;
+    loser.board.setItemText(snacks.id, "Everyone's popcorn");
+    settle();
+    expect(ada.board.content.items[0]!.text).toBe("Everyone's popcorn");
+    expect(bo.board.content.items[0]!.text).toBe("Everyone's popcorn");
+    expect(winnerTab.board.refusedItems).toEqual([]);
+    expect(loser.board.refusedItems).toEqual([]);
+  });
+
+  it.each([false, true])("keeps Ada's acked checklist rename as a draft when a concurrent rename lands while she is offline (compacted: %s)", (compact) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = 100_000;
+    stagingOf(bo.board).clientID = 200_000;
+    ada.board.addItem("Bring snacks");
+    settle();
+    const snacks = ada.board.content.items[0]!;
+
+    // Bo starts a concurrent rename before receiving Ada's rename.
+    bo.heldUpdates = [];
+    ada.board.setItemText(snacks.id, "Ada's crisps");
+    bo.board.setItemText(snacks.id, "Bo's nachos");
+    settle();
+    expect(ada.board.unsent).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Ada's crisps");
+
+    // Ada disconnects before Bo's concurrent rename reaches the server.
+    r.drop(ada);
+    const held = bo.heldUpdates;
+    bo.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(bo, u);
+    settle();
+    expect(bo.board.content.items[0]!.text).toBe("Bo's nachos");
+
+    if (compact) {
+      const seed = new Y.Doc();
+      const compactRow = new Y.Map();
+      for (const [key, value] of Object.entries({
+        id: "c-conc-off", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+      })) compactRow.set(key, value);
+      seed.getArray("items").push([compactRow]);
+      const seeder = r.arrive("Seed");
+      r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+      seed.destroy();
+    }
+
+    r.rejoin(ada);
+    settle();
+    expect(ada.board.content.items.find((i) => i.id === snacks.id)!.text).toBe("Bo's nachos");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it("strips stale tv metadata and keeps Ada's draft when a legacy tab wins a concurrent rename directly", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = 100_000;
+    ada.board.addItem("Bring snacks");
+    settle();
+    const snacks = ada.board.content.items[0]!;
+
+    // Snapshot before Ada's rename so a stale (pre-tv) tab can send a concurrent text-only write.
+    const legacy = new Y.Doc();
+    legacy.clientID = 200_000;
+    Y.applyUpdate(legacy, Y.encodeStateAsUpdate((ada.board as unknown as { doc: Y.Doc }).doc));
+    const legacyConn = "legacy-direct";
+    r.rooms.join(legacyConn, ROOM, "OldTab", state, null);
+
+    // Ada renames and gets ACKed.
+    ada.board.setItemText(snacks.id, "Ada's crisps");
+    settle();
+    expect(ada.board.unsent).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Ada's crisps");
+
+    // Stale tab writes ONLY `text` (no `tv`/`tvBase`) and wins LWW.
+    let legacyUpdate: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyUpdate = u; });
+    legacy.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy chips");
+    const effects = r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 1, update: toBase64(legacyUpdate!) });
+    for (const e of effects) {
+      if (e.kind === "send" && e.to === ada.conn && e.msg.t === "board") ada.board.receive(e.msg.update);
+    }
+    legacy.destroy();
+
+    // Server cleared tv/tvBase, Ada sees Legacy chips and keeps her acked rename as a draft.
+    const fresh = r.arrive("Fresh");
+    const freshRow = (fresh.board as unknown as { doc: Y.Doc }).doc.getArray<Y.Map<unknown>>("items").get(0);
+    expect(freshRow.get("text")).toBe("Legacy chips");
+    expect(freshRow.has("tv")).toBe(false);
+    expect(freshRow.has("tvBase")).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Legacy chips");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it.each([false, true])("does not let a later modern rename inherit stale tv after a legacy overwrite while author is offline (compacted: %s)", (compact) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const cy = r.arrive("Cy");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = 100_000;
+    ada.board.addItem("Bring snacks");
+    settle();
+    const snacks = ada.board.content.items[0]!;
+
+    // Capture pre-rename state for a stale tab before Ada renames.
+    const legacy = new Y.Doc();
+    legacy.clientID = 200_000;
+    Y.applyUpdate(legacy, Y.encodeStateAsUpdate((ada.board as unknown as { doc: Y.Doc }).doc));
+    const legacyConn = "legacy-offline";
+    r.rooms.join(legacyConn, ROOM, "OldTab", state, null);
+
+    ada.board.setItemText(snacks.id, "Ada's crisps");
+    settle();
+    expect(ada.board.unsent).toBe(false);
+    r.drop(ada);
+
+    // Stale tab overwrites text only; server clears tv/tvBase and relays to Cy.
+    let legacyUpdate: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyUpdate = u; });
+    legacy.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy chips");
+    const effects = r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 1, update: toBase64(legacyUpdate!) });
+    for (const e of effects) {
+      if (e.kind === "send" && e.to === cy.conn && e.msg.t === "board") cy.board.receive(e.msg.update);
+    }
+    legacy.destroy();
+    expect(cy.board.content.items[0]!.text).toBe("Legacy chips");
+
+    // Cy (modern) renames the legacy text before Ada reconnects; Cy must not inherit Ada's tv.
+    cy.board.setItemText(snacks.id, "Cy's popcorn");
+    settle();
+    expect(cy.board.content.items[0]!.text).toBe("Cy's popcorn");
+    const cyRow = (cy.board as unknown as { doc: Y.Doc }).doc.getArray<Y.Map<unknown>>("items").get(0);
+    expect(cyRow.get("tvBase")).toEqual([]);
+
+    if (compact) {
+      const seed = new Y.Doc();
+      const compactRow = new Y.Map();
+      for (const [key, value] of Object.entries({
+        id: "c-legacy-off", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+      })) compactRow.set(key, value);
+      seed.getArray("items").push([compactRow]);
+      const seeder = r.arrive("Seed");
+      r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+      seed.destroy();
+    }
+
+    r.rejoin(ada);
+    settle();
+    expect(ada.board.content.items.find((i) => i.id === snacks.id)!.text).toBe("Cy's popcorn");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it("clears orphaned tv and keeps Ada's draft when a modern rename loses text to a legacy write on an unversioned row", () => {
+    const r = room();
+    const legacyConn = "legacy-seed";
+    r.rooms.join(legacyConn, ROOM, "OldTab", state, null);
+    const legacy = new Y.Doc();
+    legacy.clientID = 200_000;
+    let legacyAdd: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyAdd = u; });
+    const legacyRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({ id: "unver-1", text: "Original", done: false, doneBy: null, by: "OldTab", pos: "00w" })) {
+      legacyRow.set(k, v);
+    }
+    legacy.getArray("items").push([legacyRow]);
+    r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 1, update: toBase64(legacyAdd!) });
+
+    const ada = r.arrive("Ada");
+    const cy = r.arrive("Cy");
+    const stagingOf = (b: Board) => (b as unknown as { staging: Y.Doc }).staging;
+    stagingOf(ada.board).clientID = 100_000;
+
+    // Ada holds a concurrent rename while the legacy tab renames first.
+    ada.heldUpdates = [];
+    ada.board.setItemText("unver-1", "Ada's crisps");
+    settle();
+
+    let legacyRename: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyRename = u; });
+    legacy.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy chips");
+    const legacyEffects = r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 2, update: toBase64(legacyRename!) });
+    for (const e of legacyEffects) {
+      if (e.kind === "send" && e.msg.t === "board") {
+        if (e.to === ada.conn) ada.board.receive(e.msg.update);
+        if (e.to === cy.conn) cy.board.receive(e.msg.update);
+      }
+    }
+    legacy.destroy();
+
+    // Release Ada's rename: Ada loses text to legacy (100k < 200k), server strips Ada's orphan tv.
+    const held = ada.heldUpdates.splice(0);
+    ada.heldUpdates = null;
+    for (const u of held) r.deliverUpdate(ada, u);
+    settle();
+
+    const fresh = r.arrive("Fresh");
+    const freshRow = (fresh.board as unknown as { doc: Y.Doc }).doc.getArray<Y.Map<unknown>>("items").get(0);
+    expect(freshRow.get("text")).toBe("Legacy chips");
+    expect(freshRow.has("tv")).toBe(false);
+    expect(freshRow.has("tvBase")).toBe(false);
+    expect(ada.board.content.items[0]!.text).toBe("Legacy chips");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it("detects a conflict when replaying an offline rename onto an unversioned row changed by a legacy tab", () => {
+    const r = room();
+    const legacyConn = "legacy-replay";
+    r.rooms.join(legacyConn, ROOM, "OldTab", state, null);
+    const legacy = new Y.Doc();
+    let legacyUpdate: Uint8Array | undefined;
+    legacy.on("update", (u: Uint8Array) => { legacyUpdate = u; });
+    const legacyRow = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({ id: "unver-2", text: "Original", done: false, doneBy: null, by: "OldTab", pos: "00w" })) {
+      legacyRow.set(k, v);
+    }
+    legacy.getArray("items").push([legacyRow]);
+    r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 1, update: toBase64(legacyUpdate!) });
+
+    const ada = r.arrive("Ada");
+    r.drop(ada);
+    ada.board.setItemText("unver-2", "Ada's crisps");
+
+    // Legacy tab renames the unversioned row while Ada is offline, then compaction forces replay.
+    legacy.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy chips");
+    r.rooms.board(legacyConn, { t: "board", generation: 0, seq: 2, update: toBase64(legacyUpdate!) });
+    legacy.destroy();
+
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c-unver-replay", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+
+    r.rejoin(ada);
+    settle();
+    expect(ada.board.content.items.find((i) => i.id === "unver-2")!.text).toBe("Legacy chips");
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Ada's crisps"]);
+    expect(ada.notices).toEqual(["A friend edited that item at the same time. Your text is saved in Unshared checklist draft."]);
+  });
+
+  it.each(["lost-reply", "reconnect-resend", "compaction-away"] as const)(
+    "does not create a false draft for a sequential rename after %s",
+    (mode) => {
+      const r = room();
+      const ada = r.arrive("Ada");
+      const bo = r.arrive("Bo");
+      ada.board.addItem("Bring snacks");
+      settle();
+      const snacks = ada.board.content.items[0]!;
+
+      if (mode === "lost-reply" || mode === "reconnect-resend") {
+        ada.heldReplies = [];
+        ada.board.setItemText(snacks.id, "Ada's crisps");
+        settle();
+        expect(bo.board.content.items[0]!.text).toBe("Ada's crisps");
+        if (mode === "reconnect-resend") r.drop(ada);
+
+        // Bo sequentially renames Ada's text twice (two separate flushed updates).
+        bo.board.setItemText(snacks.id, "Bo's chips");
+        settle();
+        bo.board.setItemText(snacks.id, "Bo's chips and dip");
+        settle();
+
+        ada.heldReplies = null;
+        if (mode === "lost-reply") {
+          vi.advanceTimersByTime(BOARD_ACK_MS + BOARD_FLUSH_MS);
+        } else {
+          r.rejoin(ada);
+        }
+        settle();
+      } else {
+        // Acked rename, then Ada drops, Bo sequentially renames twice, and compaction runs while away.
+        ada.board.setItemText(snacks.id, "Ada's crisps");
+        settle();
+        expect(ada.board.unsent).toBe(false);
+        r.drop(ada);
+
+        bo.board.setItemText(snacks.id, "Bo's chips");
+        settle();
+        bo.board.setItemText(snacks.id, "Bo's chips and dip");
+        settle();
+
+        const seed = new Y.Doc();
+        const compactRow = new Y.Map();
+        for (const [key, value] of Object.entries({
+          id: "c-seq-away", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+        })) compactRow.set(key, value);
+        seed.getArray("items").push([compactRow]);
+        const seeder = r.arrive("Seed");
+        r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+        seed.destroy();
+
+        r.rejoin(ada);
+        settle();
+      }
+
+      expect(ada.board.content.items.find((i) => i.id === snacks.id)!.text).toBe("Bo's chips and dip");
+      expect(ada.board.refusedItems).toEqual([]);
+      expect(ada.notices).toEqual([]);
+    },
+  );
+
+  it.each([false, true])("gives a notice when a queued move loses both anchors (compacted: %s)", (compact) => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    for (const text of ["Alpha", "Beta", "Gamma"]) ada.board.addItem(text);
+    settle();
+    const [alpha, beta, gamma] = ada.board.content.items;
+
+    r.drop(bo);
+    // Bo moves Alpha down between Beta and Gamma.
+    bo.board.move(alpha!.id, 1);
+    // Ada removes both anchors (Beta and Gamma) and adds Delta.
+    ada.board.remove(beta!.id);
+    ada.board.remove(gamma!.id);
+    ada.board.addItem("Delta");
+    settle();
+
+    if (compact) {
+      const seed = new Y.Doc();
+      const compactRow = new Y.Map();
+      for (const [key, value] of Object.entries({
+        id: "c-move", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+      })) compactRow.set(key, value);
+      seed.getArray("items").push([compactRow]);
+      const seeder = r.arrive("Seed");
+      r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+      seed.destroy();
+    }
+
+    r.rejoin(bo);
+    settle();
+    expect(bo.notices).toEqual(["Couldn't move “Alpha”."]);
+    expect(texts(bo.board)).toEqual(texts(ada.board));
+    expect(texts(ada.board)[0]).toBe("Alpha");
+  });
+
+  it("keeps authored checklist text recoverable after receipt eviction and compaction instead of resurrecting removed rows", () => {
+    const r = room();
+    const ada = r.arrive("Ada");
+    const bo = r.arrive("Bo");
+    ada.heldReplies = [];
+    ada.board.addItem("Bring board games");
+    settle();
+    expect(texts(bo.board)).toEqual(["Bring board games"]);
+    const itemId = bo.board.content.items[0]!.id;
+
+    r.drop(ada);
+    bo.board.remove(itemId);
+    settle();
+
+    for (let i = 0; i < MAX_BOARD_WRITERS; i++) {
+      const conn = `evict-item-${i}`;
+      r.rooms.join(conn, ROOM, "Other", state, null);
+      r.rooms.board(conn, { t: "board", generation: 0, seq: 1, update: "AAA=" });
+      r.rooms.leave(conn, true);
+    }
+    const seed = new Y.Doc();
+    const compactRow = new Y.Map();
+    for (const [key, value] of Object.entries({
+      id: "c-evict", text: "Compact", done: false, doneBy: null, by: "Seed", pos: "V".repeat(BOARD_COMPACT_POSITION),
+    })) compactRow.set(key, value);
+    seed.getArray("items").push([compactRow]);
+    const seeder = r.arrive("Seed");
+    r.deliverUpdate(seeder, { t: "board", generation: 0, seq: 1, update: toBase64(Y.encodeStateAsUpdate(seed)) });
+    seed.destroy();
+
+    ada.heldReplies = null;
+    r.rejoin(ada);
+    settle();
+    expect(texts(bo.board)).toEqual(["Compact"]);
+    expect(texts(ada.board)).toEqual(["Compact"]);
+    expect(ada.board.refusedItems.map((d) => d.text)).toEqual(["Bring board games"]);
+    expect(ada.notices).toEqual(["Couldn't confirm your checklist item. Review it in Unshared checklist draft."]);
+  });
 });
 
 describe("Board limits", () => {
@@ -820,6 +1887,37 @@ describe("mapIndex", () => {
     expect(mapIndex(8, [{ retain: 2 }, { delete: 3 }])).toBe(5);
     expect(mapIndex(3, [{ retain: 2 }, { delete: 3 }])).toBe(2);
     expect(mapIndex(9, [{ delete: 2 }, { retain: 3 }, { insert: "zz" }])).toBe(9);
+  });
+});
+
+describe("compositionSplice", () => {
+  it("uses the compositionstart range so inserting a repeated character does not drift into a peer delete", () => {
+    // Base "x語語y", caret at 1, commit "語" -> "x語語語y" while peer deletes [2,4).
+    const splice = compositionSplice("x語語y", "x語語語y", 1, 1);
+    expect(splice).toEqual({ start: 1, removed: 0, inserted: "語" });
+    expect(mapSplice(splice, [{ retain: 2 }, { delete: 2 }])).toEqual({ start: 1, removed: 0, inserted: "語" });
+    // Selection replacement keeps exact start/removed even when inserted matches surrounding text.
+    expect(compositionSplice("a語b語c", "a語語語c", 2, 3)).toEqual({ start: 2, removed: 1, inserted: "語" });
+  });
+});
+
+describe("mapSplice", () => {
+  it("rejects remote inserts inside a replaced selection and preserves edits outside it", () => {
+    const replaceBC = { start: 1, removed: 2, inserted: "語" }; // replacing "bc" in "abcd"
+    // Remote insert strictly inside "bc" ("abXcd") -> ambiguous overlap, returns null.
+    expect(mapSplice(replaceBC, [{ retain: 2 }, { insert: "X" }])).toBeNull();
+    // Remote delete overlapping "bc" ("abd") -> ambiguous overlap, returns null.
+    expect(mapSplice(replaceBC, [{ retain: 2 }, { delete: 1 }])).toBeNull();
+    // Remote insert right before "bc" ("aXbcd") -> shifts start past X, preserving X ("aX語d").
+    expect(mapSplice(replaceBC, [{ retain: 1 }, { insert: "X" }])).toEqual({ start: 2, removed: 2, inserted: "語" });
+    // Remote insert right after "bc" ("abcYd") -> leaves [1,3) untouched, preserving Y ("a語Yd").
+    expect(mapSplice(replaceBC, [{ retain: 3 }, { insert: "Y" }])).toEqual({ start: 1, removed: 2, inserted: "語" });
+    // Remote delete strictly before "bc" ("bcd") -> shifts start left.
+    expect(mapSplice(replaceBC, [{ delete: 1 }])).toEqual({ start: 0, removed: 2, inserted: "語" });
+    // Caret insert ("hello| world") with remote delete spanning caret -> null.
+    expect(mapSplice({ start: 5, removed: 0, inserted: "你" }, [{ retain: 3 }, { delete: 4 }])).toBeNull();
+    // Caret insert with remote insert before caret -> shifts start right.
+    expect(mapSplice({ start: 5, removed: 0, inserted: "你" }, [{ insert: "! " }])).toEqual({ start: 7, removed: 0, inserted: "你" });
   });
 });
 

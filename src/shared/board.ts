@@ -4,17 +4,31 @@
 export const MAX_BOARD_STATE_BYTES = 256 * 1024;
 export const MAX_BOARD_UPDATE_BYTES = MAX_BOARD_STATE_BYTES;
 export const BOARD_COMPACT_BYTES = MAX_BOARD_STATE_BYTES * 0.75;
+/** After compaction, don't compact for size again until the encoded board grows by at least this much. */
+export const BOARD_COMPACT_GROWTH_BYTES = 32 * 1024;
 export const BOARD_TOKEN_BYTES = 16 * 1024;
 export const BOARD_MAX_UPDATE_BASE64 = Math.ceil(MAX_BOARD_UPDATE_BYTES / 3) * 4;
 export const MAX_BOARD_WRITERS = 256;
 export const MAX_BOARD_OWNERS = 1024;
 export const MAX_BOARD_NEW_CLIENTS = 4;
+/** Per-update Yjs complexity caps: keeps decoding/applying fast and refuses pathological updates. */
+export const MAX_BOARD_UPDATE_STRUCTS = 256;
+export const MAX_BOARD_UPDATE_DELETE_RANGES = 2048;
+/** Atomic split-notes staging bounds on the server. */
+export const BOARD_PROTOCOL_VERSION = 2;
+export const MAX_BOARD_SPLIT_PIECES = 32;
+export const MAX_BOARD_STAGED_BYTES = MAX_BOARD_UPDATE_BYTES * 2;
+export const BOARD_SPLIT_TIMEOUT_MS = 15_000;
+export const BOARD_SPLIT_ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
 export const MAX_BOARD_ITEMS = 100;
 export const MAX_ITEM_TEXT = 200;
 export const MAX_NOTES = 20_000;
 export const MAX_BOARD_POSITION = 15 * 1024;
 export const BOARD_COMPACT_POSITION = 96;
 export const BOARD_POSITION_RE = /^[0-9A-Za-z]+$/;
+/** Checklist item text version nonce and bounded ancestor trail for concurrent-rename detection. */
+export const BOARD_TEXT_VER_RE = /^[A-Za-z0-9_-]{8,32}$/;
+export const MAX_TEXT_ANCESTRY = 32;
 /** Board updates per member: a burst of this many, refilled at one per BOARD_REFILL_MS. */
 export const BOARD_BURST = 30;
 export const BOARD_REFILL_MS = 100;

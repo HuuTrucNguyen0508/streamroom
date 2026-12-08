@@ -35,7 +35,9 @@ import { FileTransfers, downloadKey, type TransfersView } from "./transfers.ts";
 import { DRAW_LABEL, Draw } from "./draw.ts";
 import { Glass } from "./glass.ts";
 import { TokenBucket } from "./bucket.ts";
+import { BOARD_PROTOCOL_VERSION } from "../../shared/board.ts";
 import { Board, type BoardContent } from "./board.ts";
+import { voterKey } from "../../shared/votes.ts";
 
 /** "gone": the room no longer exists (expired, deleted by its host, or lost in a server restart). */
 export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone";
@@ -106,6 +108,9 @@ export interface BoardView extends BoardContent {
   /** Any queued local edit not yet acknowledged by the server. */
   unsent: boolean;
   refusedNotes: Board["refusedNotes"];
+  refusedItems: Board["refusedItems"];
+  refusedVotes: Board["refusedVotes"];
+  uncertainVotes: Board["uncertainVotes"];
   notice: string | null;
 }
 
@@ -291,6 +296,8 @@ export class Call {
   readonly board = new Board({
     send: (message) => this.sig.send(message),
     name: () => this.name,
+    voter: () => this.voterKey,
+    host: () => this.selfId !== null && this.selfId === this.hostId,
     notice: (message) => {
       this.notice = message;
       this.boardNoticeSeq = this.noticeSeq;
@@ -301,6 +308,9 @@ export class Call {
       this.emit();
     },
   });
+  /** Kept by the browser, so this person's tabs and reloads cast one ballot per vote. */
+  private readonly voterSecret = readVoterSecret();
+  private readonly voterKey: string;
   private boardOpen = false;
   private boardUnseen = false;
   private boardNoticeSeq = -1;
@@ -333,6 +343,7 @@ export class Call {
       },
     });
     this.resume = readResume(roomId);
+    this.voterKey = voterKey(roomId, this.voterSecret);
     // A friend pings our screen: we're usually in the shared app, not this tab, so a tone says so.
     this.draw.onEvent((e) => {
       if (e.k !== "mark" || e.msg.t !== "ping" || e.author === this.selfId || e.msg.s !== this.selfId || !this.screen) return;
@@ -400,6 +411,9 @@ export class Call {
         pending: this.board.pending,
         unsent: this.board.unsent,
         refusedNotes: this.board.refusedNotes,
+        refusedItems: this.board.refusedItems,
+        refusedVotes: this.board.refusedVotes,
+        uncertainVotes: this.board.uncertainVotes,
         notice: this.boardNoticeSeq === this.noticeSeq ? this.notice : null,
       },
       members: [...this.remotes.values()].map((r) => ({
@@ -468,7 +482,7 @@ export class Call {
     this.drops = 0;
     if (!(await this.loadIceServers())) console.warn("could not load ICE servers; using what this tab had");
     // A live tab asks to keep its member id; a fresh page (no selfId yet) never does.
-    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, ...(this.selfId !== null ? { keep: true as const } : {}) });
+    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, boardVersion: BOARD_PROTOCOL_VERSION, ...(this.selfId !== null ? { keep: true as const } : {}) });
   }
 
   /**
@@ -581,7 +595,11 @@ export class Call {
         for (const entry of history) this.fetchPreview(entry);
         // Older servers have no board: it stays empty, and edits stay on this tab.
         if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && typeof msg.boardGeneration === "number") {
-          if (this.board.joined(msg.boardEpoch, { board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled })) this.boardUnseen = false;
+          if (this.board.joined(msg.boardEpoch, {
+            board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled,
+            splitStaging: msg.boardSplitStaging === true,
+            ...(typeof msg.boardBallotRev === "number" ? { ballotRev: msg.boardBallotRev } : {}),
+          })) this.boardUnseen = false;
         }
         this.phase = "in-call";
         if (rejoining && arrived > 0 && !seen) this.chatCue();
@@ -1624,6 +1642,20 @@ export class Call {
       out.push(await this.sampler.sample(link.pc, { peerId: remote.info.id, name: remote.info.name, iceRestarts: link.iceRestarts }, labelFor, maxBitrateFor));
     }
     return out;
+  }
+}
+
+/** The browser's voter secret, made on first use. Without storage it lasts as long as the tab. */
+function readVoterSecret(): string {
+  const key = "streamroom:voter";
+  try {
+    const saved = localStorage.getItem(key);
+    if (saved && /^[A-Za-z0-9_-]{22}$/.test(saved)) return saved;
+    const made = randomId(16);
+    localStorage.setItem(key, made);
+    return localStorage.getItem(key) ?? made;
+  } catch {
+    return randomId(16);
   }
 }
 

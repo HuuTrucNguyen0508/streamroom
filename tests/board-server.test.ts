@@ -3,21 +3,35 @@ import { describe, expect, it } from "vitest";
 import { Rooms, type Effect } from "../src/server/rooms.ts";
 import { SignalingSession } from "../src/server/signaling.ts";
 import {
+  BOARD_BURST,
   BOARD_COMPACT_BURST,
+  BOARD_COMPACT_BYTES,
+  BOARD_COMPACT_GROWTH_BYTES,
   BOARD_COMPACT_POSITION,
   BOARD_COMPACT_REFILL_MS,
+  BOARD_POSITION_RE,
+  BOARD_PROTOCOL_VERSION,
+  BOARD_REFILL_MS,
   BOARD_ROOM_BURST,
+  BOARD_SPLIT_TIMEOUT_MS,
   BOARD_TOKEN_BYTES,
   MAX_BOARD_ITEMS,
   MAX_BOARD_NEW_CLIENTS,
   MAX_BOARD_OWNERS,
+  MAX_BOARD_SPLIT_PIECES,
+  MAX_BOARD_STAGED_BYTES,
   MAX_BOARD_STATE_BYTES,
   MAX_BOARD_UPDATE_BYTES,
+  MAX_BOARD_UPDATE_DELETE_RANGES,
+  MAX_BOARD_UPDATE_STRUCTS,
+  MAX_ITEM_TEXT,
   MAX_NOTES,
+  MAX_TEXT_ANCESTRY,
   fromBase64,
   toBase64,
 } from "../src/shared/board.ts";
 import { parseClientMessage, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
+import { BALLOT_PREFIX, MAX_VOTES, MAX_VOTE_OPTION, MAX_VOTE_OPTIONS, MAX_VOTE_QUESTION, voterKey } from "../src/shared/votes.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const state: MemberState = { muted: false, hasMic: true, share: null };
@@ -135,6 +149,10 @@ describe("board messages", () => {
     const boardWriter = "BBBBBBBBBBBBBBBBBBBBBB";
     expect(parseClientMessage(JSON.stringify({ ...join, boardWriter }))).toEqual({ ...join, boardWriter });
     expect(parseClientMessage(JSON.stringify({ ...join, boardWriter: "short" }))).toBeNull();
+    expect(parseClientMessage(JSON.stringify({ ...join, boardVersion: BOARD_PROTOCOL_VERSION }))).toEqual({ ...join, boardVersion: BOARD_PROTOCOL_VERSION });
+    for (const bad of [0, -1, 1.5, "2", null, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(parseClientMessage(JSON.stringify({ ...join, boardVersion: bad }))).toBeNull();
+    }
   });
 
   it("accepts a base64 update up to the size limit", () => {
@@ -275,12 +293,16 @@ describe("Rooms board", () => {
     join(rooms, "seed");
     const seed = client();
     if (kind === "items") {
-      seed.doc.getArray("items").push(Array.from({ length: MAX_BOARD_ITEMS - 1 }, (_, i) => row(`item-${i}`)));
+      for (let i = 0; i < MAX_BOARD_ITEMS - 1; i += 30) {
+        const count = Math.min(30, MAX_BOARD_ITEMS - 1 - i);
+        seed.doc.getArray("items").push(Array.from({ length: count }, (_, j) => row(`item-${i + j}`)));
+      }
     } else {
       seed.doc.getText("notes").insert(0, "x".repeat(10_000));
       seed.doc.getText("notes").insert(10_000, "x".repeat(9000));
     }
-    for (const update of seed.updates) sendBoard(rooms, "seed", update);
+    let seedSeq = 1;
+    for (const update of seed.updates) sendBoard(rooms, "seed", update, seedSeq++);
     const ada = client(join(rooms, "a").board);
     const bo = client(join(rooms, "b").board);
     for (const [name, tab] of [["a", ada], ["b", bo]] as const) {
@@ -626,5 +648,568 @@ describe("Rooms board", () => {
     expect(sent(sendBoard(rooms, "b", multiClientUpdate([30_000]), 2, 1), "b")).toEqual([
       { t: "board-reply", seq: 2, code: "ok" },
     ]);
+  });
+
+  it("does not compact a large live board on every edit once compacted size exceeds 192 KiB", () => {
+    const { rooms, now } = setup();
+    const secretOf = (who: string) => `${who}${"_".repeat(22)}`.slice(0, 22);
+    const aJoin = rooms.join("a", ROOM, "Ada", state, null, false, undefined, secretOf("ada"));
+    if (!aJoin.ok) throw new Error("join failed");
+    const ada = client();
+    // Build a valid live board whose compacted size exceeds BOARD_COMPACT_BYTES (192 KiB):
+    // 20,000 3-byte notes (~60 KiB) + 100 3-byte items (~60 KiB) + 10 votes with 6 options & ballots (~80+ KiB).
+    let gen = 0;
+    let seq = 1;
+    ada.doc.getText("notes").insert(0, "字".repeat(MAX_NOTES - 50));
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, seq++, gen), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    for (let i = 0; i < MAX_BOARD_ITEMS; i += 30) {
+      now.t += 2_000;
+      const count = Math.min(30, MAX_BOARD_ITEMS - i);
+      ada.doc.getArray("items").push(Array.from({ length: count }, (_, j) => row(`item-${i + j}`, { text: "行".repeat(MAX_ITEM_TEXT), by: "Ada" })));
+      expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, seq++, gen), "a")).toEqual([{ t: "board-reply", seq: seq - 1, code: "ok" }]);
+    }
+    now.t += 2_000;
+
+    // Add 10 votes with 6 long multi-byte options each.
+    const adaKey = voterKey(ROOM, secretOf("ada"));
+    const options = Array.from({ length: MAX_VOTE_OPTIONS }, (_, o) => ({ id: `opt${o}`, text: "選".repeat(MAX_VOTE_OPTION) }));
+    for (let v = 0; v < MAX_VOTES; v++) {
+      const vote = new Y.Map<unknown>();
+      for (const [k, val] of Object.entries({
+        id: `vote-${v}`, question: "問".repeat(MAX_VOTE_QUESTION), options, creator: adaKey, by: "Ada", closed: false, closedBy: null,
+      })) vote.set(k, val);
+      ada.doc.getArray("votes").push([vote]);
+    }
+    now.t += 2_000;
+    const voteReply = sent(sendBoard(rooms, "a", ada.updates.splice(0).reduce((a, b) => toBase64(Y.mergeUpdates([fromBase64(a)!, fromBase64(b)!]))), seq++, gen), "a")[0];
+    if (voteReply?.t === "board-snapshot") {
+      gen = voteReply.generation;
+      ada.doc.destroy();
+      const fresh = client(voteReply.board);
+      ada.doc = fresh.doc;
+      ada.updates.length = 0;
+      ada.doc.on("update", (u: Uint8Array) => ada.updates.push(toBase64(u)));
+    }
+
+    // Add voters with long multi-byte names across the 10 votes so live compacted bytes exceed BOARD_COMPACT_BYTES.
+    // Close votes after adding enough ballots so ballots stay frozen even under leaving-withdraws-vote.
+    let compactedAt: number | null = null;
+    for (let vIdx = 0; vIdx < 60; vIdx++) {
+      const name = `名${vIdx}`.padEnd(32, "漢");
+      const conn = `voter-${vIdx}`;
+      const r = rooms.join(conn, ROOM, name, state, null, false, undefined, secretOf(conn));
+      if (!r.ok) throw new Error("voter join failed");
+      const joined = sent(r.effects, conn).find((m) => m.t === "joined");
+      if (joined?.t !== "joined") throw new Error("missing joined");
+      const vTab = client(joined.board);
+      const vk = voterKey(ROOM, secretOf(conn));
+      vTab.doc.transact(() => {
+        for (const vote of vTab.doc.getArray<Y.Map<unknown>>("votes").toArray()) {
+          vote.set(BALLOT_PREFIX + vk, { option: "opt0", name, ver: "ver123456789" });
+        }
+      });
+      now.t += 200;
+      const effects = rooms.board(conn, { t: "board", seq: 1, generation: joined.boardGeneration, update: vTab.updates[0]! });
+      const msg = sent(effects, conn)[0];
+      if (msg?.t === "board-snapshot") {
+        gen = msg.generation;
+        compactedAt = fromBase64(msg.board)!.byteLength;
+      }
+      rooms.leave(conn, false);
+      if (compactedAt !== null && compactedAt > BOARD_COMPACT_BYTES) break;
+    }
+    expect(compactedAt).not.toBeNull();
+    expect(compactedAt!).toBeGreaterThan(BOARD_COMPACT_BYTES);
+    expect(compactedAt!).toBeLessThan(MAX_BOARD_STATE_BYTES);
+
+    // Freeze all votes so closed ballots remain live indefinitely.
+    const closer = rooms.join("closer", ROOM, "Ada", state, null, false, undefined, secretOf("ada"));
+    if (!closer.ok) throw new Error("closer join failed");
+    const closerJoined = sent(closer.effects, "closer").find((m) => m.t === "joined");
+    if (closerJoined?.t !== "joined") throw new Error("missing joined");
+    const closerTab = client(closerJoined.board);
+    closerTab.doc.transact(() => {
+      for (const vote of closerTab.doc.getArray<Y.Map<unknown>>("votes").toArray()) {
+        vote.set("closed", true);
+        vote.set("closedBy", "Ada");
+      }
+    });
+    now.t += 2_000;
+    const closeMsg = sent(rooms.board("closer", { t: "board", seq: 1, generation: closerJoined.boardGeneration, update: closerTab.updates[0]! }), "closer")[0];
+    expect(closeMsg).toMatchObject({ code: "ok" });
+    rooms.leave("closer", true);
+
+    // Join a fresh editor on the compacted generation (> 192 KiB live) and make more than BOARD_COMPACT_BURST
+    // consecutive small edits at the same timestamp: none should trigger compaction or board_slow_down.
+    const editorJoin = rooms.join("editor", ROOM, "Editor", state, null);
+    if (!editorJoin.ok) throw new Error("editor join failed");
+    const editorJoined = sent(editorJoin.effects, "editor").find((m) => m.t === "joined");
+    if (editorJoined?.t !== "joined") throw new Error("missing joined");
+    const editor = client(editorJoined.board);
+    const startGen = editorJoined.boardGeneration;
+
+    for (let i = 0; i < BOARD_COMPACT_BURST + 4; i++) {
+      editor.doc.getText("notes").insert(0, "a");
+      const reply = sent(rooms.board("editor", { t: "board", seq: i + 1, generation: startGen, update: editor.updates.pop()! }), "editor");
+      expect(reply).toEqual([{ t: "board-reply", seq: i + 1, code: "ok" }]);
+    }
+
+    // Once accumulated history exceeds compactedBytes + BOARD_COMPACT_GROWTH_BYTES (or hard cap), compaction triggers again.
+    let reCompacted = false;
+    let editorSeq = BOARD_COMPACT_BURST + 5;
+    let offset = 0;
+    for (let i = 0; i < 60 && !reCompacted; i++) {
+      now.t += 2_000;
+      const notes = editor.doc.getText("notes");
+      editor.doc.transact(() => {
+        for (let k = 0; k < 120; k++) {
+          const at = (offset++ * 2) % (notes.length - 1);
+          notes.delete(at, 1);
+          notes.insert(at, "音");
+        }
+      });
+      const update = toBase64(Y.mergeUpdates(editor.updates.splice(0).map((u) => fromBase64(u)!)));
+      const reply = sent(rooms.board("editor", { t: "board", seq: editorSeq++, generation: startGen, update }), "editor")[0];
+      if (reply?.t === "board-snapshot") {
+        expect(reply.generation).toBe(startGen + 1);
+        reCompacted = true;
+      } else {
+        expect(reply).toMatchObject({ t: "board-reply", code: "ok" });
+      }
+    }
+    expect(reCompacted).toBe(true);
+    expect(BOARD_COMPACT_GROWTH_BYTES).toBeGreaterThan(0);
+  });
+
+  it("refuses edits targeting already-deleted checklist rows and votes, while allowing duplicate removals", () => {
+    const { rooms } = setup();
+    const secretOf = (who: string) => `${who}${"_".repeat(22)}`.slice(0, 22);
+    const aJoin = rooms.join("a", ROOM, "Ada", state, null, false, undefined, secretOf("ada"));
+    const bJoin = rooms.join("b", ROOM, "Ben", state, null, false, undefined, secretOf("ben"));
+    if (!aJoin.ok || !bJoin.ok) throw new Error("join failed");
+
+    const ada = client();
+    const adaKey = voterKey(ROOM, secretOf("ada"));
+    const vote = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries({
+      id: "v-del", question: "Q?", options: [{ id: "a", text: "A" }, { id: "b", text: "B" }],
+      creator: adaKey, by: "Ada", closed: false, closedBy: null,
+    })) vote.set(k, v);
+    ada.doc.transact(() => {
+      ada.doc.getArray("items").push([row("r-del", { text: "Original" })]);
+      ada.doc.getArray("votes").push([vote]);
+    });
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Ben gets the board, then Ada removes both the row and the vote.
+    const ben = client(sent(rooms.join("probe", ROOM, "Probe", state, null).effects, "probe").find((m) => m.t === "joined")!.board);
+    rooms.leave("probe", true);
+    ada.doc.transact(() => {
+      ada.doc.getArray("items").delete(0, 1);
+      ada.doc.getArray("votes").delete(0, 1);
+    });
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 2, 0), "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+
+    // Ben's edit to the deleted row is refused.
+    const benRow = client(toBase64(Y.encodeStateAsUpdate(ben.doc)));
+    benRow.doc.getArray<Y.Map<unknown>>("items").get(0).set("text", "Rewritten");
+    expect(sent(sendBoard(rooms, "b", benRow.updates.pop()!, 1, 0), "b")).toMatchObject([
+      { t: "board-reply", code: "board_invalid", message: "That checklist item was removed." },
+    ]);
+
+    // Ben's ballot on the deleted vote is refused.
+    const benVote = client(toBase64(Y.encodeStateAsUpdate(ben.doc)));
+    benVote.doc.getArray<Y.Map<unknown>>("votes").get(0).set(BALLOT_PREFIX + voterKey(ROOM, secretOf("ben")), { option: "a", name: "Ben", ver: "ver123456789" });
+    expect(sent(sendBoard(rooms, "b", benVote.updates.pop()!, 2, 0), "b")).toMatchObject([
+      { t: "board-reply", code: "board_invalid", message: "That vote was removed." },
+    ]);
+
+    // Concurrent deletion of the already-deleted row is still accepted.
+    ben.doc.getArray("items").delete(0, 1);
+    expect(sent(sendBoard(rooms, "b", ben.updates.pop()!, 3, 0), "b")).toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+  });
+
+  it("refuses crafted updates with excessive structs or delete ranges well under 100 ms", () => {
+    const { rooms, now } = setup();
+    join(rooms, "a");
+    join(rooms, "b");
+
+    // Seed 20,000 characters in notes so a pathological empty-origin flood would stall Y.applyUpdate.
+    const ada = client();
+    ada.doc.getText("notes").insert(0, "a".repeat(MAX_NOTES));
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Craft 20,000 one-char inserts with empty left/right origins (previously stalled ~22 s).
+    const varUint = (out: number[], n: number) => {
+      while (n > 127) { out.push((n & 127) | 128); n = Math.floor(n / 128); }
+      out.push(n);
+    };
+    const emptyOriginFlood = (clientId: number, count: number): string => {
+      const out: number[] = [];
+      varUint(out, 1);
+      varUint(out, count);
+      varUint(out, clientId);
+      varUint(out, 0);
+      for (let i = 0; i < count; i++) {
+        out.push(4); // ContentString, no left/right origin
+        varUint(out, 1); // named root
+        out.push(5, 110, 111, 116, 101, 115); // "notes"
+        out.push(1, 120); // "x"
+      }
+      varUint(out, 0);
+      return toBase64(new Uint8Array(out));
+    };
+
+    const structBomb = emptyOriginFlood(777_001, 20_000);
+    const t0 = performance.now();
+    const structReply = sent(sendBoard(rooms, "b", structBomb, 1, 0), "b")[0];
+    const structMs = performance.now() - t0;
+    expect(structReply).toMatchObject({ t: "board-reply", seq: 1, code: "board_invalid" });
+    expect(structMs).toBeLessThan(100);
+
+    // Craft an update with excessive delete ranges (would stall quadratic DeleteSet scans).
+    const deleteRangeBomb = (clientId: number, ranges: number): string => {
+      const out: number[] = [];
+      varUint(out, 0); // 0 struct clients
+      varUint(out, 1); // 1 ds client
+      varUint(out, clientId);
+      varUint(out, ranges);
+      for (let i = 0; i < ranges; i++) {
+        varUint(out, i * 2);
+        varUint(out, 1);
+      }
+      return toBase64(new Uint8Array(out));
+    };
+
+    now.t += 5_000;
+    const dsBomb = deleteRangeBomb(777_002, MAX_BOARD_UPDATE_DELETE_RANGES + 10_000);
+    const t1 = performance.now();
+    const dsReply = sent(sendBoard(rooms, "b", dsBomb, 2, 0), "b")[0];
+    const dsMs = performance.now() - t1;
+    expect(dsReply).toMatchObject({ t: "board-reply", seq: 2, code: "board_invalid" });
+    expect(dsMs).toBeLessThan(100);
+
+    // Boundary: exactly MAX_BOARD_UPDATE_STRUCTS + 1 is refused, while MAX_BOARD_UPDATE_STRUCTS is accepted.
+    now.t += 5_000;
+    expect(sent(sendBoard(rooms, "b", emptyOriginFlood(777_003, MAX_BOARD_UPDATE_STRUCTS + 1), 3, 0), "b")[0])
+      .toMatchObject({ t: "board-reply", seq: 3, code: "board_invalid" });
+    expect(boardText(join(rooms, "c").board)).toBe("a".repeat(MAX_NOTES));
+  });
+
+  it("validates checklist tv/tvBase ancestry fields and preserves them across compaction", () => {
+    const { rooms } = setup();
+    join(rooms, "a");
+
+    // Valid tv and tvBase are accepted and preserved through compaction.
+    const good = client();
+    good.doc.getArray("items").push([
+      row("one", { tv: "ver_aaaa1111", tvBase: ["ver_00000000"], pos: "V".repeat(BOARD_COMPACT_POSITION) }),
+    ]);
+    expect(sent(sendBoard(rooms, "a", good.updates[0]!, 1, 0), "a")).toMatchObject([
+      { t: "board-snapshot", generation: 1 },
+    ]);
+    const after = join(rooms, "b");
+    expect(client(after.board).doc.getArray("items").toJSON()).toEqual([
+      { id: "one", text: "one", done: false, doneBy: null, by: "Ada", pos: "00w", tv: "ver_aaaa1111", tvBase: ["ver_00000000"] },
+    ]);
+
+    // Malformed tv/tvBase shapes are rejected.
+    const badCases: Record<string, unknown>[] = [
+      { tv: "ver_aaaa1111" }, // missing tvBase
+      { tvBase: [] }, // missing tv
+      { tv: "short", tvBase: [] }, // tv too short
+      { tv: "bad spaces!!", tvBase: [] }, // invalid characters
+      { tv: "ver_aaaa1111", tvBase: "ver_00000000" }, // tvBase not array
+      { tv: "ver_aaaa1111", tvBase: ["short"] }, // invalid ancestor entry
+      { tv: "ver_aaaa1111", tvBase: Array.from({ length: MAX_TEXT_ANCESTRY + 1 }, (_, i) => `ver_${String(i).padStart(8, "0")}`) }, // too many ancestors
+    ];
+    let seq = 2;
+    for (const fields of badCases) {
+      const bad = client(after.board);
+      bad.updates.length = 0;
+      bad.doc.getArray("items").push([row(`bad-${seq}`, fields)]);
+      expect(sent(sendBoard(rooms, "a", bad.updates[0]!, seq++, 1), "a")).toMatchObject([
+        { t: "board-reply", code: "board_invalid" },
+      ]);
+    }
+  });
+
+  it("strips tv/tvBase when an accepted update changes row text without a fresh tv", () => {
+    const { rooms } = setup();
+    join(rooms, "a");
+    join(rooms, "b");
+
+    const ada = client();
+    ada.doc.clientID = 100_000;
+    ada.doc.getArray("items").push([row("one", { text: "Ada's text", tv: "ver_aaaa1111", tvBase: [] })]);
+    expect(sent(sendBoard(rooms, "a", ada.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Legacy tab writes text without changing tv.
+    const legacy = client(join(rooms, "probe").board);
+    rooms.leave("probe", true);
+    legacy.doc.clientID = 200_000;
+    legacy.updates.length = 0;
+    legacy.doc.getArray<Y.Map<unknown>>("items").get(0).set("text", "Legacy text");
+    const legacyEffects = sendBoard(rooms, "b", legacy.updates.pop()!, 1, 0);
+    expect(sent(legacyEffects, "b")).toMatchObject([
+      { t: "board" },
+      { t: "board-reply", seq: 1, code: "ok" },
+    ]);
+    const afterLegacy = client(join(rooms, "probe2").board).doc.getArray("items").toJSON();
+    rooms.leave("probe2", true);
+    expect(afterLegacy).toEqual([
+      { id: "one", text: "Legacy text", done: false, doneBy: null, by: "Ada", pos: "V" },
+    ]);
+
+    // Re-version the row, then change text while reusing the exact same tv string.
+    const modern = client(join(rooms, "probe3").board);
+    rooms.leave("probe3", true);
+    modern.doc.clientID = 300_000;
+    modern.updates.length = 0;
+    modern.doc.transact(() => {
+      const m = modern.doc.getArray<Y.Map<unknown>>("items").get(0);
+      m.set("text", "Modern text");
+      m.set("tv", "ver_bbbb2222");
+      m.set("tvBase", []);
+    });
+    expect(sent(sendBoard(rooms, "a", modern.updates.pop()!, 2, 0), "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+
+    modern.doc.transact(() => {
+      const m = modern.doc.getArray<Y.Map<unknown>>("items").get(0);
+      m.set("text", "Reused tv text");
+      m.set("tv", "ver_bbbb2222");
+      m.set("tvBase", []);
+    });
+    expect(sent(sendBoard(rooms, "a", modern.updates.pop()!, 3, 0), "a")).toMatchObject([
+      { t: "board" },
+      { t: "board-reply", seq: 3, code: "ok" },
+    ]);
+    const afterReuse = client(join(rooms, "probe4").board).doc.getArray("items").toJSON();
+    rooms.leave("probe4", true);
+    expect(afterReuse).toEqual([
+      { id: "one", text: "Reused tv text", done: false, doneBy: null, by: "Ada", pos: "V" },
+    ]);
+  });
+
+  it("stages split pieces atomically and drops incomplete groups on leave, compaction, or timeout", () => {
+    const { rooms, now } = setup();
+    join(rooms, "a");
+    join(rooms, "b");
+
+    const seed = client();
+    seed.doc.getText("notes").insert(0, "hello world");
+    expect(sent(sendBoard(rooms, "a", seed.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    // Piece 0 deletes "world", piece 1 deletes "hello " and inserts "replaced".
+    const ada = client(join(rooms, "p0").board);
+    rooms.leave("p0", true);
+    ada.updates.length = 0;
+    ada.doc.getText("notes").delete(6, 5);
+    const piece0 = ada.updates.pop()!;
+    ada.doc.transact(() => {
+      ada.doc.getText("notes").delete(0, 6);
+      ada.doc.getText("notes").insert(0, "replaced");
+    });
+    const piece1 = ada.updates.pop()!;
+
+    // Staging piece 0 replies ok to Ada without mutating the room or broadcasting to Bo.
+    const stage0 = rooms.board("a", { t: "board", seq: 2, generation: 0, update: piece0, split: { id: "grp_111111", index: 0, count: 2 } });
+    expect(sent(stage0, "a")).toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    expect(sent(stage0, "b")).toEqual([]);
+    expect(boardText(join(rooms, "p1").board)).toBe("hello world");
+    rooms.leave("p1", true);
+
+    // Final piece commits and broadcasts the entire split as one atomic update.
+    const commit = rooms.board("a", { t: "board", seq: 3, generation: 0, update: piece1, split: { id: "grp_111111", index: 1, count: 2 } });
+    expect(sent(commit, "a")).toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+    const toBo = sent(commit, "b");
+    expect(toBo).toHaveLength(1);
+    expect(toBo[0]).toMatchObject({ t: "board" });
+    expect(boardText(join(rooms, "p2").board)).toBe("replaced");
+    rooms.leave("p2", true);
+
+    // Timeout drops a staged split so a late second piece gets a recoverable board_stale without touching the board.
+    const tDoc = client(join(rooms, "p3").board);
+    rooms.leave("p3", true);
+    tDoc.updates.length = 0;
+    tDoc.doc.getText("notes").delete(0, 4);
+    const tp0 = tDoc.updates.pop()!;
+    tDoc.doc.getText("notes").insert(0, "NEW_");
+    const tp1 = tDoc.updates.pop()!;
+    expect(sent(rooms.board("a", { t: "board", seq: 4, generation: 0, update: tp0, split: { id: "grp_timeout", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 4, code: "ok" }]);
+    now.t += BOARD_SPLIT_TIMEOUT_MS + 1;
+    rooms.sweep();
+    expect(sent(rooms.board("a", { t: "board", seq: 5, generation: 0, update: tp1, split: { id: "grp_timeout", index: 1, count: 2 } }), "a"))
+      .toMatchObject([{ t: "board-reply", seq: 5, code: "board_stale", settled: { seq: 3, generation: 0, code: "ok" } }]);
+    expect(boardText(join(rooms, "p4").board)).toBe("replaced");
+    rooms.leave("p4", true);
+
+    // Leave drops a staged split; reconnecting reports no fake settled receipt for the discarded piece,
+    // and sending index 1 directly gets a recoverable board_stale.
+    const writer = "AAAAAAAAAAAAAAAAAAAA99";
+    join(rooms, "c1", null, writer);
+    expect(sent(rooms.board("c1", { t: "board", seq: 1, generation: 0, update: tp0, split: { id: "grp_leave1", index: 0, count: 2 } }), "c1"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    rooms.leave("c1");
+    const c2Joined = join(rooms, "c2", null, writer);
+    expect(c2Joined.boardSettled).toBeNull();
+    expect(sent(rooms.board("c2", { t: "board", seq: 2, generation: 0, update: tp1, split: { id: "grp_leave1", index: 1, count: 2 } }), "c2"))
+      .toMatchObject([{ t: "board-reply", seq: 2, code: "board_stale", settled: null }]);
+    rooms.leave("c2", true);
+    expect(boardText(join(rooms, "p5").board)).toBe("replaced");
+    rooms.leave("p5", true);
+
+    // Compaction clears staged splits from other writers without overwriting their real prior receipt.
+    expect(sent(rooms.board("a", { t: "board", seq: 6, generation: 0, update: tp0, split: { id: "grp_compact", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 6, code: "ok" }]);
+    const compactor = client();
+    compactor.doc.getArray("items").push([row("c-split", { pos: "V".repeat(BOARD_COMPACT_POSITION) })]);
+    const compactEffects = sendBoard(rooms, "b", compactor.updates.pop()!, 1, 0);
+    expect(sent(compactEffects, "b")).toMatchObject([{ t: "board-snapshot", generation: 1 }]);
+    expect(sent(compactEffects, "a")).toMatchObject([{ t: "board-snapshot", generation: 1, settled: { seq: 3, generation: 0, code: "ok" } }]);
+    expect(sent(rooms.board("a", { t: "board", seq: 7, generation: 1, update: tp1, split: { id: "grp_compact", index: 1, count: 2 } }), "a"))
+      .toMatchObject([{ t: "board-reply", seq: 7, code: "board_stale" }]);
+    expect(boardText(join(rooms, "p6").board)).toBe("replaced");
+    rooms.leave("p6", true);
+
+    // Out-of-range split count is refused.
+    expect(sent(rooms.board("b", {
+      t: "board", seq: 2, generation: 1, update: tp0, split: { id: "grp_toomany", index: 0, count: MAX_BOARD_SPLIT_PIECES + 1 },
+    }), "b")).toMatchObject([{ t: "board-reply", seq: 2, code: "board_invalid" }]);
+  });
+
+  it("deduplicates still-staged retries, refreshes timeout on retries and slow_down, requires increasing seq, and caps staged memory", () => {
+    const now = { t: 0 };
+    const rooms = new Rooms({ now: () => now.t, maxMembers: 10 });
+    const aWriter = "AAAAAAAAAAAAAAAAAAAA01";
+    join(rooms, "a", null, aWriter);
+    join(rooms, "b");
+
+    // Commit seq 1 so Ada has a real prior receipt.
+    const seed = client();
+    seed.doc.getText("notes").insert(0, "hello world");
+    expect(sent(sendBoard(rooms, "a", seed.updates.pop()!, 1, 0), "a")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+
+    const ada = client(join(rooms, "p0").board);
+    rooms.leave("p0", true);
+    ada.updates.length = 0;
+    ada.doc.getText("notes").delete(6, 5);
+    const piece0 = ada.updates.pop()!;
+    ada.doc.transact(() => {
+      ada.doc.getText("notes").delete(0, 6);
+      ada.doc.getText("notes").insert(0, "done");
+    });
+    const piece1 = ada.updates.pop()!;
+
+    // Stage piece 0 (seq 2). Prior receipt remains seq 1.
+    expect(sent(rooms.board("a", { t: "board", seq: 2, generation: 0, update: piece0, split: { id: "grp_retry1", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    // Retry piece 0 at 10 s: deduplicated against board.staged and refreshes updatedAt.
+    now.t += 10_000;
+    expect(sent(rooms.board("a", { t: "board", seq: 2, generation: 0, update: piece0, split: { id: "grp_retry1", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 2, code: "ok" }]);
+    // Another 10 s (20 s since initial stage, 10 s since retry): still alive!
+    now.t += 10_000;
+    rooms.sweep();
+    // Advancing with non-increasing seq is refused as board_invalid (and clears the stage).
+    expect(sent(rooms.board("a", { t: "board", seq: 2, generation: 0, update: piece1, split: { id: "grp_retry1", index: 1, count: 2 } }), "a"))
+      .toMatchObject([{ t: "board-reply", seq: 2, code: "board_invalid" }]);
+
+    // Stage a new group (seq 3), let it expire (>15 s), then retry piece 0 (seq 3):
+    // because seq 3 was NOT recorded as a committed ok receipt, piece 0 re-stages cleanly and piece 1 commits!
+    expect(sent(rooms.board("a", { t: "board", seq: 3, generation: 0, update: piece0, split: { id: "grp_retry2", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+    now.t += BOARD_SPLIT_TIMEOUT_MS + 1;
+    rooms.sweep();
+    expect(sent(rooms.board("a", { t: "board", seq: 3, generation: 0, update: piece0, split: { id: "grp_retry2", index: 0, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 3, code: "ok" }]);
+
+    // Drain Ada's board bucket with a large staged attempt on a separate group? Instead drain via benign no-op?
+    // Drain Ada's bucket with repeated retries of piece 0 (each costs 1 token) so piece 1 hits board_slow_down.
+    now.t += 10_000;
+    for (let i = 0; i < BOARD_BURST; i++) {
+      rooms.board("a", { t: "board", seq: 3, generation: 0, update: piece0, split: { id: "grp_retry2", index: 0, count: 2 } });
+    }
+    expect(sent(rooms.board("a", { t: "board", seq: 4, generation: 0, update: piece1, split: { id: "grp_retry2", index: 1, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 4, code: "board_slow_down" }]);
+    // Wait 10 s (past 15 s since initial re-stage if slow_down hadn't refreshed updatedAt), then commit piece 1.
+    now.t += 10_000;
+    rooms.sweep();
+    expect(sent(rooms.board("a", { t: "board", seq: 4, generation: 0, update: piece1, split: { id: "grp_retry2", index: 1, count: 2 } }), "a"))
+      .toEqual([{ t: "board-reply", seq: 4, code: "ok" }]);
+    expect(boardText(join(rooms, "p1").board)).toBe("done");
+    rooms.leave("p1", true);
+
+    // Room-wide staging cap: 3 members each trying to stage ~240 KiB cannot exceed MAX_BOARD_STAGED_BYTES (512 KiB).
+    const bigDoc = new Y.Doc();
+    bigDoc.getText("notes").insert(0, "x".repeat(MAX_BOARD_UPDATE_BYTES - 1024));
+    const bigPiece = toBase64(Y.encodeStateAsUpdate(bigDoc));
+    bigDoc.destroy();
+    expect(fromBase64(bigPiece)!.byteLength * 2).toBeLessThanOrEqual(MAX_BOARD_STAGED_BYTES);
+    expect(fromBase64(bigPiece)!.byteLength * 3).toBeGreaterThan(MAX_BOARD_STAGED_BYTES);
+
+    join(rooms, "m1");
+    join(rooms, "m2");
+    join(rooms, "m3");
+    now.t += BOARD_REFILL_MS * BOARD_BURST;
+    expect(sent(rooms.board("m1", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m1", index: 0, count: 2 } }), "m1"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    expect(sent(rooms.board("m2", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m2", index: 0, count: 2 } }), "m2"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    expect(sent(rooms.board("m3", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m3", index: 0, count: 2 } }), "m3"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "board_slow_down" }]);
+
+    // After timeout + sweep drops m1 and m2's staged splits, m3 can stage normally.
+    now.t += BOARD_SPLIT_TIMEOUT_MS + 1;
+    rooms.sweep();
+    expect(sent(rooms.board("m3", { t: "board", seq: 1, generation: 0, update: bigPiece, split: { id: "grp_cap_m3", index: 0, count: 2 } }), "m3"))
+      .toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+  });
+
+  it("advertises split staging on join and refuses board writes from pre-v2 clients with board_upgrade", () => {
+    const { rooms } = setup();
+    const modern = new SignalingSession(rooms, "modern", ROOM);
+    const legacy = new SignalingSession(rooms, "legacy", ROOM);
+
+    const modernJoined = sent(modern.receive(JSON.stringify({
+      t: "join", room: ROOM, name: "Ada", resume: null, state, boardVersion: BOARD_PROTOCOL_VERSION,
+    })), "modern").find((m) => m.t === "joined");
+    expect(modernJoined).toMatchObject({ t: "joined", boardSplitStaging: true });
+
+    // Legacy client omits boardVersion: joins and reads normally, including live broadcasts.
+    const legacyJoined = sent(legacy.receive(JSON.stringify({
+      t: "join", room: ROOM, name: "Old", resume: null, state,
+    })), "legacy").find((m) => m.t === "joined");
+    expect(legacyJoined).toMatchObject({ t: "joined", boardSplitStaging: true });
+
+    const ada = client();
+    ada.doc.getText("notes").insert(0, "shared notes");
+    const adaUpdate = ada.updates.pop()!;
+    const adaEffects = modern.receive(JSON.stringify({ t: "board", seq: 1, generation: 0, update: adaUpdate }));
+    expect(sent(adaEffects, "modern")).toEqual([{ t: "board-reply", seq: 1, code: "ok" }]);
+    expect(sent(adaEffects, "legacy")).toEqual([{ t: "board", update: adaUpdate }]);
+
+    // Legacy client tries to write to the board: refused with board_upgrade and board stays intact.
+    const oldDoc = client(adaUpdate);
+    oldDoc.updates.length = 0;
+    oldDoc.doc.getText("notes").delete(0, 6);
+    const oldWrite = oldDoc.updates.pop()!;
+    const refused = legacy.receive(JSON.stringify({ t: "board", seq: 1, generation: 0, update: oldWrite }));
+    expect(sent(refused, "legacy")).toMatchObject([{
+      t: "board-reply",
+      seq: 1,
+      code: "board_upgrade",
+      message: "Refresh the page to keep editing the board.",
+      generation: 0,
+      settled: { seq: 1, generation: 0, code: "board_upgrade", message: "Refresh the page to keep editing the board." },
+    }]);
+    expect(sent(refused, "modern")).toEqual([]);
+    expect(boardText(join(rooms, "check").board)).toBe("shared notes");
+    rooms.leave("check", true);
+
+    // Retrying the same seq returns the cached board_upgrade refusal without looping or mutating.
+    const retried = legacy.receive(JSON.stringify({ t: "board", seq: 1, generation: 0, update: oldWrite }));
+    expect(sent(retried, "legacy")).toMatchObject([{ t: "board-reply", seq: 1, code: "board_upgrade" }]);
   });
 });

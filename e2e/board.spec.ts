@@ -467,6 +467,108 @@ test("IME on a checklist item keeps a remote rename on cancel and merges on comm
   await ada.waitForTimeout(250);
   await expect.poll(() => values(ada)).toEqual(["Call the venue"]);
   await expect.poll(() => values(ben)).toEqual(["Call the venue"]);
+  // Ada's composed item text is preserved as a copyable draft rather than silently dropped.
+  await expect(ada.getByRole("textbox", { name: "Unshared checklist draft" })).toHaveValue("Friday: Book table你好");
+  await ada.getByRole("button", { name: "Dismiss draft" }).click();
+  await expect(ada.getByRole("textbox", { name: "Unshared checklist draft" })).toHaveCount(0);
+});
+
+test("notes IME commit over a selection preserves a peer's insert inside it and keeps a draft", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  await notes(ada).fill("abcd");
+  await expect(notes(ben)).toHaveValue("abcd");
+
+  // Ada selects "bc" in "abcd" and starts composing.
+  await notes(ada).evaluate((el: HTMLTextAreaElement) => {
+    el.focus();
+    el.setSelectionRange(1, 3);
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+    el.value = "ago d";
+    el.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "go" }));
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true, inputType: "insertCompositionText", data: "go" }));
+  });
+
+  // Ben inserts "X" between "b" and "c" while Ada is composing.
+  await notes(ben).fill("abXcd");
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { content: { notes: string } } } }).__streamroom.board.content.notes)).toBe("abXcd");
+
+  // Ada commits "語": shared notes stay "abXcd" (X is never erased) and Ada gets her composed text as a draft.
+  await notes(ada).evaluate((el: HTMLTextAreaElement) => {
+    el.value = "a語d";
+    el.setSelectionRange(2, 2);
+    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "語" }));
+  });
+  await expect(notes(ada)).toHaveValue("abXcd");
+  await expect(notes(ben)).toHaveValue("abXcd");
+  await ada.getByText("Unshared notes draft", { exact: true }).click();
+  await expect(ada.getByRole("textbox", { name: "Unshared notes draft" })).toHaveValue("a語d");
+});
+
+test("real IME commit of a repeated character merges past a non-overlapping peer delete", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  await notes(ada).fill("x語語y");
+  await expect(notes(ben)).toHaveValue("x語語y");
+
+  const cdp = await ada.context().newCDPSession(ada);
+  // Place caret at index 1 ("x|語語y") and compose with real CDP IME.
+  await notes(ada).evaluate((el: HTMLTextAreaElement) => {
+    el.focus();
+    el.setSelectionRange(1, 1);
+  });
+  await cdp.send("Input.imeSetComposition", { text: "go", selectionStart: 2, selectionEnd: 2 });
+  await expect(notes(ada)).toHaveValue("xgo語語y");
+
+  // Ben deletes [2,4) ("語y" -> "x語") while Ada is composing at index 1.
+  await notes(ben).fill("x語");
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { content: { notes: string } } } }).__streamroom.board.content.notes)).toBe("x語");
+
+  // Ada commits "語": merges cleanly at index 1 ("x語語") with no needless draft.
+  await cdp.send("Input.insertText", { text: "語" });
+  await expect(notes(ada)).toHaveValue("x語語");
+  await expect(notes(ben)).toHaveValue("x語語");
+  await expect(ada.getByRole("textbox", { name: "Unshared notes draft" })).toHaveCount(0);
+});
+
+test("removing a checklist item mid-IME saves a draft and keeps the commit out of Add an item", async ({ browser, baseURL }) => {
+  const url = `${baseURL}/r/${await newRoom(baseURL!)}`;
+  const ada = await friend(browser, "Ada");
+  const ben = await friend(browser, "Ben");
+  await join(ada, url, "Ada");
+  await join(ben, url, "Ben");
+  for (const page of [ada, ben]) await page.getByTestId("board-toggle").click();
+
+  await add(ada, "Task");
+  await expect.poll(() => values(ben)).toEqual(["Task"]);
+
+  const cdp = await ada.context().newCDPSession(ada);
+  const taskInput = (await item(ada, "Task")).getByTestId("board-item-text");
+  await taskInput.evaluate((el: HTMLInputElement) => {
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  });
+  await cdp.send("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+  await expect(taskInput).toHaveValue("Taskni");
+
+  // Ben removes the item while Ada is mid-composition.
+  await (await item(ben, "Task")).getByRole("button", { name: "Remove “Task”" }).click();
+  await expect(ada.getByTestId("board-item")).toHaveCount(0);
+
+  // Ada's draft is captured on unmount, and a subsequent IME commit does not spill into "Add an item".
+  await expect(ada.getByRole("textbox", { name: "Unshared checklist draft" })).toHaveValue("Taskni");
+  await cdp.send("Input.insertText", { text: "你" });
+  await expect(ada.getByTestId("board-add")).toHaveValue("");
 });
 
 test("Leave and reload warn when Board has queued edits or unshared drafts", async ({ browser, baseURL }) => {

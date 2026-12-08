@@ -25,19 +25,24 @@ export function downloading(view: Pick<CallView, "transfers" | "members">): { na
 
 export function leaveNote(
   { names, files }: { names: string[]; files: number },
-  board: { unsent: boolean; drafts: number } = { unsent: false, drafts: 0 },
+  board: { unsent: boolean; drafts: number; otherDrafts?: number } = { unsent: false, drafts: 0 },
 ): string {
   const parts: string[] = [];
   if (names.length > 0) {
     const one = names.length === 1;
     parts.push(`${listNames(names)} ${one ? "is" : "are"} still downloading your ${files > 1 ? "files" : "file"}. Leaving now stops ${one && files <= 1 ? "the download" : "the downloads"}.`);
   }
-  if (board.unsent && board.drafts > 0) {
-    parts.push(`Some board changes haven't synced yet, and you have ${board.drafts === 1 ? "an unshared notes draft" : "unshared notes drafts"}. Leaving now discards them.`);
+  const other = board.otherDrafts ?? 0;
+  const totalDrafts = board.drafts + other;
+  const draftLabel = other === 0
+    ? (board.drafts === 1 ? "an unshared notes draft" : "unshared notes drafts")
+    : (totalDrafts === 1 ? "an unshared board draft" : "unshared board drafts");
+  if (board.unsent && totalDrafts > 0) {
+    parts.push(`Some board changes haven't synced yet, and you have ${draftLabel}. Leaving now discards them.`);
   } else if (board.unsent) {
     parts.push("Some board changes haven't synced yet. Leaving now discards them.");
-  } else if (board.drafts > 0) {
-    parts.push(`You have ${board.drafts === 1 ? "an unshared notes draft" : "unshared notes drafts"} on the board. Leaving now discards ${board.drafts === 1 ? "it" : "them"}.`);
+  } else if (totalDrafts > 0) {
+    parts.push(`You have ${draftLabel} on the board. Leaving now discards ${totalDrafts === 1 ? "it" : "them"}.`);
   }
   return parts.join(" ");
 }
