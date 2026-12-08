@@ -1,6 +1,8 @@
 //! Paints the board the way src/web/ui/DrawLayer.tsx does (a dark edge under each coloured stroke,
 //! pings as springing rings, pointers as arrows with a name pill), plus the pen toolbar.
 
+use std::time::{Duration, Instant};
+
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -34,13 +36,36 @@ pub struct Scene<'a> {
 pub struct Renderer {
     font: Option<FontVec>,
     ink: Option<InkCache>,
+    suffix: Suffix,
 }
 
+/// Closed strokes in start order, up to the first open one.
 struct InkCache {
     pixels: Pixmap,
     scale: f32,
     strokes: Vec<StrokeKey>,
 }
+
+/// Strokes from the first open one on. Usually a few, painted straight onto the frame. When they
+/// take longer than a frame's ink budget (an early stroke left open under thousands of later points),
+/// they are finished across frames on a copy while the frame shows the last finished picture, so the
+/// event loop, and with it Esc, is never held up by more than the budget plus one stroke.
+#[derive(Default)]
+struct Suffix {
+    job: Option<SuffixJob>,
+    shown: Option<(Pixmap, Vec<StrokeKey>)>,
+}
+
+struct SuffixJob {
+    pixels: Pixmap,
+    /// The prefix this job was started on.
+    base: usize,
+    next: usize,
+    painted: Vec<StrokeKey>,
+}
+
+/// How long one frame may spend painting committed ink before the rest waits for the next frame.
+const INK_BUDGET: Duration = Duration::from_millis(8);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StrokeKey {
@@ -51,11 +76,12 @@ struct StrokeKey {
 
 impl Renderer {
     pub fn new(font: Option<FontVec>) -> Self {
-        Self { font, ink: None }
+        Self { font, ink: None, suffix: Suffix::default() }
     }
 
     pub fn clear_ink_cache(&mut self) {
         self.ink = None;
+        self.suffix = Suffix::default();
     }
 
     /// A label's width at the toolbar's size, in logical pixels. None without a font.
@@ -64,55 +90,122 @@ impl Renderer {
         Some(label.chars().map(|c| font.h_advance(font.glyph_id(c))).sum())
     }
 
-    /// Reuse the board raster while the list of visible strokes is unchanged. The local echo is
-    /// absent from that list during a drag, so appending to it does not invalidate the cache.
-    fn paint_ink(&mut self, pixmap: &mut Pixmap, marks: &[VisibleMarks<'_>], scale: f32) {
-        let strokes = || {
-            marks.iter().flat_map(|m| {
-                m.strokes
-                    .iter()
-                    .map(|s| (StrokeKey { serial: s.serial, len: s.points.len(), color: m.color }, s.points))
+    /// Paints committed ink in start order. Returns true while some of it waits for a later frame.
+    fn paint_ink(&mut self, pixmap: &mut Pixmap, marks: &[VisibleMarks<'_>], scale: f32) -> bool {
+        let mut ordered: Vec<_> = marks
+            .iter()
+            .flat_map(|m| {
+                m.strokes.iter().map(|s| (StrokeKey { serial: s.serial, len: s.points.len(), color: m.color }, s))
             })
+            .collect();
+        if ordered.is_empty() {
+            self.clear_ink_cache();
+            pixmap.fill(Color::TRANSPARENT);
+            return false;
+        }
+        ordered.sort_unstable_by_key(|(key, _)| key.serial);
+        let closed = ordered.iter().position(|(_, s)| s.open).unwrap_or(ordered.len());
+        let size = (pixmap.width(), pixmap.height());
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let same_size = |p: &Pixmap| (p.width(), p.height()) == size;
+        if self.ink.as_ref().is_none_or(|ink| !same_size(&ink.pixels)) {
+            self.suffix = Suffix::default();
+            self.ink = Pixmap::new(size.0, size.1).map(|pixels| InkCache { pixels, scale, strokes: Vec::new() });
+        }
+        let Some(ink) = self.ink.as_mut() else {
+            // No memory for a cache: paint everything straight onto the frame.
+            pixmap.fill(Color::TRANSPARENT);
+            for (key, stroke) in &ordered {
+                paint_stroke(pixmap, stroke.points, key.color, scale, w, h);
+            }
+            return false;
         };
-        let same_size = |p: &Pixmap| (p.width(), p.height()) == (pixmap.width(), pixmap.height());
-        if let Some(ink) = &self.ink
-            && same_size(&ink.pixels)
-            && ink.scale == scale
-            && strokes().map(|(key, _)| key).eq(ink.strokes.iter().copied())
+        if ink.scale != scale
+            || ink.strokes.len() > closed
+            || !ink.strokes.iter().zip(&ordered).all(|(cached, (key, _))| cached == key)
         {
-            pixmap.data_mut().copy_from_slice(ink.pixels.data());
-            return;
+            ink.pixels.fill(Color::TRANSPARENT);
+            ink.strokes.clear();
+            ink.scale = scale;
+            self.suffix.job = None;
         }
 
-        pixmap.fill(Color::TRANSPARENT);
-        let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-        let mut ordered: Vec<_> = strokes().collect();
-        if ordered.is_empty() {
-            self.ink = None;
-            return;
+        // The prefix grows by appending; a rebuild spreads over frames.
+        let deadline = Instant::now() + INK_BUDGET;
+        for (key, stroke) in &ordered[ink.strokes.len()..closed] {
+            paint_stroke(&mut ink.pixels, stroke.points, key.color, scale, w, h);
+            ink.strokes.push(*key);
+            if Instant::now() >= deadline {
+                break;
+            }
         }
-        // Keep the cache keys in board iteration order so cache hits can skip sorting.
-        let keys = ordered.iter().map(|(key, _)| *key).collect();
-        ordered.sort_unstable_by_key(|(key, _)| key.serial);
-        for (key, points) in ordered {
-            paint_stroke(pixmap, points, key.color, scale, w, h);
-        }
-        let cached = self
-            .ink
-            .take()
-            .filter(|ink| (ink.pixels.width(), ink.pixels.height()) == (pixmap.width(), pixmap.height()));
-        let pixels = if let Some(mut ink) = cached {
-            ink.pixels.data_mut().copy_from_slice(pixmap.data());
-            ink.pixels
-        } else {
-            pixmap.clone()
+        let suffix = &mut self.suffix;
+        let show_last = |pixmap: &mut Pixmap, shown: &Option<(Pixmap, Vec<StrokeKey>)>, fallback: &Pixmap| {
+            let last = shown.as_ref().map(|(p, _)| p).filter(|p| same_size(p)).unwrap_or(fallback);
+            pixmap.data_mut().copy_from_slice(last.data());
         };
-        self.ink = Some(InkCache { pixels, scale, strokes: keys });
+        if ink.strokes.len() < closed {
+            show_last(pixmap, &suffix.shown, &ink.pixels);
+            return true;
+        }
+        let wanted: Vec<StrokeKey> = ordered[closed..].iter().map(|(key, _)| *key).collect();
+        if suffix.job.as_ref().is_some_and(|job| job.base != closed) {
+            suffix.job = None;
+        }
+
+        if suffix.job.is_none() {
+            if wanted.is_empty() {
+                suffix.shown = None;
+                pixmap.data_mut().copy_from_slice(ink.pixels.data());
+                return false;
+            }
+            if suffix.shown.as_ref().is_some_and(|(p, keys)| same_size(p) && *keys == wanted) {
+                show_last(pixmap, &suffix.shown, &ink.pixels);
+                return false;
+            }
+            // Straight onto the frame while that fits the budget.
+            pixmap.data_mut().copy_from_slice(ink.pixels.data());
+            for (i, (key, stroke)) in ordered[closed..].iter().enumerate() {
+                paint_stroke(pixmap, stroke.points, key.color, scale, w, h);
+                if Instant::now() >= deadline && i + 1 < wanted.len() {
+                    suffix.job = Some(SuffixJob {
+                        pixels: pixmap.clone(),
+                        base: closed,
+                        next: i + 1,
+                        painted: wanted[..=i].to_vec(),
+                    });
+                    show_last(pixmap, &suffix.shown, &ink.pixels);
+                    return true;
+                }
+            }
+            suffix.shown = None;
+            return false;
+        }
+
+        // Carry on with the job: strokes added since it started are on the end of the list.
+        let job = suffix.job.as_mut().unwrap();
+        while let Some((key, stroke)) = ordered.get(closed + job.next) {
+            paint_stroke(&mut job.pixels, stroke.points, key.color, scale, w, h);
+            job.painted.push(*key);
+            job.next += 1;
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        if closed + job.next < ordered.len() {
+            show_last(pixmap, &suffix.shown, &ink.pixels);
+            return true;
+        }
+        let job = suffix.job.take().unwrap();
+        let behind = job.painted != wanted;
+        pixmap.data_mut().copy_from_slice(job.pixels.data());
+        suffix.shown = Some((job.pixels, job.painted));
+        behind
     }
 
     /// Paints `scene` over the committed ink. `scale` is device pixels per logical pixel.
-    pub fn paint(&mut self, pixmap: &mut Pixmap, scene: &Scene<'_>, scale: f32) {
-        self.paint_ink(pixmap, scene.marks, scale);
+    pub fn paint(&mut self, pixmap: &mut Pixmap, scene: &Scene<'_>, scale: f32) -> bool {
+        let pending = self.paint_ink(pixmap, scene.marks, scale);
         let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
         for &(points, color) in scene.provisional {
             paint_stroke(pixmap, points, color, scale, w, h);
@@ -131,6 +224,7 @@ impl Renderer {
         if let Some((bar, view)) = &scene.toolbar {
             self.paint_toolbar(pixmap, bar, view, scale);
         }
+        pending
     }
 
     fn paint_pointer(&self, pixmap: &mut Pixmap, x: f32, y: f32, color: [u8; 3], name: &str, scale: f32) {
@@ -519,7 +613,13 @@ mod tests {
                         board.visible(6000.0, None, (i == 0).then(|| board.stroke_serial("friend", 1)).flatten());
                     let preview = (i == 0).then_some((&local[..], orange));
                     let scene = Scene { marks: &marks, provisional: preview.as_slice(), toolbar: None };
-                    renderer.paint(&mut pixmap, &scene, scale);
+                    let mut pending = renderer.paint(&mut pixmap, &scene, scale);
+                    if frame == 0 {
+                        while pending {
+                            pending = renderer.paint(&mut pixmap, &scene, scale);
+                        }
+                    }
+                    assert!(!pending);
                     for (dst, src) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(pixmap.data().as_chunks::<4>().0) {
                         *dst = [src[2], src[1], src[0], src[3]];
                     }
@@ -627,6 +727,58 @@ mod tests {
         assert_eq!(paint(&mut renderer, &board, &mut pixmap, None), (255, 0, 0, 255));
         assert!(board.apply("red", "", red, Mark::Undo, 0.0));
         assert_eq!(paint(&mut renderer, &board, &mut pixmap, None), (0, 0, 255, 255));
+    }
+
+    #[test]
+    fn ink_under_an_early_open_stroke_is_finished_over_frames_and_matches_a_full_paint() {
+        let mut board = Board::default();
+        let size = 400;
+        let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+        // An early stroke stays open while thousands of later points pile on above it.
+        assert!(board.apply("early000", "", red, Mark::Down { g: 1, x: 0.1, y: 0.5 }, 0.0));
+        // Ink only: no pointer arrow in the picture.
+        board.apply("early000", "", red, Mark::Leave, 0.0);
+        for g in 1..=120 {
+            let y = g as f32 / 125.0;
+            let points = (0..200).flat_map(|i| [i as f32 / 200.0, y + (i as f32 * 0.3).sin() * 0.01]).collect();
+            assert!(board.apply("later000", "", blue, Mark::Pts { g, new: true, points }, 0.0));
+            assert!(board.apply("later000", "", blue, Mark::Up { g }, 0.0));
+        }
+        let full = |b: &Board| {
+            let mut px = Pixmap::new(size, size).unwrap();
+            let marks = b.visible(0.0, None, None);
+            let mut all: Vec<_> = marks.iter().flat_map(|m| m.strokes.iter().map(move |s| (s, m.color))).collect();
+            all.sort_by_key(|(s, _)| s.serial);
+            for (s, c) in all {
+                paint_stroke(&mut px, s.points, c, 1.0, size as f32, size as f32);
+            }
+            px
+        };
+
+        let mut renderer = Renderer::new(None);
+        let mut pixmap = Pixmap::new(size, size).unwrap();
+        let frame = |r: &mut Renderer, b: &Board, px: &mut Pixmap| {
+            let marks = b.visible(0.0, None, None);
+            r.paint(px, &Scene { marks: &marks, provisional: &[], toolbar: None }, 1.0)
+        };
+        let mut frames = 1;
+        while frame(&mut renderer, &board, &mut pixmap) {
+            frames += 1;
+            assert!(frames < 10_000, "the ink never finished");
+        }
+        assert!(frames > 1, "the board should be heavy enough to need several frames");
+        assert_eq!(pixmap, full(&board));
+
+        // The early stroke keeps growing: the picture catches up once it stops.
+        for i in 0..5 {
+            assert!(board.apply("early000", "", red, Mark::Line { g: 1, x: 0.2 + i as f32 * 0.1, y: 0.5 }, 0.0));
+            board.apply("early000", "", red, Mark::Leave, 0.0);
+            frame(&mut renderer, &board, &mut pixmap);
+        }
+        while frame(&mut renderer, &board, &mut pixmap) {}
+        assert_eq!(pixmap, full(&board));
+        assert!(!frame(&mut renderer, &board, &mut pixmap));
+        assert_eq!(pixmap, full(&board));
     }
 
     #[test]

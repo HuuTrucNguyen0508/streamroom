@@ -107,6 +107,7 @@ pub struct VisiblePing {
 
 pub struct VisibleStroke<'a> {
     pub serial: u64,
+    pub open: bool,
     pub points: &'a [f32],
 }
 
@@ -375,7 +376,7 @@ impl Board {
                     .strokes
                     .iter()
                     .filter(|s| !hide_strokes.contains(&s.serial))
-                    .map(|s| VisibleStroke { serial: s.serial, points: &s.points })
+                    .map(|s| VisibleStroke { serial: s.serial, open: s.open, points: &s.points })
                     .collect(),
                 pings: a
                     .pings

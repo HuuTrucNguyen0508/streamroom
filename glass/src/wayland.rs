@@ -524,7 +524,7 @@ impl Glass {
         let Some(pixmap) = overlay.pixmap.as_mut() else { return };
         let previews: Vec<_> = provisional.iter().map(|(points, color)| (points.as_slice(), *color)).collect();
         let scene = Scene { marks: &marks, provisional: &previews, toolbar: scene_bar };
-        self.renderer.paint(pixmap, &scene, overlay.scale as f32);
+        let ink_pending = self.renderer.paint(pixmap, &scene, overlay.scale as f32);
 
         let stride = pw as i32 * 4;
         let pool = match &mut self.pool {
@@ -554,7 +554,7 @@ impl Glass {
             let capture_started = wanted.clicks == Clicks::All && overlay.applied.clicks != Clicks::All;
             overlay.applied = wanted;
             overlay.frame_pending = true;
-            self.dirty = false;
+            self.dirty = ink_pending;
             if capture_started {
                 let _ = self.conn.flush();
                 self.app.pen_capture_committed();
