@@ -883,8 +883,8 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
                   class="btn btn-ghost btn-sm ink-word"
                   data-testid="glass-pen"
                   aria-pressed={glassState.pen}
-                  onClick={() => glass.penOn()}
-                  title={glassState.pen ? "The pen is out on your desktop. Press Done or Esc there to put it away." : "Draw straight on your desktop"}
+                  onClick={() => glass.setPen(!glassState.pen)}
+                  title={glassState.pen ? "Put the desktop pen away (or press Done or Esc there)" : "Draw straight on your desktop"}
                 >
                   <PenIcon width={14} height={14} />
                   Pen on desktop

@@ -138,9 +138,16 @@ export class Glass {
     this.reconcile();
   }
 
+  /** Put the app's pen out or away, from the "Pen on desktop" button. */
+  setPen(on: boolean): void {
+    if (this.current.k === "drawing" && this.share && this.sync.k === "synced" && this.sync.gen === this.share.gen) {
+      this.sendNow({ t: "pen", gen: this.share.gen, on });
+    }
+  }
+
   /** Put the app's pen out, from the "Pen on desktop" button. */
   penOn(): void {
-    if (this.current.k === "drawing" && this.share) this.sendNow({ t: "pen", gen: this.share.gen, on: true });
+    this.setPen(true);
   }
 
   /** Call whenever our screen share or member id may have changed. */
@@ -148,7 +155,10 @@ export class Glass {
     const track = screen?.getVideoTracks()[0];
     const settings = (track?.getSettings() ?? {}) as MediaTrackSettings & { displaySurface?: string };
     const surface = settings.displaySurface ?? "";
-    const key = screen && selfId ? `${screen.id}|${selfId}|${surface}` : "";
+    const w = Math.round(settings.width ?? 0);
+    const h = Math.round(settings.height ?? 0);
+    // Include dimensions so an initial 0x0 monitor report before the first frame isn't cached as not-monitor.
+    const key = screen && selfId ? `${screen.id}|${selfId}|${surface}|${w}x${h}` : "";
     if (key === this.key) return;
     this.key = key;
     if (this.share) this.sendNow({ t: "stop", gen: this.share.gen });
@@ -156,8 +166,6 @@ export class Glass {
     this.idle();
     this.sharing = key !== "";
     this.surface = surface;
-    const w = Math.round(settings.width ?? 0);
-    const h = Math.round(settings.height ?? 0);
     if (this.sharing && surface === "monitor" && w > 0 && h > 0) {
       this.share = { gen: 0, me: selfId!, w, h };
       if (this.ready) this.resync();
@@ -177,7 +185,7 @@ export class Glass {
     this.pen = false;
     this.set({ k: "connecting" });
     const color = colorFor(share.me);
-    this.sendNow({ t: "share", gen: share.gen, me: share.me, w: share.w, h: share.h, color });
+    if (!this.sendNow({ t: "share", gen: share.gen, me: share.me, w: share.w, h: share.h, color })) return;
     const ink = this.deps.draw.ownInk();
     const strokes = ink?.me === share.me ? ink.strokes : [];
     const names = this.deps.names();
@@ -194,27 +202,34 @@ export class Glass {
     sync.timer = null;
     while (sync.next < sync.frames.length || sync.queue.length > 0) {
       if (socket.readyState !== 1) return;
+      if (socket.bufferedAmount > HARD_BUFFER_LIMIT) {
+        this.disconnect();
+        return this.lost(null);
+      }
       if (socket.bufferedAmount >= GLASS_BUFFER) {
         sync.timer = (this.deps.setTimeout ?? setTimeout)(() => this.pump(), PUMP_MS);
         return;
       }
-      if (sync.next < sync.frames.length) socket.send(sync.frames[sync.next++]!);
-      else {
-        const data = sync.queue.shift()!;
-        sync.bytes -= data.length;
+      const data = sync.next < sync.frames.length ? sync.frames[sync.next++]! : (() => { const d = sync.queue.shift()!; sync.bytes -= d.length; return d; })();
+      try {
         socket.send(data);
+      } catch {
+        this.disconnect();
+        return this.lost(null);
       }
     }
     this.sync = { k: "synced", gen: sync.gen };
     this.sendNow({ t: "synced", gen: sync.gen });
   }
 
-  /** Back to no snapshot: its timer stops, and anything it queued is dropped. */
-  private idle(): void {
+  /** Back to no snapshot: its timer stops, anything it queued is dropped, and any mapped Glass stroke ends. */
+  private idle(finalize = true): void {
     if (this.sync.k === "snapshotting" && this.sync.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(this.sync.timer as number);
+    const open = finalize ? this.stroke?.gesture ?? null : null;
     this.sync = { k: "idle" };
     this.stroke = null;
     this.pen = false;
+    if (open) this.deps.draw.penUp(open);
   }
 
   private markFrame(gen: number, a: MemberId, m: object, names = this.deps.names()): object {
@@ -244,7 +259,7 @@ export class Glass {
       case "clear":
         // Draw closes when we leave the call; the share stopping follows through update().
         this.sendNow({ t: "stop", gen: share.gen });
-        return this.idle();
+        return this.idle(false);
       case "rejected":
         return;
     }
@@ -254,7 +269,10 @@ export class Glass {
   private out(msg: object, droppable = false): void {
     const sync = this.sync;
     if (sync.k === "idle") return;
-    if (sync.k === "synced") return this.sendNow(msg, droppable);
+    if (sync.k === "synced") {
+      this.sendNow(msg, droppable);
+      return;
+    }
     if (droppable) return;
     const data = JSON.stringify(msg);
     sync.queue.push(data);
@@ -267,7 +285,7 @@ export class Glass {
   private fromApp(msg: Record<string, unknown>): void {
     const share = this.share;
     const draw = this.deps.draw;
-    if (!this.ready || !share || msg.gen !== share.gen || this.sync.k === "idle") return;
+    if (!this.ready || !share || msg.gen !== share.gen || this.sync.k !== "synced" || this.sync.gen !== share.gen || this.current.k !== "drawing") return;
     if (typeof msg.m !== "object" || msg.m === null) return;
     const m = msg.m as Record<string, unknown>;
     const gen = share.gen;
@@ -348,18 +366,22 @@ export class Glass {
         return;
       }
       if (!this.share || msg.gen !== this.share.gen) return;
+      const synced = this.sync.k === "synced" && this.sync.gen === this.share.gen;
       if (msg.t === "status") {
-        if (typeof msg.output === "string") this.set({ k: "drawing", output: msg.output, pen: this.pen });
-        else
+        if (typeof msg.output === "string") {
+          if (synced) this.set({ k: "drawing", output: msg.output, pen: this.pen });
+        } else {
           this.set({
             k: "unplaced",
             why: msg.why === "ambiguous" ? "ambiguous" : "no-match",
             share: `${this.share.w}×${this.share.h}`,
             outputs: Array.isArray(msg.outputs) ? msg.outputs.filter((o): o is string => typeof o === "string") : [],
           });
+        }
       } else if (msg.t === "pen" && typeof msg.on === "boolean") {
+        if (!synced || this.current.k !== "drawing") return;
         this.pen = msg.on;
-        if (this.current.k === "drawing") this.set({ ...this.current, pen: msg.on });
+        this.set({ ...this.current, pen: msg.on });
       } else if (msg.t === "ink") this.fromApp(msg);
     };
     socket.onclose = (ev) => {
@@ -405,16 +427,24 @@ export class Glass {
     }
   }
 
-  private sendNow(msg: object, droppable = false): void {
+  private sendNow(msg: object, droppable = false): boolean {
     const socket = this.socket;
-    if (!socket || !this.ready || socket.readyState !== 1) return;
+    if (!socket || !this.ready || socket.readyState !== 1) return false;
     if (socket.bufferedAmount > HARD_BUFFER_LIMIT) {
       // The app has stopped reading. Start over; it clears what it drew when we go.
       this.disconnect();
-      return this.lost(null);
+      this.lost(null);
+      return false;
     }
-    if (droppable && socket.bufferedAmount > GLASS_BUFFER) return;
-    socket.send(JSON.stringify(msg));
+    if (droppable && socket.bufferedAmount > GLASS_BUFFER) return false;
+    try {
+      socket.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      this.disconnect();
+      this.lost(null);
+      return false;
+    }
   }
 
   private set(state: GlassState): void {

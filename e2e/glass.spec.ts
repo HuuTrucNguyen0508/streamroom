@@ -56,7 +56,7 @@ function fakeGlass(origin: string) {
       frames.push(msg);
       if (msg.t === "share") gen = msg.gen as number;
       if (msg.t === "synced" && msg.gen === gen) ws.send(JSON.stringify({ t: "status", gen, output: "TEST-1" }));
-      if (msg.t === "pen" && msg.on === true) ws.send(JSON.stringify({ t: "pen", gen, on: true }));
+      if (msg.t === "pen" && typeof msg.on === "boolean") ws.send(JSON.stringify({ t: "pen", gen, on: msg.on }));
     });
     ws.on("close", () => closes++);
   });
@@ -172,8 +172,14 @@ test("the sharer's tab links their share's ink with Streamroom Glass, both ways"
     expect(new Set(live.map((m) => m.gen))).toEqual(new Set([1]));
     expect(live.map((m) => (m.m as { t: string }).t)).toEqual(expect.arrayContaining(["move", "down", "line", "up", "leave"]));
 
-    // Ada asks for the pen on her desktop; the app takes it out.
+    // Ada asks for the pen on her desktop; the app takes it out, and pressing again puts it away.
     const pen = ada.getByTestId("glass-pen");
+    await expect(pen).toHaveAttribute("aria-pressed", "false");
+    await pen.click();
+    await expect.poll(() => glass!.frames.at(-1)).toEqual({ t: "pen", gen: 1, on: true });
+    await expect(pen).toHaveAttribute("aria-pressed", "true");
+    await pen.click();
+    await expect.poll(() => glass!.frames.at(-1)).toEqual({ t: "pen", gen: 1, on: false });
     await expect(pen).toHaveAttribute("aria-pressed", "false");
     await pen.click();
     await expect.poll(() => glass!.frames.at(-1)).toEqual({ t: "pen", gen: 1, on: true });
