@@ -162,6 +162,8 @@ const FIRST_OFFER_WAIT_MS = 1500;
 /** A friend whose connection blips leaves and comes straight back; wait this long before chiming "left". */
 const LEAVE_CUE_DELAY_MS = 3000;
 const CHAT_CUE_GAP_MS = 1500;
+/** A draw channel that closed on its own is opened again after this long. */
+const DRAW_REOPEN_MS = 250;
 /** Pings on our share make at most one tone this often. */
 const PING_CUE_GAP_MS = 1000;
 /**
@@ -314,9 +316,13 @@ export class Call {
   private boardOpen = false;
   private boardUnseen = false;
   private boardNoticeSeq = -1;
-  /** Pointers and pen strokes over shared screens. Changes reach `draw.subscribe`, not the view. */
-  readonly draw = new Draw(() => this.selfId);
-  /** Our own share's marks, drawn on our real desktop by Streamroom Glass when it's turned on. */
+  /** Pointers, pings and ink over shared screens. Changes reach `draw.subscribe`, not the view. */
+  readonly draw = new Draw({
+    selfId: () => this.selfId,
+    reopen: (id) => this.reopenDraw(id),
+    maxMessageSize: (id) => this.remotes.get(id)?.link?.maxMessageSize ?? 0,
+  });
+  /** Our own share's marks on our real desktop, and our pen there, through Streamroom Glass when it's turned on. */
   readonly glass = new Glass({
     draw: this.draw,
     names: () => {
@@ -368,6 +374,8 @@ export class Call {
 
   private emit(): void {
     this.view = this.buildView();
+    // Who shares which stream decides whose ink shows where; Glass snapshots our share's ink, so it goes second.
+    this.draw.sync(this.selfId, this.state.share?.streamId ?? null, new Map([...this.remotes.values()].map((r) => [r.info.id, r.info.state.share?.streamId ?? null])));
     this.glass.update(this.screen, this.selfId);
     for (const fn of this.listeners) fn(this.view);
   }
@@ -776,6 +784,21 @@ export class Call {
     // Only the impolite side offers first; see PeerLink.firstRemoteDescription.
     if (link.polite) void link.firstRemoteDescription(FIRST_OFFER_WAIT_MS).then(attach);
     else attach();
+  }
+
+  /**
+   * The draw channel to a friend closed while the link may still be up (a snapshot that couldn't be
+   * sent closes it). Like at the start, the impolite side opens the new one.
+   */
+  private reopenDraw(id: MemberId): void {
+    const remote = this.remotes.get(id);
+    const link = remote?.link;
+    if (!remote || !link || link.polite) return;
+    setTimeout(() => {
+      if (remote.link !== link || !link.alive || this.draw.has(id)) return;
+      const dc = link.openChannel(DRAW_LABEL);
+      if (dc) this.draw.channel(id, dc);
+    }, DRAW_REOPEN_MS);
   }
 
   private dropRemote(id: MemberId): void {

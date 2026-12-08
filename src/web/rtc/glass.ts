@@ -1,24 +1,33 @@
-// Desktop glass: sends the marks on our own screen share to Streamroom Glass, a small app on this
-// computer (glass/ in this repo) that draws them on the real desktop. It only connects after the
-// person turns it on, because Chrome and Edge ask permission before a page may reach this computer.
+// Desktop glass: links our own screen share to Streamroom Glass, a small app on this computer
+// (glass/ in this repo) that draws the share's marks on the real desktop and lets us draw there.
+// It only connects after the person turns it on, because Chrome and Edge ask permission before a
+// page may reach this computer.
+//
+// Each connection to the app goes through a snapshot first: the tab sends `share` (the app clears),
+// then the share's ink as it was at that moment, then whatever changed meanwhile, then `synced`.
+// Only then do changes go straight through, and only then does the app offer its pen.
 //
 // Forwarding happens inside Draw's callback, so it keeps up while this tab is hidden: data channel and
 // WebSocket events aren't throttled the way timers and animation frames are.
 
 import type { MemberId } from "../../shared/protocol.ts";
-import { colorFor, type Draw, type DrawEvent, type DrawMessage } from "./draw.ts";
+import { colorFor, type Draw, type DrawEvent, type Gesture, type PointerMessage } from "./draw.ts";
+import { type InkOp, isGesture, snapshotOps } from "./ink.ts";
 
 export const GLASS_PORT = 47291;
-export const GLASS_VERSION = 1;
+export const GLASS_VERSION = 2;
 /** The close code Streamroom Glass sends a tab whose place another tab took. */
 const REPLACED = 4001;
 const STORAGE_KEY = "streamroom:glass";
-/** A ping reaches the desktop as a ring this many screen pixels across, drawn as a stroke. */
-const PING_RING_PX = 56;
-const PING_RING_STEPS = 20;
-/** Pointer moves are dropped behind this much unsent data; past the hard limit the link restarts. */
-const MOVE_BUFFER_LIMIT = 256 * 1024;
+/** The app reads frames up to this size. */
+export const MAX_GLASS_FRAME = 8192;
+/** A snapshot goes out while less than this is unsent, and pointer moves are dropped behind it. */
+export const GLASS_BUFFER = 256 * 1024;
+/** Changes waiting behind a snapshot past this size start the snapshot over. */
+export const GLASS_QUEUE_LIMIT = 1024 * 1024;
+/** Past this much unsent data the app has stopped reading: the link restarts. */
 const HARD_BUFFER_LIMIT = 1024 * 1024;
+const PUMP_MS = 50;
 const RETRY_MIN_MS = 1000;
 const RETRY_MAX_MS = 10_000;
 
@@ -32,7 +41,8 @@ export type GlassState =
   | { k: "replaced" }
   /** Sharing a window or tab, or a browser that doesn't say which (`surface` is ""). */
   | { k: "not-monitor"; surface: string }
-  | { k: "drawing"; output: string }
+  /** Placed on `output` and in step with this tab. `pen`: the app's pen is out. */
+  | { k: "drawing"; output: string; pen: boolean }
   | { k: "unplaced"; why: "ambiguous" | "no-match"; share: string; outputs: string[] };
 
 type Socket = Pick<WebSocket, "readyState" | "bufferedAmount" | "send" | "close"> & {
@@ -43,11 +53,18 @@ type Socket = Pick<WebSocket, "readyState" | "bufferedAmount" | "send" | "close"
 };
 
 interface Share {
+  /** New for every snapshot attempt: the app ignores anything from an older one. */
   gen: number;
   me: MemberId;
   w: number;
   h: number;
 }
+
+/** Where this connection is in getting the app in step with the share's ink. */
+type Sync =
+  | { k: "idle" }
+  | { k: "snapshotting"; gen: number; frames: string[]; next: number; queue: string[]; bytes: number; timer: unknown }
+  | { k: "synced"; gen: number };
 
 export interface GlassDeps {
   draw: Draw;
@@ -69,6 +86,10 @@ export class Glass {
   private key = "";
   private share: Share | null = null;
   private gen = 0;
+  private sync: Sync = { k: "idle" };
+  /** The app's stroke in progress: its own gesture number, and ours for it (null when refused). */
+  private stroke: { g: number; gesture: Gesture | null } | null = null;
+  private pen = false;
   private surface = "";
   private sharing = false;
   private current: GlassState;
@@ -117,6 +138,11 @@ export class Glass {
     this.reconcile();
   }
 
+  /** Put the app's pen out, from the "Pen on desktop" button. */
+  penOn(): void {
+    if (this.current.k === "drawing" && this.share) this.sendNow({ t: "pen", gen: this.share.gen, on: true });
+  }
+
   /** Call whenever our screen share or member id may have changed. */
   update(screen: MediaStream | null, selfId: MemberId | null): void {
     const track = screen?.getVideoTracks()[0];
@@ -125,53 +151,154 @@ export class Glass {
     const key = screen && selfId ? `${screen.id}|${selfId}|${surface}` : "";
     if (key === this.key) return;
     this.key = key;
-    if (this.share) this.send({ t: "stop", gen: this.share.gen });
+    if (this.share) this.sendNow({ t: "stop", gen: this.share.gen });
     this.share = null;
+    this.idle();
     this.sharing = key !== "";
     this.surface = surface;
     const w = Math.round(settings.width ?? 0);
     const h = Math.round(settings.height ?? 0);
     if (this.sharing && surface === "monitor" && w > 0 && h > 0) {
-      this.share = { gen: ++this.gen, me: selfId!, w, h };
-      this.send({ t: "share", ...this.share });
-      // Until Streamroom Glass says where this share goes.
-      if (this.ready) this.set({ k: "connecting" });
+      this.share = { gen: 0, me: selfId!, w, h };
+      if (this.ready) this.resync();
     }
     this.reconcile();
+  }
+
+  /**
+   * A new snapshot attempt under a new generation: the app clears on `share`, gets the ink as it is
+   * now, then the changes queued while that went out, then `synced`.
+   */
+  private resync(): void {
+    const share = this.share;
+    if (!share || !this.ready) return;
+    this.idle();
+    share.gen = ++this.gen;
+    this.pen = false;
+    this.set({ k: "connecting" });
+    const color = colorFor(share.me);
+    this.sendNow({ t: "share", gen: share.gen, me: share.me, w: share.w, h: share.h, color });
+    const ink = this.deps.draw.ownInk();
+    const strokes = ink?.me === share.me ? ink.strokes : [];
+    const names = this.deps.names();
+    const frame = (a: MemberId, m: InkOp) => JSON.stringify(this.markFrame(share.gen, a, m, names));
+    const frames = snapshotOps(strokes, (a, m) => frame(a, m).length <= MAX_GLASS_FRAME).map(({ a, m }) => frame(a, m));
+    this.sync = { k: "snapshotting", gen: share.gen, frames, next: 0, queue: [], bytes: 0, timer: null };
+    this.pump();
+  }
+
+  private pump(): void {
+    const sync = this.sync;
+    const socket = this.socket;
+    if (sync.k !== "snapshotting" || !socket) return;
+    sync.timer = null;
+    while (sync.next < sync.frames.length || sync.queue.length > 0) {
+      if (socket.readyState !== 1) return;
+      if (socket.bufferedAmount >= GLASS_BUFFER) {
+        sync.timer = (this.deps.setTimeout ?? setTimeout)(() => this.pump(), PUMP_MS);
+        return;
+      }
+      if (sync.next < sync.frames.length) socket.send(sync.frames[sync.next++]!);
+      else {
+        const data = sync.queue.shift()!;
+        sync.bytes -= data.length;
+        socket.send(data);
+      }
+    }
+    this.sync = { k: "synced", gen: sync.gen };
+    this.sendNow({ t: "synced", gen: sync.gen });
+  }
+
+  /** Back to no snapshot: its timer stops, and anything it queued is dropped. */
+  private idle(): void {
+    if (this.sync.k === "snapshotting" && this.sync.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(this.sync.timer as number);
+    this.sync = { k: "idle" };
+    this.stroke = null;
+    this.pen = false;
+  }
+
+  private markFrame(gen: number, a: MemberId, m: object, names = this.deps.names()): object {
+    return { t: "mark", gen, a, name: names.get(a) ?? "", color: colorFor(a), m };
   }
 
   private forward(event: DrawEvent): void {
     const share = this.share;
     if (!share || !this.ready) return;
     switch (event.k) {
+      case "ink": {
+        if (event.share !== share.me) return;
+        const m = event.m;
+        // Only a snapshot carries points, and the tab is the only snapshot source.
+        if (m.t === "pts") return;
+        if (m.t === "wipe") return this.out({ t: "wipe", gen: share.gen });
+        return this.out(this.markFrame(share.gen, event.a, m));
+      }
       case "mark": {
-        const { msg, author } = event;
+        const msg: PointerMessage = event.msg;
         if (msg.s !== share.me) return;
-        const name = this.deps.names().get(author) ?? "";
-        const color = colorFor(author);
-        const mark = (m: Exclude<DrawMessage, { t: "ping" }>) =>
-          this.send({ t: "mark", gen: share.gen, a: author, name, color, m: "x" in m ? { t: m.t, x: m.x, y: m.y } : { t: m.t } }, m.t === "move");
-        if (msg.t !== "ping") return mark(msg);
-        // Streamroom Glass knows strokes and pointers, not pings: draw a ring that fades like a
-        // stroke, and leave the author's named pointer in the middle of it.
-        const rx = PING_RING_PX / 2 / share.w;
-        const ry = PING_RING_PX / 2 / share.h;
-        const clamp = (v: number) => Math.min(1, Math.max(0, v));
-        for (let i = 0; i <= PING_RING_STEPS; i++) {
-          const a = (i / PING_RING_STEPS) * 2 * Math.PI;
-          mark({ t: i === 0 ? "down" : "line", s: msg.s, x: clamp(msg.x + rx * Math.cos(a)), y: clamp(msg.y + ry * Math.sin(a)) });
-        }
-        mark({ t: "up", s: msg.s });
-        mark({ t: "move", s: msg.s, x: msg.x, y: msg.y });
-        return;
+        const m = msg.t === "leave" ? { t: "leave" } : { t: msg.t, x: msg.x, y: msg.y };
+        return this.out(this.markFrame(share.gen, event.author, m), msg.t === "move");
       }
       case "forget":
-        this.send({ t: "forget", a: event.member });
-        return;
+        return this.out({ t: "forget", gen: share.gen, a: event.member });
       case "clear":
         // Draw closes when we leave the call; the share stopping follows through update().
-        this.send({ t: "stop", gen: share.gen });
+        this.sendNow({ t: "stop", gen: share.gen });
+        return this.idle();
+      case "rejected":
         return;
+    }
+  }
+
+  /** A change for the app: behind the snapshot while one is going out, straight through once synced. */
+  private out(msg: object, droppable = false): void {
+    const sync = this.sync;
+    if (sync.k === "idle") return;
+    if (sync.k === "synced") return this.sendNow(msg, droppable);
+    if (droppable) return;
+    const data = JSON.stringify(msg);
+    sync.queue.push(data);
+    sync.bytes += data.length;
+    // The app is too slow to catch up this way: take a fresh picture instead.
+    if (sync.bytes > GLASS_QUEUE_LIMIT) this.resync();
+  }
+
+  /** The app's pen drew or erased: it's our own ink on our own share, so it goes where the pen's would. */
+  private fromApp(msg: Record<string, unknown>): void {
+    const share = this.share;
+    const draw = this.deps.draw;
+    if (!this.ready || !share || msg.gen !== share.gen || this.sync.k === "idle") return;
+    if (typeof msg.m !== "object" || msg.m === null) return;
+    const m = msg.m as Record<string, unknown>;
+    const gen = share.gen;
+    switch (m.t) {
+      case "down":
+      case "line": {
+        if (!isGesture(msg.g) || typeof m.x !== "number" || typeof m.y !== "number" || !Number.isFinite(m.x) || !Number.isFinite(m.y)) return;
+        const x = Math.min(1, Math.max(0, m.x));
+        const y = Math.min(1, Math.max(0, m.y));
+        if (m.t === "line") {
+          if (this.stroke?.g === msg.g && this.stroke.gesture) draw.penLine(this.stroke.gesture, x, y);
+          return;
+        }
+        const result = draw.penDown(share.me, x, y);
+        this.stroke = { g: msg.g, gesture: result.ok ? result.gesture : null };
+        if (!result.ok) this.out({ t: "inkRejected", gen, g: msg.g });
+        return;
+      }
+      case "up":
+        if (!isGesture(msg.g)) return;
+        if (this.stroke?.g === msg.g) {
+          if (this.stroke.gesture) draw.penUp(this.stroke.gesture);
+          this.stroke = null;
+        }
+        return this.out({ t: "inkEnd", gen, g: msg.g });
+      case "undo":
+        return draw.undo(share.me);
+      case "clear":
+        return draw.clearMine(share.me);
+      case "wipe":
+        return draw.wipe();
     }
   }
 
@@ -207,6 +334,7 @@ export class Glass {
       } catch {
         return;
       }
+      if (typeof msg !== "object" || msg === null) return;
       if (msg.t === "hello") {
         if (msg.app !== "streamroom-glass" || msg.v !== GLASS_VERSION) {
           this.disconnect();
@@ -215,10 +343,13 @@ export class Glass {
         }
         this.ready = true;
         this.retryMs = RETRY_MIN_MS;
-        if (this.share) this.send({ t: "share", ...this.share });
-        this.set({ k: "connecting" });
-      } else if (msg.t === "status" && this.share && msg.gen === this.share.gen) {
-        if (typeof msg.output === "string") this.set({ k: "drawing", output: msg.output });
+        if (this.share) this.resync();
+        else this.set({ k: "connecting" });
+        return;
+      }
+      if (!this.share || msg.gen !== this.share.gen) return;
+      if (msg.t === "status") {
+        if (typeof msg.output === "string") this.set({ k: "drawing", output: msg.output, pen: this.pen });
         else
           this.set({
             k: "unplaced",
@@ -226,7 +357,10 @@ export class Glass {
             share: `${this.share.w}×${this.share.h}`,
             outputs: Array.isArray(msg.outputs) ? msg.outputs.filter((o): o is string => typeof o === "string") : [],
           });
-      }
+      } else if (msg.t === "pen" && typeof msg.on === "boolean") {
+        this.pen = msg.on;
+        if (this.current.k === "drawing") this.set({ ...this.current, pen: msg.on });
+      } else if (msg.t === "ink") this.fromApp(msg);
     };
     socket.onclose = (ev) => {
       if (this.socket === socket) this.lost(ev.code);
@@ -239,6 +373,7 @@ export class Glass {
   private lost(code: number | null): void {
     this.socket = null;
     this.ready = false;
+    this.idle();
     if (code === REPLACED) {
       this.suppressed = "replaced";
       return this.set({ k: "replaced" });
@@ -256,6 +391,7 @@ export class Glass {
   private disconnect(): void {
     if (this.retryTimer !== null) (this.deps.clearTimeout ?? clearTimeout)(this.retryTimer as number);
     this.retryTimer = null;
+    this.idle();
     const socket = this.socket;
     this.socket = null;
     this.ready = false;
@@ -269,7 +405,7 @@ export class Glass {
     }
   }
 
-  private send(msg: object, droppable = false): void {
+  private sendNow(msg: object, droppable = false): void {
     const socket = this.socket;
     if (!socket || !this.ready || socket.readyState !== 1) return;
     if (socket.bufferedAmount > HARD_BUFFER_LIMIT) {
@@ -277,7 +413,7 @@ export class Glass {
       this.disconnect();
       return this.lost(null);
     }
-    if (droppable && socket.bufferedAmount > MOVE_BUFFER_LIMIT) return;
+    if (droppable && socket.bufferedAmount > GLASS_BUFFER) return;
     socket.send(JSON.stringify(msg));
   }
 

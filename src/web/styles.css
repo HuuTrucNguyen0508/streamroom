@@ -814,6 +814,46 @@ select.input {
   color: var(--dust);
 }
 
+/* Ink actions sit after a seam: icons for your own ink, words for what reaches past it. */
+.ink-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding-left: 0.45rem;
+  border-left: 1px solid var(--seam);
+}
+
+.ink-word {
+  gap: 0.35rem;
+  font-size: 0.8125rem;
+}
+
+.ink-word[aria-pressed="true"] {
+  background: var(--tungsten-soft);
+}
+
+/* The pen is up but its ink can't reach the sharer yet. */
+.stage-caption .btn[data-state="reconnecting"] {
+  color: var(--dust);
+}
+
+.pen-wait {
+  color: var(--dust);
+  font-weight: 500;
+}
+
+.ink-full {
+  position: absolute;
+  top: 0.75rem;
+  left: 50%;
+  translate: -50% 0;
+  z-index: 3;
+  margin: 0;
+  max-width: calc(100% - 1.5rem);
+  text-align: center;
+  pointer-events: none;
+}
+
 .glass-note {
   position: absolute;
   left: 0.75rem;
