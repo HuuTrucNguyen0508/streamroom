@@ -188,6 +188,31 @@ describe("InkBoard", () => {
     for (const { a, m } of ops) copy.apply(a, m);
     expect(copy.strokes).toEqual(b.strokes);
   });
+
+  it("leaves an open stroke untouched when a new down is rejected for budget", () => {
+    const b = new InkBoard();
+    for (let g = 1; g < MAX_AUTHOR_STROKES; g++) stroke(b, alice, g, 1);
+    expect(b.apply(alice, { t: "down", g: MAX_AUTHOR_STROKES, x: 0.2, y: 0.2 })).toBe("applied");
+    expect(b.open(alice)?.g).toBe(MAX_AUTHOR_STROKES);
+    expect(b.apply(alice, { t: "down", g: MAX_AUTHOR_STROKES + 1, x: 0.3, y: 0.3 })).toBe("rejected");
+    expect(b.open(alice)?.g).toBe(MAX_AUTHOR_STROKES);
+    expect(b.apply(alice, { t: "line", g: MAX_AUTHOR_STROKES, x: 0.4, y: 0.4 })).toBe("applied");
+    expect(b.open(alice)?.points).toEqual([0.2, 0.2, 0.4, 0.4]);
+  });
+
+  it("requires strictly increasing gesture ids per author and ignores repeats without mutating open strokes", () => {
+    const b = new InkBoard();
+    expect(b.apply(alice, { t: "down", g: 5, x: 0.1, y: 0.1 })).toBe("applied");
+    expect(b.apply(alice, { t: "down", g: 5, x: 0.2, y: 0.2 })).toBe("ignored");
+    expect(b.apply(alice, { t: "down", g: 3, x: 0.2, y: 0.2 })).toBe("ignored");
+    expect(b.open(alice)?.g).toBe(5);
+    expect(b.apply(alice, { t: "up", g: 5 })).toBe("applied");
+    expect(b.apply(alice, { t: "down", g: 5, x: 0.3, y: 0.3 })).toBe("ignored");
+    expect(b.apply(alice, { t: "undo" })).toBe("applied");
+    // Even after undo, an old gesture id cannot be reused on the same board.
+    expect(b.apply(alice, { t: "down", g: 5, x: 0.3, y: 0.3 })).toBe("ignored");
+    expect(b.apply(alice, { t: "down", g: 6, x: 0.3, y: 0.3 })).toBe("applied");
+  });
 });
 
 // ---------------------------------------------------------------------------

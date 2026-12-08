@@ -10,7 +10,7 @@
 // Forwarding happens inside Draw's callback, so it keeps up while this tab is hidden: data channel and
 // WebSocket events aren't throttled the way timers and animation frames are.
 
-import type { MemberId } from "../../shared/protocol.ts";
+import { toUnicodeScalars, type MemberId } from "../../shared/protocol.ts";
 import { colorFor, type Draw, type DrawEvent, type Gesture, type PointerMessage } from "./draw.ts";
 import { type InkOp, isGesture, snapshotOps } from "./ink.ts";
 
@@ -218,7 +218,7 @@ export class Glass {
   }
 
   private markFrame(gen: number, a: MemberId, m: object, names = this.deps.names()): object {
-    return { t: "mark", gen, a, name: names.get(a) ?? "", color: colorFor(a), m };
+    return { t: "mark", gen, a, name: toUnicodeScalars(names.get(a) ?? ""), color: colorFor(a), m };
   }
 
   private forward(event: DrawEvent): void {

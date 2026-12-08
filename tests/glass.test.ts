@@ -189,14 +189,14 @@ describe("Glass", () => {
   it("starts the snapshot over under a new generation when the queue outgrows the app", () => {
     const { glass, last, toBob, bobDraws } = setup();
     // Something to send, so the snapshot has to wait on the app.
-    bobDraws(1000, [[0.1, 0.1]]);
+    bobDraws(1, [[0.1, 0.1]]);
     glass.update(screen(STREAM), me);
     const socket = last();
     socket.readyState = 1;
     socket.bufferedAmount = GLASS_BUFFER;
     socket.receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION });
     // Bob keeps drawing (and clearing, to stay in budget) while the app can't take anything.
-    let i = 0;
+    let i = 1;
     while (socket.sent.filter((m) => m.t === "share").length === 1 && i < 100_000) {
       toBob.receive({ t: "down", s: me, v: STREAM, g: ++i, x: 0.5, y: 0.5 });
       toBob.receive({ t: "up", s: me, v: STREAM, g: i });
@@ -466,5 +466,28 @@ describe("Glass", () => {
   it("builds the command to start the app", () => {
     expect(glassCommand("https://streamroom.example")).toBe("streamroom-glass --origin https://streamroom.example");
     expect(glassCommand("http://localhost:5173", "DP-1")).toBe("streamroom-glass --origin http://localhost:5173 --output DP-1");
+  });
+
+  it("normalizes lone UTF-16 surrogates in display names before sending frames to Glass", () => {
+    const sockets: Socket[] = [];
+    const draw = new Draw({ selfId: () => me, now: () => 0 });
+    const toBob = new Channel();
+    draw.channel(bob, toBob);
+    draw.sync(me, STREAM, new Map([[bob, null]]));
+    const glass = new Glass({
+      draw,
+      names: () => new Map([[me, "Me"], [bob, "Bob\ud800"]]),
+      connect: (url) => { const s = new Socket(url); sockets.push(s); return s; },
+      storage: { getItem: () => "1", setItem: () => {} },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+    glass.update(screen(STREAM), me);
+    sockets[0]!.accept();
+    sockets[0]!.receive({ t: "status", gen: 1, output: "DP-2" });
+    toBob.receive({ t: "down", s: me, v: STREAM, g: 1, x: 0.1, y: 0.2 });
+    const frame = sockets[0]!.sent.at(-1)!;
+    expect(frame.name).toBe("Bob\ufffd");
+    expect(JSON.stringify(frame)).not.toMatch(/\\ud[89abcef]/i);
   });
 });
