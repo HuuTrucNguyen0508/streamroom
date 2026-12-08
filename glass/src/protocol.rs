@@ -25,52 +25,30 @@ pub enum Inbound {
     /// A monitor share started, a snapshot attempt began, or the tab (re)connected during one. Glass
     /// clears its board and keeps the pen away until `Synced`. `me` is the sharer's member id, `w`×`h`
     /// the captured picture (to find the monitor), `color` the sharer's ink colour.
-    Share {
-        generation: u32,
-        me: String,
-        w: u32,
-        h: u32,
-        color: Color,
-    },
+    Share { generation: u32, me: String, w: u32, h: u32, color: Color },
     /// Everything on the board when this generation began has been sent.
-    Synced {
-        generation: u32,
-    },
+    Synced { generation: u32 },
     /// That share stopped.
-    Stop {
-        generation: u32,
-    },
+    Stop { generation: u32 },
     Mark {
         generation: u32,
         author: String,
         name: String,
         color: Color,
         mark: Mark,
+        /// Desktop gesture ID on the echo of a Glass-originated down.
+        glass_g: Option<u64>,
     },
     /// The sharer cleared everyone's ink.
-    Wipe {
-        generation: u32,
-    },
+    Wipe { generation: u32 },
     /// That member left: its pointer and pings go; its ink stays.
-    Forget {
-        generation: u32,
-        author: String,
-    },
+    Forget { generation: u32, author: String },
     /// The tab has handled Glass's gesture `g` (taken or refused).
-    InkEnd {
-        generation: u32,
-        g: u64,
-    },
+    InkEnd { generation: u32, g: u64 },
     /// Gesture `g` was refused; it won't appear on the board.
-    InkRejected {
-        generation: u32,
-        g: u64,
-    },
+    InkRejected { generation: u32, g: u64 },
     /// The sharer pressed "Pen on desktop" in the tab.
-    Pen {
-        generation: u32,
-        on: bool,
-    },
+    Pen { generation: u32, on: bool },
 }
 
 #[derive(Debug, PartialEq)]
@@ -161,7 +139,11 @@ fn parse_value(v: &Value) -> Option<Option<Inbound>> {
             let name = v.get("name")?.as_str()?.chars().take(MAX_NAME_CHARS).collect();
             let color = color(v.get("color")?)?;
             let Some(mark) = mark(v.get("m")?)? else { return Some(None) };
-            Inbound::Mark { generation, author, name, color, mark }
+            let glass_g = match (&mark, v.get("glassG")) {
+                (Mark::Down { .. }, Some(g)) => Some(gesture(g)?),
+                _ => None,
+            };
+            Inbound::Mark { generation, author, name, color, mark, glass_g }
         }
         "wipe" => Inbound::Wipe { generation: generation()? },
         "forget" => Inbound::Forget { generation: generation()?, author: member(v.get("a")?)? },
@@ -277,7 +259,8 @@ mod tests {
                 author: ID.into(),
                 name: "Aden".into(),
                 color: [0xf4, 0xb8, 0x60],
-                mark: Mark::Line { g: 2, x: 0.25, y: 1.0 }
+                mark: Mark::Line { g: 2, x: 0.25, y: 1.0 },
+                glass_g: None,
             }
         );
     }
@@ -299,6 +282,18 @@ mod tests {
             parsed_mark(r#"{"t":"pts","g":4,"p":[0.3,0.4]}"#),
             Mark::Pts { g: 4, new: false, points: vec![0.3, 0.4] }
         );
+    }
+
+    #[test]
+    fn glass_g_is_optional_and_independent_of_the_canonical_g() {
+        let down = mark_frame(r#"{"t":"down","g":42,"x":0.1,"y":0.2}"#);
+        let tagged = |g| format!(r#"{},"glassG":{g}}}"#, &down[..down.len() - 1]);
+        assert!(matches!(parse(&down), Ok(Some(Inbound::Mark { glass_g: None, .. }))));
+        assert!(matches!(
+            parse(&tagged(7)),
+            Ok(Some(Inbound::Mark { glass_g: Some(7), mark: Mark::Down { g: 42, .. }, .. }))
+        ));
+        assert_eq!(parse(&tagged(0)), Err(Malformed));
     }
 
     #[test]

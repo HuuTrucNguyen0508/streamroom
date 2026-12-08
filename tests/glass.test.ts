@@ -248,13 +248,14 @@ describe("Glass", () => {
     expect(ink.strokes.map((s) => [s.a, s.points, s.open])).toEqual([[me, [0.1, 0.2, 0.3, 1], false]]);
     const g = ink.strokes[0]!.g;
     expect(last().sent).toEqual([
-      mark(gen, me, "Me", { t: "down", g, x: 0.1, y: 0.2 }),
+      { ...mark(gen, me, "Me", { t: "down", g, x: 0.1, y: 0.2 }), glassG: 7 },
       mark(gen, me, "Me", { t: "line", g, x: 0.3, y: 1 }),
       mark(gen, me, "Me", { t: "up", g }),
       { t: "inkEnd", gen, g: 7 },
     ]);
     // Friends get it from us like any of our strokes.
     expect(toBob.sent.map((d) => JSON.parse(d).m?.t)).toEqual([undefined, "down", "line", "up"]);
+    expect(JSON.parse(toBob.sent[1]!)).toEqual({ t: "ink", v: STREAM, a: me, m: { t: "down", g, x: 0.1, y: 0.2 } });
     // Stale generations and junk do nothing.
     last().receive({ t: "ink", gen: gen - 1, g: 8, m: { t: "down", x: 0.5, y: 0.5 } });
     send({ g: 0, m: { t: "down", x: 0.5, y: 0.5 } });
@@ -281,6 +282,8 @@ describe("Glass", () => {
     last().receive({ t: "ink", gen, g: 1, m: { t: "up" } });
     expect(again.ok).toBe(true);
     expect(draw.ownInk()!.strokes.map((s) => s.points)).toEqual([[0.5, 0.5], [0.1, 0.1], [0.7, 0.7]]);
+    const downs = last().sent.filter(({ m }) => typeof m === "object" && m !== null && "t" in m && m.t === "down");
+    expect(downs.map((frame) => frame.glassG)).toEqual([undefined, 1, undefined]);
     expect(last().sent.at(-1)).toEqual({ t: "inkEnd", gen, g: 1 });
   });
 

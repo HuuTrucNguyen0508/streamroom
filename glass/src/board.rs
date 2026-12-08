@@ -14,6 +14,12 @@ pub const MAX_BOARD_POINTS: usize = 100_000;
 /// Authors with only a pointer or pings. Authors with ink are bounded by MAX_BOARD_POINTS.
 pub const MAX_AUTHORS: usize = 64;
 
+// The tab's admission limits (src/web/rtc/ink.ts), used when predicting our own ink.
+pub const OWNER_STROKE_POINTS: usize = 4_000;
+pub const OWNER_AUTHOR_POINTS: usize = 10_000;
+pub const OWNER_BOARD_POINTS: usize = 50_000;
+const OWNER_AUTHOR_STROKES: usize = 200;
+
 /// One board change, as the tab's `mark.m` without its share. Coordinates are 0–1; `g` is the
 /// author's gesture number on this share.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,11 +107,16 @@ pub struct VisiblePing {
     pub age: f64,
 }
 
+pub struct VisibleStroke<'a> {
+    pub serial: u64,
+    pub points: &'a [f32],
+}
+
 pub struct VisibleMarks<'a> {
     pub name: &'a str,
     pub color: [u8; 3],
     pub pointer: Option<(f32, f32)>,
-    pub strokes: Vec<&'a [f32]>,
+    pub strokes: Vec<VisibleStroke<'a>>,
     pub pings: Vec<VisiblePing>,
 }
 
@@ -255,15 +266,35 @@ impl Board {
         self.authors.iter().any(|a| !a.strokes.is_empty())
     }
 
-    /// The serial the next stroke will get.
-    pub fn next_serial(&self) -> u64 {
-        self.next_serial
+    pub fn stroke_serial(&self, author: &str, g: u64) -> Option<u64> {
+        self.authors.iter().find(|a| a.id == author)?.strokes.iter().rev().find(|s| s.g == g).map(|s| s.serial)
     }
 
-    /// `author`'s first stroke made at or after `serial`, if it's still on the board.
-    pub fn first_stroke_since(&self, author: &str, serial: u64) -> Option<u64> {
-        let a = self.authors.iter().find(|a| a.id == author)?;
-        a.strokes.iter().map(|s| s.serial).find(|&s| s >= serial)
+    pub fn stroke_points(&self, author: &str, g: u64) -> Option<(&[f32], bool)> {
+        let stroke = self.authors.iter().find(|a| a.id == author)?.strokes.iter().rev().find(|s| s.g == g)?;
+        Some((&stroke.points, stroke.open))
+    }
+
+    /// Maximum total length the local stroke could have at the tab, including any echoed points.
+    pub fn local_stroke_limit(&self, author: &str, echo: Option<u64>) -> usize {
+        let strokes = self.authors.iter().find(|a| a.id == author).map_or(&[][..], |a| &a.strokes);
+        let mut existing_strokes = 0;
+        let mut existing_points = 0;
+        let mut echoed_points = 0;
+        for stroke in strokes {
+            if Some(stroke.g) == echo {
+                echoed_points = stroke.points.len() / 2;
+            } else {
+                existing_strokes += 1;
+                existing_points += stroke.points.len() / 2;
+            }
+        }
+        if existing_strokes >= OWNER_AUTHOR_STROKES {
+            return 0;
+        }
+        OWNER_STROKE_POINTS
+            .min(OWNER_AUTHOR_POINTS.saturating_sub(existing_points))
+            .min(OWNER_BOARD_POINTS.saturating_sub(self.points - echoed_points))
     }
 
     /// The stroke `author`'s next undo would take.
@@ -288,20 +319,18 @@ impl Board {
         dropped
     }
 
-    /// When the picture next changes on its own: now while a ping animates, else when the next pointer
-    /// idles out. None when nothing will.
-    pub fn next_change(&self, now: f64) -> Option<f64> {
-        let mut due: Option<f64> = None;
-        for a in &self.authors {
-            if !a.pings.is_empty() {
-                return Some(now);
-            }
-            if let Some(p) = a.pointer {
-                let t = p.at + POINTER_IDLE_MS;
-                due = Some(due.map_or(t, |d| d.min(t)));
-            }
-        }
-        due
+    pub fn animating(&self) -> bool {
+        self.authors.iter().any(|a| !a.pings.is_empty())
+    }
+
+    /// The next expiry even when the compositor stops delivering animation frames.
+    pub fn next_expiry(&self) -> Option<f64> {
+        self.authors
+            .iter()
+            .flat_map(|a| {
+                a.pointer.iter().map(|p| p.at + POINTER_IDLE_MS).chain(a.pings.iter().map(|p| p.at + PING_MS))
+            })
+            .min_by(f64::total_cmp)
     }
 
     /// What to paint at `now`. `hide_pointer_of` is the sharer, whose real cursor is already on screen;
@@ -316,7 +345,12 @@ impl Board {
                     .pointer
                     .filter(|p| hide_pointer_of != Some(a.id.as_str()) && now - p.at < POINTER_IDLE_MS)
                     .map(|p| (p.x, p.y)),
-                strokes: a.strokes.iter().filter(|s| Some(s.serial) != hide_stroke).map(|s| &s.points[..]).collect(),
+                strokes: a
+                    .strokes
+                    .iter()
+                    .filter(|s| Some(s.serial) != hide_stroke)
+                    .map(|s| VisibleStroke { serial: s.serial, points: &s.points })
+                    .collect(),
                 pings: a
                     .pings
                     .iter()
@@ -353,7 +387,7 @@ mod tests {
         b.visible(0.0, None, None)
             .into_iter()
             .find(|m| m.name == author)
-            .map(|m| m.strokes.iter().map(|s| s.to_vec()).collect())
+            .map(|m| m.strokes.iter().map(|s| s.points.to_vec()).collect())
             .unwrap_or_default()
     }
 
@@ -367,7 +401,7 @@ mod tests {
         draw(&mut b, "a", &stroke(1, (0.1, 0.1), (0.2, 0.2)), 0.0);
         let later = 3_600_000.0;
         assert!(b.prune(later), "the pointer idles out");
-        assert_eq!(b.next_change(later), None);
+        assert_eq!(b.next_expiry(), None);
         assert_eq!(strokes(&b, "a"), vec![vec![0.1, 0.1, 0.2, 0.2]]);
         assert_eq!(b.visible(later, None, None)[0].pointer, None);
     }
@@ -496,18 +530,19 @@ mod tests {
         let v = b.visible(10.0, None, None);
         assert_eq!(v[0].pings.len(), MAX_PINGS);
         assert_eq!((v[0].pings[0].x, v[0].pings[0].age), (0.2, 8.0));
-        assert_eq!(b.next_change(10.0), Some(10.0));
+        assert!(b.animating());
+        assert_eq!(b.next_expiry(), Some(2.0 + PING_MS));
         assert!(!b.prune(PING_MS + 1.0));
         assert!(b.prune(PING_MS + 4.0));
         assert!(b.is_empty());
-        assert_eq!(b.next_change(PING_MS + 4.0), None);
+        assert_eq!(b.next_expiry(), None);
     }
 
     #[test]
     fn pointers_idle_out_and_forget_takes_only_pointer_and_pings() {
         let mut b = Board::default();
         draw(&mut b, "a", &[Mark::Move { x: 0.1, y: 0.1 }], 0.0);
-        assert_eq!(b.next_change(0.0), Some(POINTER_IDLE_MS));
+        assert_eq!(b.next_expiry(), Some(POINTER_IDLE_MS));
         assert!(!b.prune(POINTER_IDLE_MS - 1.0));
         assert!(b.prune(POINTER_IDLE_MS));
         assert!(b.is_empty());
@@ -531,11 +566,10 @@ mod tests {
     fn the_sharers_pointer_and_a_stroke_glass_paints_itself_can_be_hidden() {
         let mut b = Board::default();
         draw(&mut b, "me", &stroke(1, (0.1, 0.1), (0.2, 0.2)), 0.0);
-        let mine = b.next_serial();
         draw(&mut b, "me", &[Mark::Down { g: 2, x: 0.5, y: 0.5 }], 0.0);
         draw(&mut b, "you", &[Mark::Move { x: 0.9, y: 0.9 }], 0.0);
-        assert_eq!(b.first_stroke_since("me", mine), Some(mine));
-        assert_eq!(b.first_stroke_since("you", 0), None);
+        let mine = b.stroke_serial("me", 2).unwrap();
+        assert_eq!(b.stroke_serial("you", 2), None);
         let v = b.visible(0.0, Some("me"), Some(mine));
         assert_eq!(v[0].pointer, None);
         assert_eq!(v[0].strokes.len(), 1);

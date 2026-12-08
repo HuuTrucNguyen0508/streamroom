@@ -217,7 +217,7 @@ export class Glass {
     this.pen = false;
   }
 
-  private markFrame(gen: number, a: MemberId, m: object, names = this.deps.names()): object {
+  private markFrame(gen: number, a: MemberId, m: object, names = this.deps.names()) {
     return { t: "mark", gen, a, name: names.get(a) ?? "", color: colorFor(a), m };
   }
 
@@ -231,7 +231,8 @@ export class Glass {
         // Only a snapshot carries points, and the tab is the only snapshot source.
         if (m.t === "pts") return;
         if (m.t === "wipe") return this.out({ t: "wipe", gen: share.gen });
-        return this.out(this.markFrame(share.gen, event.a, m));
+        const frame = this.markFrame(share.gen, event.a, m);
+        return this.out(event.glassG === undefined ? frame : { ...frame, glassG: event.glassG });
       }
       case "mark": {
         const msg: PointerMessage = event.msg;
@@ -281,7 +282,7 @@ export class Glass {
           if (this.stroke?.g === msg.g && this.stroke.gesture) draw.penLine(this.stroke.gesture, x, y);
           return;
         }
-        const result = draw.penDown(share.me, x, y);
+        const result = draw.penDown(share.me, x, y, msg.g);
         this.stroke = { g: msg.g, gesture: result.ok ? result.gesture : null };
         if (!result.ok) this.out({ t: "inkRejected", gen, g: msg.g });
         return;

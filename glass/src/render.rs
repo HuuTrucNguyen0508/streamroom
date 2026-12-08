@@ -33,11 +33,29 @@ pub struct Scene<'a> {
 
 pub struct Renderer {
     font: Option<FontVec>,
+    ink: Option<InkCache>,
+}
+
+struct InkCache {
+    pixels: Pixmap,
+    scale: f32,
+    strokes: Vec<StrokeKey>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StrokeKey {
+    serial: u64,
+    len: usize,
+    color: [u8; 3],
 }
 
 impl Renderer {
     pub fn new(font: Option<FontVec>) -> Self {
-        Self { font }
+        Self { font, ink: None }
+    }
+
+    pub fn clear_ink_cache(&mut self) {
+        self.ink = None;
     }
 
     /// A label's width at the toolbar's size, in logical pixels. None without a font.
@@ -46,15 +64,56 @@ impl Renderer {
         Some(label.chars().map(|c| font.h_advance(font.glyph_id(c))).sum())
     }
 
-    /// Paints `scene` over a cleared `pixmap`. `scale` is device pixels per logical pixel.
-    pub fn paint(&self, pixmap: &mut Pixmap, scene: &Scene<'_>, scale: f32) {
+    /// Reuse the board raster while the list of visible strokes is unchanged. The local echo is
+    /// absent from that list during a drag, so appending to it does not invalidate the cache.
+    fn paint_ink(&mut self, pixmap: &mut Pixmap, marks: &[VisibleMarks<'_>], scale: f32) {
+        let strokes = || {
+            marks.iter().flat_map(|m| {
+                m.strokes
+                    .iter()
+                    .map(|s| (StrokeKey { serial: s.serial, len: s.points.len(), color: m.color }, s.points))
+            })
+        };
+        let same_size = |p: &Pixmap| (p.width(), p.height()) == (pixmap.width(), pixmap.height());
+        if let Some(ink) = &self.ink
+            && same_size(&ink.pixels)
+            && ink.scale == scale
+            && strokes().map(|(key, _)| key).eq(ink.strokes.iter().copied())
+        {
+            pixmap.data_mut().copy_from_slice(ink.pixels.data());
+            return;
+        }
+
         pixmap.fill(Color::TRANSPARENT);
         let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-        for m in scene.marks {
-            for s in &m.strokes {
-                paint_stroke(pixmap, s, m.color, scale, w, h);
-            }
+        let keys: Vec<_> = strokes()
+            .map(|(key, points)| {
+                paint_stroke(pixmap, points, key.color, scale, w, h);
+                key
+            })
+            .collect();
+
+        if keys.is_empty() {
+            self.ink = None;
+            return;
         }
+        let cached = self
+            .ink
+            .take()
+            .filter(|ink| (ink.pixels.width(), ink.pixels.height()) == (pixmap.width(), pixmap.height()));
+        let pixels = if let Some(mut ink) = cached {
+            ink.pixels.data_mut().copy_from_slice(pixmap.data());
+            ink.pixels
+        } else {
+            pixmap.clone()
+        };
+        self.ink = Some(InkCache { pixels, scale, strokes: keys });
+    }
+
+    /// Paints `scene` over the committed ink. `scale` is device pixels per logical pixel.
+    pub fn paint(&mut self, pixmap: &mut Pixmap, scene: &Scene<'_>, scale: f32) {
+        self.paint_ink(pixmap, scene.marks, scale);
+        let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
         if let Some((points, color)) = scene.provisional {
             paint_stroke(pixmap, points, color, scale, w, h);
         }
@@ -415,6 +474,51 @@ mod tests {
     use crate::board::{Board, Mark};
     use crate::toolbar::Kind;
 
+    #[test]
+    #[ignore = "4K rendering benchmark; run in release mode"]
+    fn drag_frame_at_4k() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut board = Board::default();
+        for author in 0..5 {
+            for stroke in 0..10 {
+                let points = (0..1000)
+                    .flat_map(|i| {
+                        let x = 0.02 + i as f32 * 0.00095;
+                        let y = (author * 10 + stroke) as f32 * 0.019 + 0.02 + (i as f32 * 0.05).sin() * 0.008;
+                        [x, y]
+                    })
+                    .collect();
+                let id = author.to_string();
+                board.apply(&id, "", [80, 146, 230], Mark::Pts { g: stroke + 1, new: true, points }, 0.0);
+                board.apply(&id, "", [80, 146, 230], Mark::Up { g: stroke + 1 }, 0.0);
+            }
+        }
+        let marks = board.visible(0.0, None, None);
+        assert_eq!(marks.iter().flat_map(|m| &m.strokes).map(|s| s.points.len() / 2).sum::<usize>(), 50_000);
+
+        let mut renderer = Renderer::new(None);
+        let mut pixmap = Pixmap::new(3840, 2160).unwrap();
+        let mut canvas = vec![0; pixmap.data().len()];
+        let mut times = Vec::new();
+        for frame in 0..=20 {
+            let points = [0.1, 0.2, 0.6, 0.25 + frame as f32 * 0.005];
+            let scene = Scene { marks: &marks, provisional: Some((&points, [235, 144, 71])), toolbar: None };
+            let start = Instant::now();
+            renderer.paint(&mut pixmap, &scene, 1.0);
+            for (dst, src) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(pixmap.data().as_chunks::<4>().0) {
+                *dst = [src[2], src[1], src[0], src[3]];
+            }
+            black_box(&canvas);
+            if frame != 0 {
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            assert!(canvas.iter().skip(3).step_by(4).any(|&a| a > 0));
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!("4K drag frame, 50,000 committed points, ms: {times:.3?}");
+    }
+
     fn rgba_at(p: &Pixmap, x: u32, y: u32) -> (u8, u8, u8, u8) {
         let c = p.pixel(x, y).unwrap().demultiply();
         (c.red(), c.green(), c.blue(), c.alpha())
@@ -429,6 +533,38 @@ mod tests {
         let marks = board.visible(now, None, None);
         Renderer::new(system_font()).paint(&mut pixmap, &Scene { marks: &marks, provisional, toolbar: None }, 1.0);
         pixmap
+    }
+
+    #[test]
+    fn cached_ink_tracks_visible_strokes_color_scale_and_size() {
+        let mut board = Board::default();
+        let mut renderer = Renderer::new(None);
+        let paint = |r: &mut Renderer, b: &Board, hidden, size, scale| {
+            let mut px = Pixmap::new(size, size).unwrap();
+            let marks = b.visible(0.0, Some("me"), hidden);
+            r.paint(&mut px, &Scene { marks: &marks, provisional: None, toolbar: None }, scale);
+            px
+        };
+        let draw = |b: &mut Board, mark, color| b.apply("me", "", color, mark, 0.0);
+        let red = [255, 0, 0];
+        let blue = [0, 0, 255];
+        draw(&mut board, Mark::Down { g: 1, x: 0.25, y: 0.25 }, red);
+        let dot = paint(&mut renderer, &board, None, 100, 1.0);
+        assert!(dot.pixel(25, 25).unwrap().red() > 0);
+        assert_eq!(dot, paint(&mut renderer, &board, None, 100, 1.0));
+        draw(&mut board, Mark::Line { g: 1, x: 0.75, y: 0.75 }, red);
+        let line = paint(&mut renderer, &board, None, 100, 1.0);
+        assert!(line.pixel(50, 50).unwrap().red() > 0);
+        assert_ne!(dot, line);
+
+        let hidden = board.stroke_serial("me", 1);
+        assert_eq!(paint(&mut renderer, &board, hidden, 100, 1.0), Pixmap::new(100, 100).unwrap());
+        draw(&mut board, Mark::Leave, blue);
+        assert!(paint(&mut renderer, &board, None, 100, 1.0).pixel(50, 50).unwrap().blue() > 0);
+        assert_ne!(paint(&mut renderer, &board, None, 100, 1.0), paint(&mut renderer, &board, None, 100, 2.0));
+        assert!(paint(&mut renderer, &board, None, 200, 2.0).pixel(100, 100).unwrap().blue() > 0);
+        board.wipe();
+        assert_eq!(paint(&mut renderer, &board, None, 200, 2.0), Pixmap::new(200, 200).unwrap());
     }
 
     #[test]
@@ -486,7 +622,7 @@ mod tests {
     }
 
     fn toolbar_pixmap(view: View) -> (Pixmap, Toolbar) {
-        let r = Renderer::new(None);
+        let mut r = Renderer::new(None);
         let bar = Toolbar::layout(view.kind, 600.0, &|s| r.measure(s));
         let mut pixmap = Pixmap::new(600, 100).unwrap();
         r.paint(&mut pixmap, &Scene { marks: &[], provisional: None, toolbar: Some((&bar, view)) }, 1.0);

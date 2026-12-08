@@ -70,6 +70,13 @@ pub fn start(config: Config, listener: TcpListener, emit: impl Fn(Event) + Send 
     outbox
 }
 
+fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default()
+        .read_buffer_size(MAX_FRAME_BYTES)
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES))
+}
+
 fn serve(
     id: u64,
     stream: TcpStream,
@@ -97,9 +104,7 @@ fn serve(
             Err(refusal)
         }
     };
-    let config = tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_BYTES * 4))
-        .max_frame_size(Some(MAX_FRAME_BYTES * 4));
+    let config = websocket_config();
     let Ok(mut ws) = tungstenite::accept_hdr_with_config(stream, check, Some(config)) else { return };
     // Short reads, so replies and replacement get through between messages.
     let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(50)));
@@ -274,6 +279,31 @@ mod tests {
         ws.send(Message::text(laser)).unwrap();
         ws.send(Message::text(r#"{"t":"stop","gen":7}"#)).unwrap();
         assert_eq!(next(&rx), Event::Message(id, Inbound::Stop { generation: 7 }));
+    }
+
+    #[test]
+    fn websocket_caps_frames_and_reassembled_messages_at_the_protocol_limit() {
+        let config = websocket_config();
+        assert_eq!(config.max_frame_size, Some(MAX_FRAME_BYTES));
+        assert_eq!(config.max_message_size, Some(MAX_FRAME_BYTES));
+
+        // The size in the header is enough to reject an over-limit frame without its payload.
+        use std::io::Cursor;
+        use tungstenite::error::CapacityError;
+        use tungstenite::protocol::{
+            Role,
+            frame::FrameHeader,
+            frame::coding::{Data, OpCode},
+        };
+        let mut bytes = Vec::new();
+        let size = MAX_FRAME_BYTES + 1;
+        let header =
+            FrameHeader { opcode: OpCode::Data(Data::Text), mask: Some([1, 2, 3, 4]), ..FrameHeader::default() };
+        header.format(size as u64, &mut bytes).unwrap();
+        let mut ws = WebSocket::from_raw_socket(Cursor::new(bytes), Role::Server, Some(config));
+        assert!(matches!(ws.read(), Err(tungstenite::Error::Capacity(CapacityError::MessageTooLong {
+            size: actual, max_size: MAX_FRAME_BYTES,
+        })) if actual == size));
     }
 
     #[test]

@@ -157,7 +157,7 @@ export type PenResult = { ok: true; gesture: Gesture } | { ok: false; why: "offl
 export type DrawEvent =
   | { k: "mark"; author: MemberId; msg: PointerMessage }
   /** An op the share's ink took, in its order. */
-  | { k: "ink"; share: MemberId; a: MemberId; m: InkOp }
+  | { k: "ink"; share: MemberId; a: MemberId; m: InkOp; glassG?: number }
   /** `member`'s pointer and pings are gone everywhere. */
   | { k: "forget"; member: MemberId }
   /** The share's owner refused our ink: the board is full for us. */
@@ -460,7 +460,7 @@ export class Draw {
   }
 
   /** Takes ink into our share's board, and tells everyone what it took. */
-  private admit(author: MemberId, op: InkOp): "applied" | "ignored" | "rejected" {
+  private admit(author: MemberId, op: InkOp, glassG?: number): "applied" | "ignored" | "rejected" {
     const own = this.own;
     const slot = own && this.slots.get(own.me);
     if (!own || !slot) return "ignored";
@@ -472,7 +472,7 @@ export class Draw {
     const result = slot.board.apply(author, op);
     if (result !== "applied") return result;
     this.broadcast({ t: "ink", v: own.v, a: author, m: op });
-    this.inked(own.me, author, op);
+    this.inked(own.me, author, op, glassG);
     return result;
   }
 
@@ -517,12 +517,12 @@ export class Draw {
   }
 
   /** Ink a share took: the author's pointer follows their pen. */
-  private inked(share: MemberId, author: MemberId, m: InkOp): void {
+  private inked(share: MemberId, author: MemberId, m: InkOp, glassG?: number): void {
     if (m.t === "down" || m.t === "line") {
       const marks = this.marksFor(share, author);
       if (marks) marks.pointer = { x: m.x, y: m.y, at: this.now() };
     }
-    this.event({ k: "ink", share, a: author, m });
+    this.event({ k: "ink", share, a: author, m, ...(glassG === undefined ? {} : { glassG }) });
     this.changed();
   }
 
@@ -610,14 +610,14 @@ export class Draw {
   }
 
   /** Start a stroke. Our gesture in progress on that share, from the pen or Glass, ends first. */
-  penDown(share: MemberId, x: number, y: number): PenResult {
+  penDown(share: MemberId, x: number, y: number, glassG?: number): PenResult {
     const me = this.selfId;
     this.endGesture(share);
     if (me === null || !this.ready(share)) return { ok: false, why: "offline" };
     const g = this.nextG++;
     if (this.own?.me === share) {
       const v = this.own.v;
-      if (this.admit(me, { t: "down", g, x, y }) === "rejected") {
+      if (this.admit(me, { t: "down", g, x, y }, glassG) === "rejected") {
         this.event({ k: "rejected", share });
         this.changed();
         return { ok: false, why: "full" };

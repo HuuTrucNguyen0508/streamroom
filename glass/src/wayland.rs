@@ -119,8 +119,7 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         outbox,
         renderer: Renderer::new(render::system_font()),
         overlay: None,
-        pointer: None,
-        keyboard: None,
+        devices: None,
         pointer_at: None,
         cursor: None,
         dirty: false,
@@ -140,7 +139,7 @@ struct Overlay {
     frame_pending: bool,
     pixmap: Option<Pixmap>,
     /// The input region and keyboard last set: what the overlay takes, and the toolbar's rect.
-    applied: Option<(Input, Option<Rect>)>,
+    applied: SurfaceInput,
 }
 
 struct Glass {
@@ -155,13 +154,12 @@ struct Glass {
     qh: QueueHandle<Glass>,
     handle: LoopHandle<'static, Glass>,
     /// Wakes the app when a pointer idles out, a held point is due, or asking gives up.
-    timer: Option<RegistrationToken>,
+    timer: Option<(RegistrationToken, f64)>,
     app: App,
     outbox: Outbox,
     renderer: Renderer,
     overlay: Option<Overlay>,
-    pointer: Option<(wl_seat::WlSeat, ThemedPointer)>,
-    keyboard: Option<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
+    devices: Option<SeatDevices>,
     /// Where the pointer is on the overlay, if it's there.
     pointer_at: Option<(f32, f32)>,
     /// The cursor last set on the overlay.
@@ -170,6 +168,114 @@ struct Glass {
     started: Instant,
     /// The monitor list last printed.
     monitors: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Clicks {
+    #[default]
+    None,
+    Toolbar(Rect),
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SurfaceInput {
+    clicks: Clicks,
+    keyboard: bool,
+}
+
+impl SurfaceInput {
+    fn before_frame(self, wanted: Self) -> Self {
+        let clicks =
+            if self.clicks == wanted.clicks || wanted.clicks == Clicks::All { self.clicks } else { Clicks::None };
+        Self { clicks, keyboard: self.keyboard && wanted.keyboard }
+    }
+
+    fn set(self, layer: &LayerSurface, compositor: &CompositorState) -> Result<(), ()> {
+        if self.clicks == Clicks::All {
+            layer.set_input_region(None);
+        } else {
+            let region = Region::new(compositor).map_err(|_| ())?;
+            if let Clicks::Toolbar(r) = self.clicks {
+                let x = r.x.floor();
+                let y = r.y.floor();
+                region.add(x as i32, y as i32, ((r.x + r.w).ceil() - x) as i32, ((r.y + r.h).ceil() - y) as i32);
+            }
+            layer.set_input_region(Some(region.wl_region()));
+        }
+        let keyboard = if self.keyboard { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None };
+        layer.set_keyboard_interactivity(keyboard);
+        Ok(())
+    }
+}
+
+fn frame_work(frame_pending: bool, repaint: bool, deadline: Option<f64>) -> (bool, Option<f64>) {
+    (!frame_pending && repaint, deadline)
+}
+
+struct SeatDevices {
+    seat: wl_seat::WlSeat,
+    pointer: ThemedPointer,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+}
+
+impl SeatDevices {
+    fn release_keyboard(&mut self) {
+        if let Some(keyboard) = self.keyboard.take()
+            && keyboard.version() >= 3
+        {
+            keyboard.release();
+        }
+    }
+}
+
+impl Drop for SeatDevices {
+    fn drop(&mut self) {
+        self.release_keyboard();
+    }
+}
+
+fn pick_seat<T: PartialEq>(current: Option<&T>, seats: impl Iterator<Item = (T, bool, bool)>) -> Option<(T, bool)> {
+    seats
+        .filter(|(_, pointer, _)| *pointer)
+        .min_by_key(|(seat, _, keyboard)| (!keyboard, current != Some(seat)))
+        .map(|(seat, _, keyboard)| (seat, keyboard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ASK_MS;
+
+    #[test]
+    fn toolbar_input_waits_for_its_buffer_and_teardown_does_not() {
+        let off = SurfaceInput::default();
+        let asking =
+            SurfaceInput { clicks: Clicks::Toolbar(Rect { x: 10.0, y: 10.0, w: 30.0, h: 20.0 }), keyboard: false };
+        let focusing = SurfaceInput { clicks: Clicks::None, keyboard: true };
+        let drawing = SurfaceInput { clicks: Clicks::All, keyboard: true };
+        assert_eq!(off.before_frame(asking), off);
+        assert_eq!(asking.before_frame(focusing), off);
+        assert_eq!(focusing.before_frame(drawing), focusing);
+        assert_eq!(drawing.before_frame(off), off);
+        assert_eq!(drawing.before_frame(asking), off);
+    }
+
+    #[test]
+    fn pending_frame_does_not_hide_prompt_deadline() {
+        let deadline = Some(100.0 + ASK_MS);
+        assert_eq!(frame_work(true, true, deadline), (false, deadline));
+        assert_eq!(frame_work(false, true, deadline), (true, deadline));
+    }
+
+    #[test]
+    fn seat_selection_never_pairs_devices_from_different_seats() {
+        let separate = [('a', true, false), ('b', false, true)];
+        assert_eq!(pick_seat(None, separate.into_iter()), Some(('a', false)));
+        let paired = [('a', true, false), ('b', false, true), ('c', true, true), ('d', true, true)];
+        assert_eq!(pick_seat(Some(&'a'), paired.into_iter()), Some(('c', true)));
+        assert_eq!(pick_seat(Some(&'d'), paired.into_iter()), Some(('d', true)));
+    }
 }
 
 impl Glass {
@@ -203,7 +309,7 @@ impl Glass {
             Target::Nowhere | Target::Unplaced(_) => None,
         };
         if self.overlay.as_ref().map(|o| &o.output) != want.as_ref() {
-            self.overlay = None;
+            self.drop_overlay();
             if let Some((o, wl_output, scale)) = list.into_iter().find(|(o, ..)| Some(&o.name) == want.as_ref()) {
                 self.overlay = self.create_overlay(o.name, wl_output, scale);
                 if self.overlay.is_some() {
@@ -253,23 +359,48 @@ impl Glass {
             scale,
             frame_pending: false,
             pixmap: None,
-            applied: Some((Input::None, None)),
+            applied: SurfaceInput::default(),
         })
     }
 
-    /// After anything happened: lets time pass, sends what the app queued, gives the overlay the input
-    /// the pen wants, and paints.
+    fn drop_overlay(&mut self) {
+        self.overlay = None;
+        self.renderer.clear_ink_cache();
+        self.pointer_at = None;
+        self.cursor = None;
+        self.app.set_overlay(false, self.now());
+    }
+
     fn update(&mut self) {
         let now = self.now();
-        if self.app.tick(now) {
-            self.dirty = true;
+        self.dirty |= self.app.tick(now);
+        let bar = self.toolbar();
+        let wanted = self.wanted_input(bar.as_ref());
+        if let Some(overlay) = self.overlay.as_mut() {
+            let restricted = overlay.applied.before_frame(wanted);
+            if restricted != overlay.applied {
+                if restricted.set(&overlay.layer, &self.compositor).is_ok() {
+                    overlay.layer.commit();
+                    overlay.applied = restricted;
+                } else {
+                    self.input_failed();
+                }
+            }
         }
+        let waiting = self.overlay.as_ref().is_none_or(|o| o.frame_pending || o.size.is_none());
+        let (paint, deadline) = frame_work(waiting, self.dirty || self.app.board.animating(), self.app.next_wake());
+        self.wake_at(deadline, now);
+        self.send_outgoing();
+        if paint {
+            self.draw(now, bar.as_ref(), wanted);
+        }
+        self.update_cursor();
+    }
+
+    fn send_outgoing(&mut self) {
         for (conn, text) in self.app.outgoing.drain(..) {
             self.outbox.send(conn, text);
         }
-        self.apply_input(false);
-        self.update_cursor();
-        self.draw(now);
     }
 
     fn toolbar(&self) -> Option<Toolbar> {
@@ -278,78 +409,45 @@ impl Glass {
         Some(Toolbar::layout(view.kind, w as f32, &|s| self.renderer.measure(s)))
     }
 
-    /// Sets the input region and keyboard focus the pen wants, when they changed (or always, with
-    /// `force`, after a configure). Committed at once, even with a frame pending.
-    fn apply_input(&mut self, force: bool) {
-        let input = self.app.input();
-        let bar = match input {
-            Input::Toolbar => self.toolbar().map(|b| b.pill),
-            Input::None | Input::All => None,
-        };
-        let want = (input, bar);
-        let Some(overlay) = self.overlay.as_mut() else { return };
-        if !force && overlay.applied == Some(want) {
-            return;
-        }
-        if input == Input::All {
-            overlay.layer.set_input_region(None);
-        } else {
-            let Ok(region) = Region::new(&self.compositor) else {
-                eprintln!("Can't set where the overlay takes clicks, so it's taken down.");
-                self.overlay = None;
-                let now = self.now();
-                self.app.set_overlay(false, now);
-                return;
-            };
-            if let Some(r) = bar {
-                region.add(r.x.floor() as i32, r.y.floor() as i32, r.w.ceil() as i32 + 1, r.h.ceil() as i32 + 1);
+    fn wanted_input(&self, bar: Option<&Toolbar>) -> SurfaceInput {
+        match self.app.input() {
+            Input::None => SurfaceInput::default(),
+            Input::Toolbar => {
+                SurfaceInput { clicks: bar.map_or(Clicks::None, |b| Clicks::Toolbar(b.pill)), keyboard: false }
             }
-            overlay.layer.set_input_region(Some(region.wl_region()));
+            Input::Keyboard => SurfaceInput { clicks: Clicks::None, keyboard: true },
+            Input::All => SurfaceInput { clicks: Clicks::All, keyboard: true },
         }
-        overlay.layer.set_keyboard_interactivity(match input {
-            Input::All => KeyboardInteractivity::Exclusive,
-            Input::None | Input::Toolbar => KeyboardInteractivity::None,
-        });
-        overlay.layer.commit();
-        overlay.applied = Some(want);
-        self.dirty = true;
+    }
+
+    fn input_failed(&mut self) {
+        eprintln!("Can't set where the overlay takes clicks, so it's taken down.");
+        self.drop_overlay();
     }
 
     /// A crosshair to draw with, a hand over the buttons.
     fn update_cursor(&mut self) {
-        let (Some((_, pointer)), Some((x, y))) = (&self.pointer, self.pointer_at) else { return };
+        let (Some(devices), Some(overlay), Some((x, y))) = (&self.devices, &self.overlay, self.pointer_at) else {
+            return;
+        };
         let bar = self.toolbar();
-        let want = match (self.app.input(), &bar) {
-            (Input::None, _) => return,
+        let want = match (overlay.applied.clicks, &bar) {
+            (Clicks::None, _) => return,
             (_, Some(b)) if b.hit(x, y).is_some() => CursorIcon::Pointer,
-            (Input::All, Some(b)) if !b.contains(x, y) => CursorIcon::Crosshair,
+            (Clicks::All, Some(b)) if !b.contains(x, y) => CursorIcon::Crosshair,
             _ => CursorIcon::Default,
         };
-        if self.cursor != Some(want) && pointer.set_cursor(&self.conn, want).is_ok() {
+        if self.cursor != Some(want) && devices.pointer.set_cursor(&self.conn, want).is_ok() {
             self.cursor = Some(want);
         }
     }
 
-    /// Paints a frame when something changed, and every compositor frame while a ping animates. In
-    /// between, a timer wakes it for the next thing due.
-    fn draw(&mut self, now: f64) {
-        let due = self.app.next_wake(now);
-        let animating = due.is_some_and(|t| t <= now);
-        let Some(overlay) = self.overlay.as_ref() else { return self.wake_at(due, now) };
-        // A pending frame callback calls back here.
-        if overlay.frame_pending {
-            return;
-        }
-        let Some((w, h)) = overlay.size else { return self.wake_at(due, now) };
-        if !self.dirty && !animating {
-            return self.wake_at(due, now);
-        }
-        self.dirty = false;
-        let bar = self.toolbar();
-        let scene_bar = bar.as_ref().zip(self.app.toolbar());
+    fn draw(&mut self, now: f64, bar: Option<&Toolbar>, wanted: SurfaceInput) {
+        let scene_bar = bar.zip(self.app.toolbar());
         let marks = self.app.visible(now);
         let provisional = self.app.provisional();
         let Some(overlay) = self.overlay.as_mut() else { return };
+        let Some((w, h)) = overlay.size else { return };
         let (pw, ph) = (w * overlay.scale, h * overlay.scale);
         if overlay.pixmap.as_ref().is_none_or(|p| (p.width(), p.height()) != (pw, ph)) {
             overlay.pixmap = Pixmap::new(pw, ph);
@@ -377,18 +475,28 @@ impl Glass {
         let surface = overlay.layer.wl_surface();
         let _ = overlay.layer.set_buffer_scale(overlay.scale);
         if buffer.attach_to(surface).is_ok() {
+            if wanted != overlay.applied && wanted.set(&overlay.layer, &self.compositor).is_err() {
+                self.input_failed();
+                return self.send_outgoing();
+            }
             surface.damage_buffer(0, 0, pw as i32, ph as i32);
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             overlay.layer.commit();
+            overlay.applied = wanted;
             overlay.frame_pending = true;
+            self.dirty = false;
         }
     }
 
     fn wake_at(&mut self, due: Option<f64>, now: f64) {
-        if let Some(token) = self.timer.take() {
+        let due = due.filter(|&t| t > now);
+        if due == self.timer.map(|(_, at)| at) {
+            return;
+        }
+        if let Some((token, _)) = self.timer.take() {
             self.handle.remove(token);
         }
-        let Some(due) = due.filter(|&t| t > now) else { return };
+        let Some(due) = due else { return };
         let timer = Timer::from_duration(Duration::from_secs_f64((due - now) / 1000.0));
         self.timer = self
             .handle
@@ -397,16 +505,50 @@ impl Glass {
                 glass.update();
                 TimeoutAction::Drop
             })
-            .ok();
+            .ok()
+            .map(|token| (token, due));
     }
 
     fn is_overlay(&self, surface: &wl_surface::WlSurface) -> bool {
         self.overlay.as_ref().is_some_and(|o| o.layer.wl_surface() == surface)
     }
 
-    fn seat_changed(&mut self) {
+    fn refresh_seat(&mut self, removed: Option<&wl_seat::WlSeat>) {
+        let current = self.devices.as_ref().map(|d| &d.seat);
+        let seats = self.seats.seats().filter(|s| Some(s) != removed).filter_map(|s| {
+            let info = self.seats.info(&s)?;
+            Some((s, info.has_pointer, info.has_keyboard))
+        });
+        let wanted = pick_seat(current, seats);
         let now = self.now();
-        self.app.set_seat(self.pointer.is_some(), self.keyboard.is_some(), now);
+        if current != wanted.as_ref().map(|(s, _)| s) {
+            self.app.set_seat(false, false, now);
+            self.devices = None;
+            self.pointer_at = None;
+            self.cursor = None;
+            if let Some((seat, _)) = &wanted {
+                let cursor_surface = self.compositor.create_surface(&self.qh);
+                match self.seats.get_pointer_with_theme::<Self, ()>(
+                    &self.qh,
+                    seat,
+                    self.shm.wl_shm(),
+                    cursor_surface,
+                    ThemeSpec::default(),
+                ) {
+                    Ok(pointer) => self.devices = Some(SeatDevices { seat: seat.clone(), pointer, keyboard: None }),
+                    Err(e) => eprintln!("Can't use the mouse: {e}"),
+                }
+            }
+        }
+        if let (Some(devices), Some((_, keyboard))) = (&mut self.devices, wanted) {
+            if keyboard && devices.keyboard.is_none() {
+                devices.keyboard = Some(devices.seat.get_keyboard(&self.qh, Keys));
+            } else if !keyboard {
+                devices.release_keyboard();
+            }
+        }
+        let keyboard = self.devices.as_ref().is_some_and(|d| d.keyboard.is_some());
+        self.app.set_seat(self.devices.is_some(), keyboard, now);
         self.dirty = true;
         self.update();
     }
@@ -472,7 +614,7 @@ impl CompositorHandler for Glass {
 impl LayerShellHandler for Glass {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         if self.overlay.as_ref().is_some_and(|o| &o.layer == layer) {
-            self.overlay = None;
+            self.drop_overlay();
         }
         self.sync();
     }
@@ -493,7 +635,6 @@ impl LayerShellHandler for Glass {
         overlay.size = Some((w, h));
         overlay.frame_pending = false;
         self.dirty = true;
-        self.apply_input(true);
         self.sync();
     }
 }
@@ -505,79 +646,20 @@ impl SeatHandler for Glass {
 
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 
-    fn new_capability(
-        &mut self,
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-        seat: wl_seat::WlSeat,
-        capability: Capability,
-    ) {
-        match capability {
-            Capability::Pointer if self.pointer.is_none() => {
-                let cursor_surface = self.compositor.create_surface(qh);
-                match self.seats.get_pointer_with_theme::<Self, ()>(
-                    qh,
-                    &seat,
-                    self.shm.wl_shm(),
-                    cursor_surface,
-                    ThemeSpec::default(),
-                ) {
-                    Ok(pointer) => self.pointer = Some((seat, pointer)),
-                    Err(e) => eprintln!("Can't use the mouse: {e}"),
-                }
-            }
-            Capability::Keyboard if self.keyboard.is_none() => {
-                let keyboard = seat.get_keyboard(qh, Keys);
-                self.keyboard = Some((seat, keyboard));
-            }
-            _ => return,
+    fn new_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if matches!(cap, Capability::Pointer | Capability::Keyboard) {
+            self.refresh_seat(None);
         }
-        self.seat_changed();
     }
 
-    fn remove_capability(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        seat: wl_seat::WlSeat,
-        capability: Capability,
-    ) {
-        match capability {
-            Capability::Pointer if self.pointer.as_ref().is_some_and(|(s, _)| *s == seat) => {
-                if let Some((_, p)) = self.pointer.take()
-                    && p.pointer().version() >= 3
-                {
-                    p.pointer().release();
-                }
-                self.pointer_at = None;
-                self.cursor = None;
-            }
-            Capability::Keyboard if self.keyboard.as_ref().is_some_and(|(s, _)| *s == seat) => {
-                if let Some((_, k)) = self.keyboard.take()
-                    && k.version() >= 3
-                {
-                    k.release();
-                }
-            }
-            _ => return,
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if matches!(cap, Capability::Pointer | Capability::Keyboard) {
+            self.refresh_seat(None);
         }
-        self.seat_changed();
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
-        let pointer = self.pointer.as_ref().is_some_and(|(s, _)| *s == seat);
-        let keyboard = self.keyboard.as_ref().is_some_and(|(s, _)| *s == seat);
-        if pointer {
-            self.pointer = None;
-            self.pointer_at = None;
-            self.cursor = None;
-        }
-        if keyboard {
-            self.keyboard = None;
-        }
-        if pointer || keyboard {
-            self.seat_changed();
-        }
+        self.refresh_seat(Some(&seat));
     }
 }
 
@@ -586,9 +668,12 @@ impl PointerHandler for Glass {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        if self.devices.as_ref().is_none_or(|d| d.pointer.pointer() != pointer) {
+            return;
+        }
         for e in events {
             if !self.is_overlay(&e.surface) {
                 continue;
@@ -609,6 +694,10 @@ impl PointerHandler for Glass {
             };
             self.pointer_at = if event == Pointer::Leave { None } else { Some((x, y)) };
             let bar = self.toolbar();
+            let wanted = self.wanted_input(bar.as_ref());
+            if wanted.clicks == Clicks::None || self.overlay.as_ref().is_none_or(|o| o.applied != wanted) {
+                continue;
+            }
             let now = self.now();
             if self.app.pointer(event, bar.as_ref(), (w as f32, h as f32), now) {
                 self.dirty = true;
@@ -625,19 +714,34 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Glass> for Keys {
     fn event(
         &self,
         glass: &mut Glass,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &Connection,
         _: &QueueHandle<Glass>,
     ) {
-        // The keymap's file descriptor is closed when `event` drops.
-        if let wl_keyboard::Event::Key { key: KEY_ESC, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = event
+        if glass.devices.as_ref().and_then(|d| d.keyboard.as_ref()) != Some(keyboard)
+            || glass.overlay.as_ref().is_none_or(|o| !o.applied.keyboard)
         {
-            let now = glass.now();
-            glass.app.escape(now);
-            glass.dirty = true;
-            glass.update();
+            return;
         }
+        let now = glass.now();
+        // The keymap's file descriptor is closed when the event drops.
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } if glass.is_overlay(&surface) => {
+                glass.app.keyboard_focus(true, now);
+            }
+            wl_keyboard::Event::Leave { surface, .. } if glass.is_overlay(&surface) => {
+                glass.app.keyboard_focus(false, now);
+            }
+            wl_keyboard::Event::Key { key: KEY_ESC, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. }
+                if glass.app.input() == Input::All =>
+            {
+                glass.app.escape(now);
+            }
+            _ => return,
+        }
+        glass.dirty = true;
+        glass.update();
     }
 }
 
@@ -656,7 +760,7 @@ impl OutputHandler for Glass {
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         if self.overlay.as_ref().is_some_and(|o| o.wl_output == output) {
-            self.overlay = None;
+            self.drop_overlay();
         }
         // The output is still listed until this handler returns.
         self.handle.insert_idle(|glass| glass.sync());
