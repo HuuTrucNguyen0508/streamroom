@@ -596,4 +596,18 @@ describe("Glass", () => {
     glass.setPen(false);
     expect(last().sent.at(-1)).toEqual({ t: "pen", gen, on: false });
   });
+
+  it("receives down then up then forget in board order when the author's RTC echo fails", () => {
+    const { draw, toBob, last, live } = setup();
+    const gen = live();
+    const toObserver = new Channel();
+    draw.channel(other, toObserver);
+    toObserver.sent.length = 0;
+    toBob.send = () => { throw new DOMException("OperationError"); };
+    toBob.receive({ t: "down", s: me, v: STREAM, g: 1, x: 0.25, y: 0.5 });
+    expect(toObserver.sent.map((d) => JSON.parse(d)).filter((m) => m.t === "ink").map((m) => m.m.t)).toEqual(["down", "up"]);
+    expect(last().sent.map((m) => (m.t === "mark" ? (m.m as { t: string }).t : m.t))).toEqual(["down", "up", "forget"]);
+    expect(last().sent.at(-1)).toEqual({ t: "forget", gen, a: bob });
+    expect(draw.scene(me, 0).pointers).toEqual([]);
+  });
 });

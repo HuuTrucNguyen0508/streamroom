@@ -343,10 +343,10 @@ export class Draw {
     if (reopen) this.deps.reopen?.(member);
   }
 
-  /** A snapshot frame couldn't go out: start this channel over. */
-  private fail(member: MemberId): void {
+  /** A snapshot or live owner frame couldn't go out: start this channel over. */
+  private fail(member: MemberId, expected?: Out): void {
     const out = this.outs.get(member);
-    if (!out) return;
+    if (!out || (expected && out !== expected)) return;
     this.lost(member, true);
     try {
       out.dc.close();
@@ -439,14 +439,14 @@ export class Draw {
   }
 
   /** Sends an owner message for our share, behind any snapshot going out. Fails the channel on error or overflow. */
-  private sendOwner(member: MemberId, msg: OwnerMessage, deferFail?: MemberId[]): boolean {
+  private sendOwner(member: MemberId, msg: OwnerMessage, deferFail?: [MemberId, Out][]): boolean {
     const out = this.outs.get(member);
     if (!out || out.dc.readyState !== "open") return false;
     const data = encodeDraw(msg);
     if (out.queue.length > 0 || out.dc.bufferedAmount >= SNAPSHOT_BUFFER) {
       if (out.bytes + data.length > OUT_QUEUE_LIMIT) {
-        if (deferFail) deferFail.push(member);
-        else this.fail(member);
+        if (deferFail) deferFail.push([member, out]);
+        else this.fail(member, out);
         return false;
       }
       out.queue.push(data);
@@ -458,8 +458,8 @@ export class Draw {
       out.dc.send(data);
       return true;
     } catch {
-      if (deferFail) deferFail.push(member);
-      else this.fail(member);
+      if (deferFail) deferFail.push([member, out]);
+      else this.fail(member, out);
       return false;
     }
   }
@@ -472,15 +472,17 @@ export class Draw {
       out.dc.send(encodeDraw(msg));
       return true;
     } catch {
-      this.fail(member);
+      this.fail(member, out);
       return false;
     }
   }
 
-  private broadcast(msg: OwnerMessage): void {
-    const failed: MemberId[] = [];
+  private broadcast(msg: OwnerMessage, deferFail?: [MemberId, Out][]): void {
+    const failed = deferFail ?? [];
     for (const member of [...this.outs.keys()]) this.sendOwner(member, msg, failed);
-    for (const member of failed) this.fail(member);
+    if (!deferFail) {
+      for (const [member, out] of failed) this.fail(member, out);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -658,8 +660,10 @@ export class Draw {
     }
     const result = slot.board.apply(author, op);
     if (result !== "applied") return result;
-    this.broadcast({ t: "ink", v: own.v, a: author, m: op });
+    const failed: [MemberId, Out][] = [];
+    this.broadcast({ t: "ink", v: own.v, a: author, m: op }, failed);
     this.inked(own.me, author, op, glassG);
+    for (const [member, out] of failed) this.fail(member, out);
     return result;
   }
 

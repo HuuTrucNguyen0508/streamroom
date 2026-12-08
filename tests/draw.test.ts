@@ -1051,6 +1051,44 @@ describe("Draw: our stroke on a friend's share", () => {
     r.flush();
     expect(r.strokes(alice, host)).toEqual(r.strokes(host, host));
   });
+
+  it("publishes an accepted down or line in board order before handling author channel send failure", () => {
+    const r = room([host, alice, bob]);
+    const [hostToAlice] = r.connect(host, alice);
+    const [hostToBob] = r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+
+    // Inject send failure on Alice's channel when Host echoes Alice's down back to Alice.
+    r.get(host).events.length = 0;
+    hostToBob.sent.length = 0;
+    hostToAlice.failWhen = (m) => m.t === "ink" && m.m.t === "down";
+    const pen = r.get(alice).draw.penDown(host, 0.4, 0.6);
+    if (!pen.ok) throw new Error("pen");
+    r.flush();
+
+    expect(r.get(host).draw.ownInk()!.strokes[0]!.open).toBe(false);
+    expect(hostToBob.sent.map((d) => JSON.parse(d)).filter((m) => m.t === "ink").map((m) => m.m.t)).toEqual(["down", "up"]);
+    expect(r.get(host).events.map((e) => (e.k === "ink" ? `ink:${e.m.t}` : e.k))).toEqual(["ink:down", "ink:up", "forget"]);
+    expect(r.get(host).draw.scene(host, r.now()).pointers).toEqual([]);
+
+    // Same ordering check when a line echo fails on the author's channel.
+    const [hostToAlice2] = r.connect(host, alice);
+    r.flush();
+    const pen2 = r.get(alice).draw.penDown(host, 0.1, 0.1);
+    if (!pen2.ok) throw new Error("pen2");
+    r.flush();
+    r.get(host).events.length = 0;
+    hostToBob.sent.length = 0;
+    hostToAlice2.failWhen = (m) => m.t === "ink" && m.m.t === "line";
+    r.get(alice).draw.penLine(pen2.gesture, 0.5, 0.5);
+    r.flush();
+
+    expect(hostToBob.sent.map((d) => JSON.parse(d)).filter((m) => m.t === "ink").map((m) => m.m.t)).toEqual(["line", "up"]);
+    expect(r.get(host).events.map((e) => (e.k === "ink" ? `ink:${e.m.t}` : e.k))).toEqual(["ink:line", "ink:up", "forget"]);
+    expect(r.get(host).draw.scene(host, r.now()).pointers).toEqual([]);
+  });
 });
 
 describe("Draw: pointers and pings", () => {
