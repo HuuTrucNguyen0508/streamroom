@@ -879,7 +879,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
                 </>
               )}
               {share.id === "self" && ink.any && (
-                <button class="btn btn-ghost btn-sm ink-word" data-testid="draw-wipe" onClick={() => draw.wipe()} title="Clear everyone's ink on your screen">
+                <button class="btn btn-ghost btn-sm ink-word" data-testid="draw-wipe" onClick={() => draw.wipe()} title="Clear everyone's ink on your screen, including ink from people who left or reloaded">
                   Clear all ink
                 </button>
               )}
