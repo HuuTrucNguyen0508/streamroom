@@ -731,6 +731,106 @@ describe("Draw: snapshots", () => {
     expect(r.get(alice).draw.ready(host)).toBe(true);
     expect(r.get(alice).draw.status(host).mine).toBe(true);
   });
+
+  it("streams a maximum legal board snapshot to a slow viewer separately from live tail bytes without closing the channel", () => {
+    const r = room([host, bob]);
+    const hostDraw = r.get(host).draw;
+    const streamId = "965626e3-48aa-4ca7-9a65-2b44d29ec760";
+    r.get(host).stream = streamId;
+    r.signal();
+
+    // Populate 8,400 legal retained dots across 42 historical authors (~1.6 MB serialized snapshot).
+    for (let a = 0; a < 42; a++) {
+      const author = `history${String(a).padStart(4, "0")}` as MemberId;
+      const [toAuthor] = pair();
+      hostDraw.channel(author, toAuthor);
+      for (let g = 1; g <= 200; g++) {
+        r.tick(65);
+        toAuthor.onmessage?.({ data: encodeDraw({ t: "down", s: host, v: streamId, g, x: 0.1537, y: 0.2746 }) } as MessageEvent);
+        toAuthor.onmessage?.({ data: encodeDraw({ t: "up", s: host, v: streamId, g }) } as MessageEvent);
+      }
+      hostDraw.linkClosed(author);
+    }
+    expect(hostDraw.ownInk()!.strokes).toHaveLength(8400);
+
+    // Slow viewer whose channel fills up at SNAPSHOT_BUFFER on every burst.
+    const [toBob, toHost] = pair();
+    const origSend = toBob.send.bind(toBob);
+    toBob.send = (data: string) => {
+      origSend(data);
+      toBob.bufferedAmount += data.length;
+    };
+    r.get(host).ends.set(bob, toBob);
+    r.get(bob).ends.set(host, toHost);
+    hostDraw.channel(bob, toBob);
+    r.get(bob).draw.channel(host, toHost);
+    r.signal();
+    expect(toBob.bufferedAmount).toBeGreaterThanOrEqual(SNAPSHOT_BUFFER);
+
+    // Live drawing continues while the large snapshot is paused behind SNAPSHOT_BUFFER.
+    for (let i = 0; i < 5; i++) {
+      r.tick(100);
+      const pen = hostDraw.penDown(host, 0.2 + i * 0.1, 0.4);
+      if (!pen.ok) throw new Error("pen");
+      hostDraw.penLine(pen.gesture, 0.25 + i * 0.1, 0.45);
+      hostDraw.penUp(pen.gesture);
+    }
+    expect(toBob.closed).toBe(false);
+    expect(hostDraw.has(bob)).toBe(true);
+
+    // Drain the slow transport in chunks until the snapshot and live tail finish.
+    let rounds = 0;
+    while (r.timers.length > 0 && rounds++ < 50) {
+      toBob.bufferedAmount = 0;
+      const fn = r.timers.shift()!;
+      fn();
+      r.flush();
+    }
+    expect(toBob.closed).toBe(false);
+    expect(r.get(host).reopened).toEqual([]);
+    expect(r.get(bob).draw.scene(host, r.now()).strokes).toHaveLength(8405);
+    expect(r.strokes(bob, host).slice(-5)).toEqual(r.strokes(host, host).slice(-5));
+
+    // Also verify a full 50,000-point board (10 authors x 200 strokes x 25 points) with live ops.
+    const r50 = room([host, bob]);
+    const h50 = r50.get(host).draw;
+    r50.get(host).stream = streamId;
+    r50.signal();
+    for (let a = 0; a < 10; a++) {
+      const author = `fullart${String(a).padStart(4, "0")}` as MemberId;
+      const [toAuthor] = pair();
+      h50.channel(author, toAuthor);
+      for (let s = 1; s <= 200; s++) {
+        r50.tick(1000);
+        toAuthor.onmessage?.({ data: encodeDraw({ t: "down", s: host, v: streamId, g: s, x: 0.1234, y: 0.5678 }) } as MessageEvent);
+        for (let p = 1; p < 25; p++) {
+          toAuthor.onmessage?.({ data: encodeDraw({ t: "line", s: host, v: streamId, g: s, x: 0.1234 + p * 0.01, y: 0.5678 }) } as MessageEvent);
+        }
+        toAuthor.onmessage?.({ data: encodeDraw({ t: "up", s: host, v: streamId, g: s }) } as MessageEvent);
+      }
+      h50.linkClosed(author);
+    }
+    expect(h50.ownInk()!.strokes.reduce((n, s) => n + s.points.length / 2, 0)).toBe(MAX_BOARD_POINTS);
+
+    const [toBob50, toHost50] = pair();
+    toBob50.bufferedAmount = SNAPSHOT_BUFFER;
+    r50.get(host).ends.set(bob, toBob50);
+    r50.get(bob).ends.set(host, toHost50);
+    h50.channel(bob, toBob50);
+    r50.get(bob).draw.channel(host, toHost50);
+    r50.signal();
+    // A live wipe queued behind the 50k snapshot must not trip OUT_QUEUE_LIMIT.
+    h50.wipe();
+    expect(toBob50.closed).toBe(false);
+    expect(h50.has(bob)).toBe(true);
+    toBob50.bufferedAmount = 0;
+    while (r50.timers.length > 0) {
+      r50.timers.shift()!();
+      r50.flush();
+    }
+    expect(toBob50.closed).toBe(false);
+    expect(r50.strokes(bob, host)).toEqual([]);
+  });
 });
 
 describe("Draw: a share's ink lives as long as its stream", () => {

@@ -7,7 +7,7 @@
 // Coordinates are fractions (0–1) of the shared picture, so screens and windows of any size line up.
 
 import { isMemberId, type MemberId } from "../../shared/protocol.ts";
-import { InkBoard, MAX_AUTHOR_POINTS, MAX_BOARD_POINTS, MAX_STROKE_POINTS, type InkOp, type InkStroke, isGesture, parseInkOp, round4, snapshotOps, wireOp } from "./ink.ts";
+import { InkBoard, MAX_AUTHOR_POINTS, MAX_BOARD_POINTS, MAX_STROKE_POINTS, SNAPSHOT_POINTS, type InkOp, type InkStroke, isGesture, parseInkOp, round4, wireOp } from "./ink.ts";
 
 export const DRAW_LABEL = "draw";
 
@@ -207,9 +207,66 @@ export interface DrawDeps {
   clearTimeout?(id: unknown): void;
 }
 
+interface FrozenStroke {
+  readonly a: MemberId;
+  readonly g: number;
+  readonly points: readonly number[];
+  readonly open: boolean;
+}
+
+/** Streams a frozen board picture (`begin`, then `pts` / `up` per stroke) without materializing every frame upfront. */
+interface SnapshotCursor {
+  readonly v: string;
+  readonly limit: number;
+  began: boolean;
+  readonly strokes: readonly FrozenStroke[];
+  strokeIdx: number;
+  pointIdx: number;
+  needUp: boolean;
+}
+
+function nextSnapshotFrame(snap: SnapshotCursor): { data: string; done: boolean } {
+  if (!snap.began) {
+    snap.began = true;
+    return { data: encodeDraw({ t: "begin", v: snap.v }), done: snap.strokes.length === 0 };
+  }
+  const s = snap.strokes[snap.strokeIdx]!;
+  if (snap.needUp) {
+    snap.needUp = false;
+    snap.strokeIdx++;
+    snap.pointIdx = 0;
+    return {
+      data: encodeDraw({ t: "ink", v: snap.v, a: s.a, m: { t: "up", g: s.g } }),
+      done: snap.strokeIdx >= snap.strokes.length,
+    };
+  }
+  const first = snap.pointIdx === 0;
+  let n = Math.min(SNAPSHOT_POINTS, (s.points.length - snap.pointIdx) / 2);
+  let data: string;
+  for (;;) {
+    const p = s.points.slice(snap.pointIdx, snap.pointIdx + n * 2);
+    const m: InkOp = first ? { t: "pts", g: s.g, n: 1, p } : { t: "pts", g: s.g, p };
+    data = encodeDraw({ t: "ink", v: snap.v, a: s.a, m });
+    if (n <= 1 || data.length <= snap.limit) break;
+    n = Math.ceil(n / 2);
+  }
+  snap.pointIdx += n * 2;
+  if (snap.pointIdx >= s.points.length) {
+    if (!s.open) {
+      snap.needUp = true;
+    } else {
+      snap.strokeIdx++;
+      snap.pointIdx = 0;
+    }
+  }
+  return { data, done: !snap.needUp && snap.strokeIdx >= snap.strokes.length };
+}
+
 interface Out {
   dc: Channel;
-  /** Owner messages for our share waiting behind a snapshot or full buffer, in order. */
+  /** Active frozen snapshot streaming ahead of the live tail, or null once done. */
+  snapshot: SnapshotCursor | null;
+  /** Live owner messages for our share waiting behind a snapshot or full buffer, in order. */
   queue: string[];
   bytes: number;
   timer: unknown;
@@ -291,7 +348,7 @@ export class Draw {
       this.lost(member, false);
       old.close();
     }
-    const out: Out = { dc, queue: [], bytes: 0, timer: null, v2: false, legacy: false, legacyShares: new Set(), noBegin: false, beginTimer: null };
+    const out: Out = { dc, snapshot: null, queue: [], bytes: 0, timer: null, v2: false, legacy: false, legacyShares: new Set(), noBegin: false, beginTimer: null };
     this.outs.set(member, out);
     dc.onmessage = (ev) => {
       if (this.outs.get(member) === out) this.receive(member, ev.data);
@@ -398,6 +455,7 @@ export class Draw {
   private clearQueue(out: Out): void {
     if (out.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.timer as number);
     out.timer = null;
+    out.snapshot = null;
     out.queue.length = 0;
     out.bytes = 0;
   }
@@ -407,13 +465,16 @@ export class Draw {
     const out = this.outs.get(member);
     if (!own || !out) return;
     const limit = Math.min(MAX_INK_FRAME, this.deps.maxMessageSize?.(member) || MAX_INK_FRAME);
-    const ink = (a: MemberId, m: InkOp) => encodeDraw({ t: "ink", v: own.v, a, m });
-    const frames = [encodeDraw({ t: "begin", v: own.v })];
-    for (const { a, m } of snapshotOps(this.ownStrokes(), (a, m) => ink(a, m).length <= limit)) frames.push(ink(a, m));
+    const strokes: FrozenStroke[] = this.ownStrokes().map((s) => ({
+      a: s.a,
+      g: s.g,
+      // Closed strokes are immutable; slice only open strokes so later lines don't leak into this frozen picture.
+      points: s.open ? s.points.slice() : s.points,
+      open: s.open,
+    }));
     // Anything queued is from an older picture of the board, which this one replaces.
     this.clearQueue(out);
-    out.queue = frames;
-    out.bytes = frames.reduce((n, f) => n + f.length, 0);
+    out.snapshot = { v: own.v, limit, began: false, strokes, strokeIdx: 0, pointIdx: 0, needUp: false };
     this.pump(member);
   }
 
@@ -422,18 +483,25 @@ export class Draw {
     if (!out) return;
     if (out.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.timer as number);
     out.timer = null;
-    while (out.queue.length > 0) {
+    while (out.snapshot !== null || out.queue.length > 0) {
       if (out.dc.readyState !== "open") return;
       if (out.dc.bufferedAmount >= SNAPSHOT_BUFFER) {
         out.timer = (this.deps.setTimeout ?? setTimeout)(() => this.pump(member), SNAPSHOT_RETRY_MS);
         return;
       }
-      const data = out.queue.shift()!;
-      out.bytes -= data.length;
+      let data: string;
+      if (out.snapshot !== null) {
+        const step = nextSnapshotFrame(out.snapshot);
+        data = step.data;
+        if (step.done) out.snapshot = null;
+      } else {
+        data = out.queue.shift()!;
+        out.bytes -= data.length;
+      }
       try {
         out.dc.send(data);
       } catch {
-        return this.fail(member);
+        return this.fail(member, out);
       }
     }
   }
@@ -443,7 +511,7 @@ export class Draw {
     const out = this.outs.get(member);
     if (!out || out.dc.readyState !== "open") return false;
     const data = encodeDraw(msg);
-    if (out.queue.length > 0 || out.dc.bufferedAmount >= SNAPSHOT_BUFFER) {
+    if (out.snapshot !== null || out.queue.length > 0 || out.dc.bufferedAmount >= SNAPSHOT_BUFFER) {
       if (out.bytes + data.length > OUT_QUEUE_LIMIT) {
         if (deferFail) deferFail.push([member, out]);
         else this.fail(member, out);
