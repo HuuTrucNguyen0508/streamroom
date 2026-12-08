@@ -266,6 +266,14 @@ mod tests {
     use crate::toolbar::{Button, Kind};
 
     #[test]
+    fn escape_cancels_keyboard_capture_while_focus_is_pending() {
+        assert!(is_escape(Input::Keyboard, KEY_ESC, WEnum::Value(wl_keyboard::KeyState::Pressed)));
+        assert!(is_escape(Input::All, KEY_ESC, WEnum::Value(wl_keyboard::KeyState::Pressed)));
+        assert!(!is_escape(Input::None, KEY_ESC, WEnum::Value(wl_keyboard::KeyState::Pressed)));
+        assert!(!is_escape(Input::Keyboard, KEY_ESC, WEnum::Value(wl_keyboard::KeyState::Released)));
+    }
+
+    #[test]
     fn a_failed_region_constructor_cannot_supply_an_input_region() {
         use smithay_client_toolkit::error::GlobalError;
         use std::os::unix::net::UnixStream;
@@ -777,6 +785,10 @@ impl PointerHandler for Glass {
 /// The keyboard's user data: Glass only listens for Esc, so it needs no keymap.
 struct Keys;
 
+fn is_escape(input: Input, key: u32, state: WEnum<wl_keyboard::KeyState>) -> bool {
+    input == Input::All && key == KEY_ESC && state == WEnum::Value(wl_keyboard::KeyState::Pressed)
+}
+
 impl Dispatch2<wl_keyboard::WlKeyboard, Glass> for Keys {
     fn event(
         &self,
@@ -800,9 +812,7 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Glass> for Keys {
             wl_keyboard::Event::Leave { surface, .. } if glass.is_overlay(&surface) => {
                 glass.app.keyboard_focus(false, now);
             }
-            wl_keyboard::Event::Key { key: KEY_ESC, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. }
-                if glass.app.input() == Input::All =>
-            {
+            wl_keyboard::Event::Key { key, state, .. } if is_escape(glass.app.input(), key, state) => {
                 glass.app.escape(now);
             }
             _ => return,

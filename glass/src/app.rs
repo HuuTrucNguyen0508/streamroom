@@ -1136,6 +1136,42 @@ mod tests {
     }
 
     #[test]
+    fn erase_sequenced_before_desktop_down_keeps_the_drag() {
+        for erase in [Inbound::Wipe { generation: 1 }, mark_by(1, ME, Mark::Clear)] {
+            let mut app = ready();
+            pen_on(&mut app);
+            app.handle(msg(1, mark_by(1, ME, Mark::Down { g: 100, x: 0.1, y: 0.1 })), 10.0);
+            app.pointer(Pointer::Press { x: 200.0, y: 100.0 }, None, SIZE, 20.0);
+            sent(&mut app);
+            app.handle(msg(1, erase), 30.0);
+            assert!(app.provisional().is_some(), "an earlier erase removed the new desktop preview");
+            assert!(sent(&mut app).is_empty());
+            app.handle(echo(1, 101, 0.2, 0.2), 35.0);
+            app.pointer(Pointer::Motion { x: 400.0, y: 200.0 }, None, SIZE, 50.0);
+            assert_eq!(sent(&mut app), [r#"{"g":1,"gen":1,"m":{"t":"line","x":0.4,"y":0.4},"t":"ink"}"#]);
+        }
+    }
+
+    #[test]
+    fn fast_desktop_strokes_remain_visible_until_their_own_echoes() {
+        let mut app = ready();
+        pen_on(&mut app);
+        drag(&mut app, &[(200.0, 100.0), (400.0, 200.0)], 20.0, 12.0);
+        app.pointer(Pointer::Press { x: 600.0, y: 300.0 }, None, SIZE, 50.0);
+        let previews: Vec<_> = app.provisional().into_iter().map(|(points, _)| points).collect();
+        assert_eq!(previews, [vec![0.2, 0.2, 0.4, 0.4], vec![0.6, 0.6]]);
+
+        app.handle(echo(1, 101, 0.2, 0.2), 60.0);
+        assert!(app.visible(60.0).iter().all(|author| author.strokes.is_empty()));
+        app.handle(msg(1, mark_by(1, ME, Mark::Line { g: 101, x: 0.4, y: 0.4 })), 61.0);
+        app.handle(msg(1, mark_by(1, ME, Mark::Up { g: 101 })), 62.0);
+        app.handle(msg(1, Inbound::InkEnd { generation: 1, g: 1 }), 63.0);
+        let previews: Vec<_> = app.provisional().into_iter().map(|(points, _)| points).collect();
+        assert_eq!(previews, [vec![0.6, 0.6]]);
+        assert_eq!(app.visible(63.0)[0].strokes[0].points, [0.2, 0.2, 0.4, 0.4]);
+    }
+
+    #[test]
     fn erasing_cancels_the_stroke_glass_is_painting_and_the_rest_of_the_drag_does_nothing() {
         let wipe = |app: &mut App| {
             app.handle(msg(1, Inbound::Wipe { generation: 1 }), 0.0);
@@ -1144,7 +1180,6 @@ mod tests {
             app.handle(msg(1, mark_by(1, ME, Mark::Clear)), 0.0);
         };
         let undo_it = |app: &mut App| {
-            app.handle(echo(1, 7, 0.1, 0.2), 0.0);
             app.handle(msg(1, mark_by(1, ME, Mark::Undo)), 0.0);
         };
         for erase in [wipe as fn(&mut App), clear_mine, undo_it] {
@@ -1152,6 +1187,7 @@ mod tests {
             pen_on(&mut app);
             let bar = bar(&app);
             app.pointer(Pointer::Press { x: 100.0, y: 100.0 }, bar.as_ref(), SIZE, 0.0);
+            app.handle(echo(1, 7, 0.1, 0.2), 0.0);
             sent(&mut app);
             erase(&mut app);
             assert_eq!(app.provisional(), None);
