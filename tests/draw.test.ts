@@ -1089,6 +1089,28 @@ describe("Draw: our stroke on a friend's share", () => {
     expect(r.get(host).events.map((e) => (e.k === "ink" ? `ink:${e.m.t}` : e.k))).toEqual(["ink:line", "ink:up", "forget"]);
     expect(r.get(host).draw.scene(host, r.now()).pointers).toEqual([]);
   });
+
+  it("clears own share before broadcasting end so a failing peer does not emit ink(up) after end", () => {
+    const r = room([host, alice, bob]);
+    const [hostToAlice] = r.connect(host, alice);
+    const [hostToBob] = r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+
+    const pen = r.get(alice).draw.penDown(host, 0.2, 0.2);
+    if (!pen.ok) throw new Error("pen");
+    r.flush();
+
+    r.get(host).events.length = 0;
+    hostToBob.sent.length = 0;
+    hostToAlice.failWhen = (m) => m.t === "end";
+    r.get(host).stream = null;
+    r.signal();
+
+    expect(hostToBob.sent.map((d) => JSON.parse(d).t)).toEqual(["end"]);
+    expect(r.get(host).events.filter((e) => e.k === "ink")).toEqual([]);
+  });
 });
 
 describe("Draw: pointers and pings", () => {

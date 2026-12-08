@@ -499,12 +499,13 @@ export class Draw {
       const old = this.own;
       // Drop obsolete queued frames for the previous share before sending end/begin.
       for (const out of this.outs.values()) this.clearQueue(out);
+      this.own = null;
+      this.rates.clear();
       if (old) {
-        if (old.me === self) this.broadcast({ t: "end", v: old.v });
         this.dropSlot(old.me);
+        if (old.me === self) this.broadcast({ t: "end", v: old.v });
       }
       this.own = own;
-      this.rates.clear();
       if (own) {
         this.slots.set(own.me, { v: own.v, board: new InkBoard() });
         this.broadcast({ t: "begin", v: own.v });
