@@ -38,6 +38,7 @@ const bob = "bobmember01" as MemberId;
 describe("parseDraw", () => {
   it("round-trips every message", () => {
     for (const msg of [
+      { t: "hi", v: 2 },
       { t: "move", s: host, x: 0.25, y: 0.75 },
       { t: "leave", s: host },
       { t: "ping", s: host, x: 0.4, y: 0.6 },
@@ -70,6 +71,8 @@ describe("parseDraw", () => {
     expect(parseDraw(JSON.stringify(null))).toBeNull();
     expect(parseDraw(JSON.stringify({ t: "move", s: "not a member!", x: 0, y: 0 }))).toBeNull();
     expect(parseDraw(JSON.stringify({ t: "ping", s: host }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "hi", v: 1 }))).toBeNull();
+    expect(parseDraw(JSON.stringify({ t: "hi", v: 2.5 }))).toBeNull();
     // Strokes before ink stayed had no stream or gesture.
     expect(parseDraw(JSON.stringify({ t: "down", s: host, x: 0, y: 0 }))).toBeNull();
     expect(parseDraw(JSON.stringify({ t: "down", s: host, v: "s", g: 0, x: 0, y: 0 }))).toBeNull();
@@ -404,7 +407,7 @@ describe("Draw: the owner sequences its share's ink", () => {
     r.flush();
     expect(r.get(alice).events.filter((e) => e.k === "rejected")).toEqual([{ k: "rejected", share: host }]);
     expect(r.get(bob).events.length).toBe(bobHeard);
-    expect(r.get(bob).ends.get(host)!.sent).toHaveLength(0);
+    expect(r.get(bob).ends.get(host)!.sent.map((d) => JSON.parse(d).t)).toEqual(["hi"]);
     // Her refused stroke shows nowhere, her own screen included.
     expect(r.strokes(alice, host)).toHaveLength(MAX_AUTHOR_STROKES);
     // Undo makes room.
@@ -528,7 +531,7 @@ describe("Draw: the owner sequences its share's ink", () => {
     r.get(bob).ends.set(host, toHost);
     r.get(host).draw.channel(bob, toBob);
     r.get(bob).draw.channel(host, toHost);
-    expect(toBob.sent).toEqual([]);
+    expect(toBob.sent.map((d) => JSON.parse(d).t)).toEqual(["hi"]);
 
     // Switching to screen-2 drops obsolete screen-1 snapshot frames instead of draining them first.
     r.get(host).stream = "screen-2";
@@ -618,7 +621,7 @@ describe("Draw: snapshots", () => {
     toBob.onopen?.(new Event("open"));
     toBob.peer.onopen?.(new Event("open"));
     r.flush();
-    expect(toBob.sent.map((d) => JSON.parse(d).t)).toEqual(["begin", "ink", "ink"]);
+    expect(toBob.sent.map((d) => JSON.parse(d).t)).toEqual(["hi", "begin", "ink", "ink"]);
     expect(r.strokes(bob, host)).toEqual([`${host}:0.4,0.4`]);
   });
 
@@ -652,9 +655,9 @@ describe("Draw: snapshots", () => {
       r.get(bob).draw.channel(host, b);
       return [a, b];
     })();
-    expect(toBob2.sent).toEqual([]);
+    expect(toBob2.sent.map((d) => JSON.parse(d).t)).toEqual(["hi"]);
     draw(r.get(host).draw, host, [[0.9, 0.9]]);
-    expect(toBob2.sent).toEqual([]);
+    expect(toBob2.sent.map((d) => JSON.parse(d).t)).toEqual(["hi"]);
     toBob2.bufferedAmount = 0;
     r.timers.shift()!();
     r.flush();
@@ -730,6 +733,106 @@ describe("Draw: snapshots", () => {
     expect(r.strokes(alice, host)).toEqual(r.strokes(host, host));
     expect(r.get(alice).draw.ready(host)).toBe(true);
     expect(r.get(alice).draw.status(host).mine).toBe(true);
+  });
+
+  it("streams a maximum legal board snapshot to a slow viewer separately from live tail bytes without closing the channel", () => {
+    const r = room([host, bob]);
+    const hostDraw = r.get(host).draw;
+    const streamId = "965626e3-48aa-4ca7-9a65-2b44d29ec760";
+    r.get(host).stream = streamId;
+    r.signal();
+
+    // Populate 8,400 legal retained dots across 42 historical authors (~1.6 MB serialized snapshot).
+    for (let a = 0; a < 42; a++) {
+      const author = `history${String(a).padStart(4, "0")}` as MemberId;
+      const [toAuthor] = pair();
+      hostDraw.channel(author, toAuthor);
+      for (let g = 1; g <= 200; g++) {
+        r.tick(65);
+        toAuthor.onmessage?.({ data: encodeDraw({ t: "down", s: host, v: streamId, g, x: 0.1537, y: 0.2746 }) } as MessageEvent);
+        toAuthor.onmessage?.({ data: encodeDraw({ t: "up", s: host, v: streamId, g }) } as MessageEvent);
+      }
+      hostDraw.linkClosed(author);
+    }
+    expect(hostDraw.ownInk()!.strokes).toHaveLength(8400);
+
+    // Slow viewer whose channel fills up at SNAPSHOT_BUFFER on every burst.
+    const [toBob, toHost] = pair();
+    const origSend = toBob.send.bind(toBob);
+    toBob.send = (data: string) => {
+      origSend(data);
+      toBob.bufferedAmount += data.length;
+    };
+    r.get(host).ends.set(bob, toBob);
+    r.get(bob).ends.set(host, toHost);
+    hostDraw.channel(bob, toBob);
+    r.get(bob).draw.channel(host, toHost);
+    r.signal();
+    expect(toBob.bufferedAmount).toBeGreaterThanOrEqual(SNAPSHOT_BUFFER);
+
+    // Live drawing continues while the large snapshot is paused behind SNAPSHOT_BUFFER.
+    for (let i = 0; i < 5; i++) {
+      r.tick(100);
+      const pen = hostDraw.penDown(host, 0.2 + i * 0.1, 0.4);
+      if (!pen.ok) throw new Error("pen");
+      hostDraw.penLine(pen.gesture, 0.25 + i * 0.1, 0.45);
+      hostDraw.penUp(pen.gesture);
+    }
+    expect(toBob.closed).toBe(false);
+    expect(hostDraw.has(bob)).toBe(true);
+
+    // Drain the slow transport in chunks until the snapshot and live tail finish.
+    let rounds = 0;
+    while (r.timers.length > 0 && rounds++ < 50) {
+      toBob.bufferedAmount = 0;
+      const fn = r.timers.shift()!;
+      fn();
+      r.flush();
+    }
+    expect(toBob.closed).toBe(false);
+    expect(r.get(host).reopened).toEqual([]);
+    expect(r.get(bob).draw.scene(host, r.now()).strokes).toHaveLength(8405);
+    expect(r.strokes(bob, host).slice(-5)).toEqual(r.strokes(host, host).slice(-5));
+
+    // Also verify a full 50,000-point board (10 authors x 200 strokes x 25 points) with live ops.
+    const r50 = room([host, bob]);
+    const h50 = r50.get(host).draw;
+    r50.get(host).stream = streamId;
+    r50.signal();
+    for (let a = 0; a < 10; a++) {
+      const author = `fullart${String(a).padStart(4, "0")}` as MemberId;
+      const [toAuthor] = pair();
+      h50.channel(author, toAuthor);
+      for (let s = 1; s <= 200; s++) {
+        r50.tick(1000);
+        toAuthor.onmessage?.({ data: encodeDraw({ t: "down", s: host, v: streamId, g: s, x: 0.1234, y: 0.5678 }) } as MessageEvent);
+        for (let p = 1; p < 25; p++) {
+          toAuthor.onmessage?.({ data: encodeDraw({ t: "line", s: host, v: streamId, g: s, x: 0.1234 + p * 0.01, y: 0.5678 }) } as MessageEvent);
+        }
+        toAuthor.onmessage?.({ data: encodeDraw({ t: "up", s: host, v: streamId, g: s }) } as MessageEvent);
+      }
+      h50.linkClosed(author);
+    }
+    expect(h50.ownInk()!.strokes.reduce((n, s) => n + s.points.length / 2, 0)).toBe(MAX_BOARD_POINTS);
+
+    const [toBob50, toHost50] = pair();
+    toBob50.bufferedAmount = SNAPSHOT_BUFFER;
+    r50.get(host).ends.set(bob, toBob50);
+    r50.get(bob).ends.set(host, toHost50);
+    h50.channel(bob, toBob50);
+    r50.get(bob).draw.channel(host, toHost50);
+    r50.signal();
+    // A live wipe queued behind the 50k snapshot must not trip OUT_QUEUE_LIMIT.
+    h50.wipe();
+    expect(toBob50.closed).toBe(false);
+    expect(h50.has(bob)).toBe(true);
+    toBob50.bufferedAmount = 0;
+    while (r50.timers.length > 0) {
+      r50.timers.shift()!();
+      r50.flush();
+    }
+    expect(toBob50.closed).toBe(false);
+    expect(r50.strokes(bob, host)).toEqual([]);
   });
 });
 
@@ -1051,6 +1154,66 @@ describe("Draw: our stroke on a friend's share", () => {
     r.flush();
     expect(r.strokes(alice, host)).toEqual(r.strokes(host, host));
   });
+
+  it("publishes an accepted down or line in board order before handling author channel send failure", () => {
+    const r = room([host, alice, bob]);
+    const [hostToAlice] = r.connect(host, alice);
+    const [hostToBob] = r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+
+    // Inject send failure on Alice's channel when Host echoes Alice's down back to Alice.
+    r.get(host).events.length = 0;
+    hostToBob.sent.length = 0;
+    hostToAlice.failWhen = (m) => m.t === "ink" && m.m.t === "down";
+    const pen = r.get(alice).draw.penDown(host, 0.4, 0.6);
+    if (!pen.ok) throw new Error("pen");
+    r.flush();
+
+    expect(r.get(host).draw.ownInk()!.strokes[0]!.open).toBe(false);
+    expect(hostToBob.sent.map((d) => JSON.parse(d)).filter((m) => m.t === "ink").map((m) => m.m.t)).toEqual(["down", "up"]);
+    expect(r.get(host).events.map((e) => (e.k === "ink" ? `ink:${e.m.t}` : e.k))).toEqual(["ink:down", "ink:up", "forget"]);
+    expect(r.get(host).draw.scene(host, r.now()).pointers).toEqual([]);
+
+    // Same ordering check when a line echo fails on the author's channel.
+    const [hostToAlice2] = r.connect(host, alice);
+    r.flush();
+    const pen2 = r.get(alice).draw.penDown(host, 0.1, 0.1);
+    if (!pen2.ok) throw new Error("pen2");
+    r.flush();
+    r.get(host).events.length = 0;
+    hostToBob.sent.length = 0;
+    hostToAlice2.failWhen = (m) => m.t === "ink" && m.m.t === "line";
+    r.get(alice).draw.penLine(pen2.gesture, 0.5, 0.5);
+    r.flush();
+
+    expect(hostToBob.sent.map((d) => JSON.parse(d)).filter((m) => m.t === "ink").map((m) => m.m.t)).toEqual(["line", "up"]);
+    expect(r.get(host).events.map((e) => (e.k === "ink" ? `ink:${e.m.t}` : e.k))).toEqual(["ink:line", "ink:up", "forget"]);
+    expect(r.get(host).draw.scene(host, r.now()).pointers).toEqual([]);
+  });
+
+  it("clears own share before broadcasting end so a failing peer does not emit ink(up) after end", () => {
+    const r = room([host, alice, bob]);
+    const [hostToAlice] = r.connect(host, alice);
+    const [hostToBob] = r.connect(host, bob);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    r.flush();
+
+    const pen = r.get(alice).draw.penDown(host, 0.2, 0.2);
+    if (!pen.ok) throw new Error("pen");
+    r.flush();
+
+    r.get(host).events.length = 0;
+    hostToBob.sent.length = 0;
+    hostToAlice.failWhen = (m) => m.t === "end";
+    r.get(host).stream = null;
+    r.signal();
+
+    expect(hostToBob.sent.map((d) => JSON.parse(d).t)).toEqual(["end"]);
+    expect(r.get(host).events.filter((e) => e.k === "ink")).toEqual([]);
+  });
 });
 
 describe("Draw: pointers and pings", () => {
@@ -1100,6 +1263,8 @@ describe("Draw: pointers and pings", () => {
 
   it("drops pointer moves on a backed-up channel, and skips channels that aren't open", () => {
     const { draw, toHost, toBob } = setup();
+    toHost.sent.length = 0;
+    toBob.sent.length = 0;
     toHost.bufferedAmount = 1 << 20;
     toBob.readyState = "connecting";
     draw.send({ t: "move", s: host, x: 0.1, y: 0.1 });
@@ -1122,6 +1287,7 @@ describe("Draw: pointers and pings", () => {
 
   it("sends at most one of our own pings per PING_EVERY_MS, across every screen", () => {
     const { draw, toBob, tick } = setup();
+    toBob.sent.length = 0;
     draw.send({ t: "ping", s: host, x: 0.1, y: 0.1 });
     draw.send({ t: "ping", s: bob, x: 0.2, y: 0.2 });
     tick(PING_EVERY_MS - 1);
@@ -1204,15 +1370,18 @@ describe("Draw: pointers and pings", () => {
   });
 
   it("detects an old-version peer from legacy stroke frames and clears once they leave or speak v2", () => {
-    const r = room([host, alice, bob]);
+    const r = room([host, alice]);
     r.connect(host, alice);
-    r.connect(host, bob);
+    // Bob is an old main tab: opens a channel without sending v2 `hi`.
+    const [hToB, bToH] = pair();
+    r.get(host).ends.set(bob, hToB);
+    r.get(host).draw.channel(bob, hToB);
     r.get(host).stream = "screen-1";
     r.signal();
     r.flush();
     expect(r.get(host).draw.incompatible(host)).toEqual([]);
     // Bob (old main tab) sends a pre-v2 stroke (no v/g) on host's share.
-    r.get(bob).ends.get(host)!.send(JSON.stringify({ t: "down", s: host, x: 0.2, y: 0.3 }));
+    bToH.send(JSON.stringify({ t: "down", s: host, x: 0.2, y: 0.3 }));
     r.flush();
     expect(r.get(host).draw.incompatible(host)).toEqual([bob]);
     // Once Bob leaves (or reloads and reconnects on v2), the incompatibility clears.
@@ -1237,6 +1406,70 @@ describe("Draw: pointers and pings", () => {
     hToA.send(encodeDraw({ t: "begin", v: "screen-1" }));
     r.flush();
     expect(r.get(alice).draw.incompatible(host)).toEqual([]);
+  });
+
+  it("advertises v2 capability on open: catches passive old viewers, avoids mislabeling delayed current sharers, and ignores crafted legacy frames from v2 peers", () => {
+    // 1. Passive old viewer (never sends hi or draws, may send pings) is caught after COMPAT_WAIT_MS.
+    const r1 = room([host, bob]);
+    const [hToB, bToH] = pair();
+    r1.get(host).ends.set(bob, hToB);
+    r1.get(host).stream = "screen-1";
+    r1.signalAt(host);
+    r1.get(host).draw.channel(bob, hToB);
+    expect(hToB.sent.map((d) => JSON.parse(d))).toContainEqual({ t: "hi", v: 2 });
+    // Passive old viewer pings but never sends hi or legacy stroke frames.
+    bToH.send(encodeDraw({ t: "ping", s: host, x: 0.4, y: 0.4 }));
+    r1.flush();
+    expect(r1.get(host).draw.incompatible(host)).toEqual([]);
+    expect(r1.timers.length).toBeGreaterThan(0);
+    while (r1.timers.length > 0) r1.timers.shift()!();
+    expect(r1.get(host).draw.incompatible(host)).toEqual([bob]);
+
+    // 2. Current v2 sharer sends hi on open, so a delayed begin past COMPAT_WAIT_MS never flags them legacy.
+    const r2 = room([host, alice]);
+    const [hToA, aToH] = pair();
+    r2.get(alice).ends.set(host, aToH);
+    r2.get(alice).draw.channel(host, aToH);
+    r2.get(host).stream = "screen-1";
+    r2.signalAt(alice);
+    hToA.send(JSON.stringify({ t: "hi", v: 2 }));
+    r2.flush();
+    while (r2.timers.length > 0) r2.timers.shift()!();
+    expect(r2.get(alice).draw.incompatible(host)).toEqual([]);
+    expect(r2.get(alice).draw.ready(host)).toBe(false);
+    hToA.send(encodeDraw({ t: "begin", v: "screen-1" }));
+    r2.flush();
+    expect(r2.get(alice).draw.ready(host)).toBe(true);
+    expect(r2.get(alice).draw.incompatible(host)).toEqual([]);
+
+    // 3. A verified v2 peer cannot be flagged legacy by a crafted legacy frame.
+    const r3 = room([host, bob]);
+    r3.connect(host, bob);
+    r3.get(host).stream = "screen-1";
+    r3.signal();
+    r3.flush();
+    expect(r3.get(host).draw.incompatible(host)).toEqual([]);
+    r3.get(bob).ends.get(host)!.send(JSON.stringify({ t: "clear", s: host }));
+    r3.get(bob).ends.get(host)!.send(JSON.stringify({ t: "down", s: host, x: 0.2, y: 0.3 }));
+    r3.flush();
+    expect(r3.get(host).draw.incompatible(host)).toEqual([]);
+  });
+
+  it("ignores leave when the author has no pointer without allocating or notifying listeners", () => {
+    const { draw, toBob, receive, changes } = setup();
+    const heard: DrawEvent[] = [];
+    draw.onEvent((e) => heard.push(e));
+    receive(toBob, { t: "leave", s: host });
+    expect(heard).toEqual([]);
+    expect(changes()).toBe(0);
+    expect((draw as unknown as { marks: Map<unknown, unknown> }).marks.size).toBe(0);
+    // Once a pointer exists, leave clears it once and subsequent leaves are ignored.
+    receive(toBob, { t: "move", s: host, x: 0.2, y: 0.3 });
+    receive(toBob, { t: "leave", s: host });
+    receive(toBob, { t: "leave", s: host });
+    expect(heard.map((e) => (e.k === "mark" ? e.msg.t : e.k))).toEqual(["move", "leave"]);
+    expect(changes()).toBe(2);
+    expect((draw as unknown as { marks: Map<unknown, unknown> }).marks.size).toBe(0);
   });
 });
 

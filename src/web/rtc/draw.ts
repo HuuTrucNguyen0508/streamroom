@@ -7,9 +7,13 @@
 // Coordinates are fractions (0–1) of the shared picture, so screens and windows of any size line up.
 
 import { isMemberId, type MemberId } from "../../shared/protocol.ts";
-import { InkBoard, MAX_AUTHOR_POINTS, MAX_BOARD_POINTS, MAX_STROKE_POINTS, type InkOp, type InkStroke, isGesture, parseInkOp, round4, snapshotOps, wireOp } from "./ink.ts";
+import { InkBoard, MAX_AUTHOR_POINTS, MAX_BOARD_POINTS, MAX_STROKE_POINTS, SNAPSHOT_POINTS, type InkOp, type InkStroke, isGesture, parseInkOp, round4, wireOp } from "./ink.ts";
 
 export const DRAW_LABEL = "draw";
+export const DRAW_VERSION = 2;
+
+/** Advertises draw protocol capability on channel open; pre-v2 (`main`) tabs ignore unknown frames. */
+export type HelloMessage = { t: "hi"; v: number };
 
 /** Peer to peer, faded by every viewer. `s` is the member whose share the mark is on. */
 export type PointerMessage =
@@ -33,7 +37,7 @@ export type OwnerMessage =
   | { t: "reject"; v: string; g: number }
   | { t: "end"; v: string };
 
-export type DrawMessage = PointerMessage | SubmitMessage | OwnerMessage;
+export type DrawMessage = HelloMessage | PointerMessage | SubmitMessage | OwnerMessage;
 
 /** A pointer that hasn't moved for this long disappears. */
 export const POINTER_IDLE_MS = 5000;
@@ -63,7 +67,7 @@ export const SNAPSHOT_BUFFER = 256 * 1024;
 /** Queued owner frames past this size reset the peer's channel so it catches up with a fresh snapshot. */
 export const OUT_QUEUE_LIMIT = 1024 * 1024;
 const SNAPSHOT_RETRY_MS = 50;
-/** How long an open draw channel for an advertised share may go without `begin` before we assume an older tab. */
+/** How long an open draw channel may go without `hi` (or any v2 frame) before we assume an older tab. */
 export const COMPAT_WAIT_MS = 3000;
 /** Rooms hold at most 10 members; pointers for more shares or authors than this are bounded. */
 const MAX_SHARES = 16;
@@ -92,6 +96,8 @@ export function parseDraw(data: unknown): DrawMessage | null {
   const points = m.t === "ink" && typeof m.m === "object" && m.m !== null && (m.m as { t?: unknown }).t === "pts";
   if (!points && data.length > MAX_FRAME) return null;
   switch (m.t) {
+    case "hi":
+      return typeof m.v === "number" && Number.isSafeInteger(m.v) && m.v >= DRAW_VERSION ? { t: "hi", v: m.v } : null;
     case "begin":
     case "end":
       return isStream(m.v) ? { t: m.t, v: m.v } : null;
@@ -207,21 +213,78 @@ export interface DrawDeps {
   clearTimeout?(id: unknown): void;
 }
 
+interface FrozenStroke {
+  readonly a: MemberId;
+  readonly g: number;
+  readonly points: readonly number[];
+  readonly open: boolean;
+}
+
+/** Streams a frozen board picture (`begin`, then `pts` / `up` per stroke) without materializing every frame upfront. */
+interface SnapshotCursor {
+  readonly v: string;
+  readonly limit: number;
+  began: boolean;
+  readonly strokes: readonly FrozenStroke[];
+  strokeIdx: number;
+  pointIdx: number;
+  needUp: boolean;
+}
+
+function nextSnapshotFrame(snap: SnapshotCursor): { data: string; done: boolean } {
+  if (!snap.began) {
+    snap.began = true;
+    return { data: encodeDraw({ t: "begin", v: snap.v }), done: snap.strokes.length === 0 };
+  }
+  const s = snap.strokes[snap.strokeIdx]!;
+  if (snap.needUp) {
+    snap.needUp = false;
+    snap.strokeIdx++;
+    snap.pointIdx = 0;
+    return {
+      data: encodeDraw({ t: "ink", v: snap.v, a: s.a, m: { t: "up", g: s.g } }),
+      done: snap.strokeIdx >= snap.strokes.length,
+    };
+  }
+  const first = snap.pointIdx === 0;
+  let n = Math.min(SNAPSHOT_POINTS, (s.points.length - snap.pointIdx) / 2);
+  let data: string;
+  for (;;) {
+    const p = s.points.slice(snap.pointIdx, snap.pointIdx + n * 2);
+    const m: InkOp = first ? { t: "pts", g: s.g, n: 1, p } : { t: "pts", g: s.g, p };
+    data = encodeDraw({ t: "ink", v: snap.v, a: s.a, m });
+    if (n <= 1 || data.length <= snap.limit) break;
+    n = Math.ceil(n / 2);
+  }
+  snap.pointIdx += n * 2;
+  if (snap.pointIdx >= s.points.length) {
+    if (!s.open) {
+      snap.needUp = true;
+    } else {
+      snap.strokeIdx++;
+      snap.pointIdx = 0;
+    }
+  }
+  return { data, done: !snap.needUp && snap.strokeIdx >= snap.strokes.length };
+}
+
 interface Out {
   dc: Channel;
-  /** Owner messages for our share waiting behind a snapshot or full buffer, in order. */
+  /** Active frozen snapshot streaming ahead of the live tail, or null once done. */
+  snapshot: SnapshotCursor | null;
+  /** Live owner messages for our share waiting behind a snapshot or full buffer, in order. */
   queue: string[];
   bytes: number;
   timer: unknown;
-  /** True once any persistent-ink (v2) message arrived on this channel. */
+  /** True once we have sent our v2 `hi` hello on this channel. */
+  hiSent: boolean;
+  /** True once `hi` or any persistent-ink (v2) message arrived on this channel. */
   v2: boolean;
-  /** True if a pre-v2 stroke/clear frame arrived on this channel. */
+  /** True if a pre-v2 stroke/clear frame arrived before this peer was verified as v2. */
   legacy: boolean;
-  /** Shares targeted by pre-v2 frames from this peer. */
-  legacyShares: Set<MemberId>;
-  /** True if this peer advertised a share while open and never sent `begin`. */
-  noBegin: boolean;
-  beginTimer: unknown;
+  /** True if this channel stayed open past COMPAT_WAIT_MS without any v2 hello or frame. */
+  noHi: boolean;
+  compatTimer: unknown;
 }
 
 interface Rate {
@@ -291,7 +354,7 @@ export class Draw {
       this.lost(member, false);
       old.close();
     }
-    const out: Out = { dc, queue: [], bytes: 0, timer: null, v2: false, legacy: false, legacyShares: new Set(), noBegin: false, beginTimer: null };
+    const out: Out = { dc, snapshot: null, queue: [], bytes: 0, timer: null, hiSent: false, v2: false, legacy: false, noHi: false, compatTimer: null };
     this.outs.set(member, out);
     dc.onmessage = (ev) => {
       if (this.outs.get(member) === out) this.receive(member, ev.data);
@@ -300,15 +363,25 @@ export class Draw {
       if (this.outs.get(member) === out) this.lost(member, true);
     };
     dc.onopen = () => {
-      if (this.outs.get(member) === out) {
-        this.snapshotTo(member);
-        this.checkCompat(member);
-      }
+      if (this.outs.get(member) === out) this.onOpen(member, out);
     };
-    if (dc.readyState === "open") {
-      this.snapshotTo(member);
-      this.checkCompat(member);
+    if (dc.readyState === "open") this.onOpen(member, out);
+  }
+
+  private onOpen(member: MemberId, out: Out): void {
+    if (out.dc.readyState !== "open") return;
+    if (!out.hiSent && this.selfId !== null) {
+      out.hiSent = true;
+      try {
+        out.dc.send(encodeDraw({ t: "hi", v: DRAW_VERSION }));
+      } catch {
+        return this.fail(member, out);
+      }
     }
+    if (this.outs.get(member) !== out) return;
+    this.snapshotTo(member);
+    if (this.outs.get(member) !== out) return;
+    this.checkCompat(member);
   }
 
   has(member: MemberId): boolean {
@@ -327,8 +400,7 @@ export class Draw {
     out.dc.onclose = null;
     out.dc.onopen = null;
     this.clearQueue(out);
-    if (out.beginTimer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.beginTimer as number);
-    out.beginTimer = null;
+    this.clearCompatTimer(out);
     this.outs.delete(member);
     this.lastPing.delete(member);
     // Keep this.rates for the current share so channel replacement cannot refresh an author's rate window.
@@ -343,10 +415,10 @@ export class Draw {
     if (reopen) this.deps.reopen?.(member);
   }
 
-  /** A snapshot frame couldn't go out: start this channel over. */
-  private fail(member: MemberId): void {
+  /** A snapshot or live owner frame couldn't go out: start this channel over. */
+  private fail(member: MemberId, expected?: Out): void {
     const out = this.outs.get(member);
-    if (!out) return;
+    if (!out || (expected && out !== expected)) return;
     this.lost(member, true);
     try {
       out.dc.close();
@@ -356,41 +428,40 @@ export class Draw {
   }
 
   private clearCompatTimer(out: Out): void {
-    if (out.beginTimer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.beginTimer as number);
-    out.beginTimer = null;
+    if (out.compatTimer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.compatTimer as number);
+    out.compatTimer = null;
   }
 
-  /** Watches an open channel to an advertising owner: if no `begin` arrives, they're likely on an older tab. */
-  private checkCompat(owner: MemberId): void {
-    const out = this.outs.get(owner);
+  /** Watches an open channel: if no v2 `hi` (or other v2 frame) arrives, the peer is likely on an older tab. */
+  private checkCompat(member: MemberId): void {
+    const out = this.outs.get(member);
     if (!out) return;
-    const adv = this.advertised.get(owner);
-    if (out.dc.readyState !== "open" || !adv || this.slots.get(owner)?.v === adv || out.v2) {
+    if (out.dc.readyState !== "open" || out.v2) {
       this.clearCompatTimer(out);
-      if (out.noBegin) {
-        out.noBegin = false;
+      if (out.noHi) {
+        out.noHi = false;
         this.changed();
       }
       return;
     }
-    if (out.beginTimer !== null || out.noBegin) return;
-    out.beginTimer = (this.deps.setTimeout ?? setTimeout)(() => {
-      out.beginTimer = null;
-      if (this.outs.get(owner) !== out || out.dc.readyState !== "open") return;
-      if (this.advertised.get(owner) !== adv || this.slots.get(owner)?.v === adv || out.v2) return;
-      out.noBegin = true;
+    if (out.compatTimer !== null || out.noHi) return;
+    out.compatTimer = (this.deps.setTimeout ?? setTimeout)(() => {
+      out.compatTimer = null;
+      if (this.outs.get(member) !== out || out.dc.readyState !== "open" || out.v2) return;
+      out.noHi = true;
       this.changed();
     }, COMPAT_WAIT_MS);
   }
 
-  /** Peers on `share` detected as running an incompatible older draw protocol. */
+  /** Peers detected as running an incompatible older draw protocol for `share`. */
   incompatible(share: MemberId): MemberId[] {
+    if (!this.isKnownShare(share)) return [];
     const list: MemberId[] = [];
     const owner = this.outs.get(share);
-    if (owner && (owner.noBegin || owner.legacy)) list.push(share);
+    if (owner && !owner.v2 && (owner.noHi || owner.legacy)) list.push(share);
     for (const [member, out] of this.outs) {
       if (member === share) continue;
-      if (out.legacyShares.has(share)) list.push(member);
+      if (!out.v2 && (out.noHi || out.legacy)) list.push(member);
     }
     return list;
   }
@@ -398,6 +469,7 @@ export class Draw {
   private clearQueue(out: Out): void {
     if (out.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.timer as number);
     out.timer = null;
+    out.snapshot = null;
     out.queue.length = 0;
     out.bytes = 0;
   }
@@ -407,13 +479,16 @@ export class Draw {
     const out = this.outs.get(member);
     if (!own || !out) return;
     const limit = Math.min(MAX_INK_FRAME, this.deps.maxMessageSize?.(member) || MAX_INK_FRAME);
-    const ink = (a: MemberId, m: InkOp) => encodeDraw({ t: "ink", v: own.v, a, m });
-    const frames = [encodeDraw({ t: "begin", v: own.v })];
-    for (const { a, m } of snapshotOps(this.ownStrokes(), (a, m) => ink(a, m).length <= limit)) frames.push(ink(a, m));
+    const strokes: FrozenStroke[] = this.ownStrokes().map((s) => ({
+      a: s.a,
+      g: s.g,
+      // Closed strokes are immutable; slice only open strokes so later lines don't leak into this frozen picture.
+      points: s.open ? s.points.slice() : s.points,
+      open: s.open,
+    }));
     // Anything queued is from an older picture of the board, which this one replaces.
     this.clearQueue(out);
-    out.queue = frames;
-    out.bytes = frames.reduce((n, f) => n + f.length, 0);
+    out.snapshot = { v: own.v, limit, began: false, strokes, strokeIdx: 0, pointIdx: 0, needUp: false };
     this.pump(member);
   }
 
@@ -422,31 +497,38 @@ export class Draw {
     if (!out) return;
     if (out.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.timer as number);
     out.timer = null;
-    while (out.queue.length > 0) {
+    while (out.snapshot !== null || out.queue.length > 0) {
       if (out.dc.readyState !== "open") return;
       if (out.dc.bufferedAmount >= SNAPSHOT_BUFFER) {
         out.timer = (this.deps.setTimeout ?? setTimeout)(() => this.pump(member), SNAPSHOT_RETRY_MS);
         return;
       }
-      const data = out.queue.shift()!;
-      out.bytes -= data.length;
+      let data: string;
+      if (out.snapshot !== null) {
+        const step = nextSnapshotFrame(out.snapshot);
+        data = step.data;
+        if (step.done) out.snapshot = null;
+      } else {
+        data = out.queue.shift()!;
+        out.bytes -= data.length;
+      }
       try {
         out.dc.send(data);
       } catch {
-        return this.fail(member);
+        return this.fail(member, out);
       }
     }
   }
 
   /** Sends an owner message for our share, behind any snapshot going out. Fails the channel on error or overflow. */
-  private sendOwner(member: MemberId, msg: OwnerMessage, deferFail?: MemberId[]): boolean {
+  private sendOwner(member: MemberId, msg: OwnerMessage, deferFail?: [MemberId, Out][]): boolean {
     const out = this.outs.get(member);
     if (!out || out.dc.readyState !== "open") return false;
     const data = encodeDraw(msg);
-    if (out.queue.length > 0 || out.dc.bufferedAmount >= SNAPSHOT_BUFFER) {
+    if (out.snapshot !== null || out.queue.length > 0 || out.dc.bufferedAmount >= SNAPSHOT_BUFFER) {
       if (out.bytes + data.length > OUT_QUEUE_LIMIT) {
-        if (deferFail) deferFail.push(member);
-        else this.fail(member);
+        if (deferFail) deferFail.push([member, out]);
+        else this.fail(member, out);
         return false;
       }
       out.queue.push(data);
@@ -458,8 +540,8 @@ export class Draw {
       out.dc.send(data);
       return true;
     } catch {
-      if (deferFail) deferFail.push(member);
-      else this.fail(member);
+      if (deferFail) deferFail.push([member, out]);
+      else this.fail(member, out);
       return false;
     }
   }
@@ -472,15 +554,17 @@ export class Draw {
       out.dc.send(encodeDraw(msg));
       return true;
     } catch {
-      this.fail(member);
+      this.fail(member, out);
       return false;
     }
   }
 
-  private broadcast(msg: OwnerMessage): void {
-    const failed: MemberId[] = [];
+  private broadcast(msg: OwnerMessage, deferFail?: [MemberId, Out][]): void {
+    const failed = deferFail ?? [];
     for (const member of [...this.outs.keys()]) this.sendOwner(member, msg, failed);
-    for (const member of failed) this.fail(member);
+    if (!deferFail) {
+      for (const [member, out] of failed) this.fail(member, out);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -492,17 +576,32 @@ export class Draw {
    */
   sync(self: MemberId | null, share: string | null, advertised: ReadonlyMap<MemberId, string | null>): void {
     let changed = false;
+    if (self !== null) {
+      for (const [member, out] of [...this.outs.entries()]) {
+        if (!out.hiSent && out.dc.readyState === "open") {
+          out.hiSent = true;
+          try {
+            out.dc.send(encodeDraw({ t: "hi", v: DRAW_VERSION }));
+          } catch {
+            this.fail(member, out);
+            continue;
+          }
+          this.checkCompat(member);
+        }
+      }
+    }
     const own = self && share ? { me: self, v: share } : null;
     if (own?.me !== this.own?.me || own?.v !== this.own?.v) {
       const old = this.own;
       // Drop obsolete queued frames for the previous share before sending end/begin.
       for (const out of this.outs.values()) this.clearQueue(out);
+      this.own = null;
+      this.rates.clear();
       if (old) {
-        if (old.me === self) this.broadcast({ t: "end", v: old.v });
         this.dropSlot(old.me);
+        if (old.me === self) this.broadcast({ t: "end", v: old.v });
       }
       this.own = own;
-      this.rates.clear();
       if (own) {
         this.slots.set(own.me, { v: own.v, board: new InkBoard() });
         this.broadcast({ t: "begin", v: own.v });
@@ -514,13 +613,11 @@ export class Draw {
       // A stop or a new stream retires the stream it replaces, not ink already waiting for the new one.
       if (this.slots.get(member)?.v === v) this.dropSlot(member);
       this.advertised.delete(member);
-      this.checkCompat(member);
       changed = true;
     }
     for (const [member, v] of advertised) {
       if (v === null || this.advertised.get(member) === v) continue;
       this.advertised.set(member, v);
-      this.checkCompat(member);
       changed = true;
     }
     if (changed) this.changed();
@@ -556,16 +653,18 @@ export class Draw {
     const out = this.outs.get(member);
     const msg = parseDraw(data);
     if (!msg) {
-      const legacyShare = out ? isLegacyDraw(data) : null;
-      if (out && legacyShare !== null && this.isKnownShare(legacyShare)) {
-        const before = out.legacy && out.legacyShares.has(legacyShare);
+      const legacyShare = out && !out.v2 ? isLegacyDraw(data) : null;
+      if (out && !out.v2 && legacyShare !== null && this.isKnownShare(legacyShare)) {
+        const before = out.legacy;
         out.legacy = true;
-        if (out.legacyShares.size < MAX_SHARES) out.legacyShares.add(legacyShare);
         if (!before) this.changed();
       }
       return;
     }
     switch (msg.t) {
+      case "hi":
+        if (out) this.markV2(out);
+        return;
       case "move":
       case "leave":
       case "ping":
@@ -592,11 +691,10 @@ export class Draw {
   }
 
   private markV2(out: Out): void {
-    const wasIncompat = out.legacy || out.noBegin || out.legacyShares.size > 0;
+    const wasIncompat = out.legacy || out.noHi;
     out.v2 = true;
     out.legacy = false;
-    out.noBegin = false;
-    out.legacyShares.clear();
+    out.noHi = false;
     this.clearCompatTimer(out);
     if (wasIncompat) this.changed();
   }
@@ -658,8 +756,10 @@ export class Draw {
     }
     const result = slot.board.apply(author, op);
     if (result !== "applied") return result;
-    this.broadcast({ t: "ink", v: own.v, a: author, m: op });
+    const failed: [MemberId, Out][] = [];
+    this.broadcast({ t: "ink", v: own.v, a: author, m: op }, failed);
     this.inked(own.me, author, op, glassG);
+    for (const [member, out] of failed) this.fail(member, out);
     return result;
   }
 
@@ -780,10 +880,22 @@ export class Draw {
 
   private mark(author: MemberId, msg: PointerMessage): void {
     const now = this.now();
+    if (msg.t === "leave") {
+      const byAuthor = this.marks.get(msg.s);
+      const marks = byAuthor?.get(author);
+      if (!marks || !marks.pointer) return;
+      marks.pointer = null;
+      if (marks.pings.length === 0) {
+        byAuthor!.delete(author);
+        if (byAuthor!.size === 0) this.marks.delete(msg.s);
+      }
+      this.event({ k: "mark", author, msg });
+      this.changed();
+      return;
+    }
     const marks = this.marksFor(msg.s, author, now);
     if (!marks) return;
     if (msg.t === "move") marks.pointer = { x: msg.x, y: msg.y, at: now };
-    else if (msg.t === "leave") marks.pointer = null;
     else {
       marks.pings.push({ x: msg.x, y: msg.y, at: now });
       if (marks.pings.length > MAX_PINGS) marks.pings.shift();

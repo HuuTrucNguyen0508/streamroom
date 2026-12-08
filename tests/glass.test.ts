@@ -219,6 +219,7 @@ describe("Glass", () => {
     toBob.receive({ t: "move", s: me, x: 0.2, y: 0.2 });
     toBob.receive({ t: "ping", s: me, x: 0.5, y: 0.5 });
     toBob.receive({ t: "undo", s: me, v: STREAM });
+    draw.send({ t: "move", s: me, x: 0.3, y: 0.3 });
     draw.send({ t: "leave", s: me });
     draw.wipe();
     bobDraws(2, [[0.1, 0.1]]);
@@ -230,6 +231,7 @@ describe("Glass", () => {
       // A real ping now, which the app rings itself.
       mark(gen, bob, "Bob", { t: "ping", x: 0.5, y: 0.5 }),
       mark(gen, bob, "Bob", { t: "undo" }),
+      mark(gen, me, "Me", { t: "move", x: 0.3, y: 0.3 }),
       mark(gen, me, "Me", { t: "leave" }),
       mark(gen, bob, "Bob", { t: "down", g: 2, x: 0.1, y: 0.1 }),
       mark(gen, bob, "Bob", { t: "up", g: 2 }),
@@ -255,8 +257,8 @@ describe("Glass", () => {
       { t: "inkEnd", gen, g: 7 },
     ]);
     // Friends get it from us like any of our strokes.
-    expect(toBob.sent.map((d) => JSON.parse(d).m?.t)).toEqual([undefined, "down", "line", "up"]);
-    expect(JSON.parse(toBob.sent[1]!)).toEqual({ t: "ink", v: STREAM, a: me, m: { t: "down", g, x: 0.1, y: 0.2 } });
+    expect(toBob.sent.map((d) => JSON.parse(d).m?.t)).toEqual([undefined, undefined, "down", "line", "up"]);
+    expect(JSON.parse(toBob.sent[2]!)).toEqual({ t: "ink", v: STREAM, a: me, m: { t: "down", g, x: 0.1, y: 0.2 } });
     // Stale generations and junk do nothing.
     last().receive({ t: "ink", gen: gen - 1, g: 8, m: { t: "down", x: 0.5, y: 0.5 } });
     send({ g: 0, m: { t: "down", x: 0.5, y: 0.5 } });
@@ -595,5 +597,134 @@ describe("Glass", () => {
     expect(last().sent.at(-1)).toEqual({ t: "pen", gen, on: true });
     glass.setPen(false);
     expect(last().sent.at(-1)).toEqual({ t: "pen", gen, on: false });
+  });
+
+  it("receives down then up then forget in board order when the author's RTC echo fails", () => {
+    const { draw, toBob, last, live } = setup();
+    const gen = live();
+    const toObserver = new Channel();
+    draw.channel(other, toObserver);
+    toObserver.sent.length = 0;
+    toBob.send = () => { throw new DOMException("OperationError"); };
+    toBob.receive({ t: "down", s: me, v: STREAM, g: 1, x: 0.25, y: 0.5 });
+    expect(toObserver.sent.map((d) => JSON.parse(d)).filter((m) => m.t === "ink").map((m) => m.m.t)).toEqual(["down", "up"]);
+    expect(last().sent.map((m) => (m.t === "mark" ? (m.m as { t: string }).t : m.t))).toEqual(["down", "up", "forget"]);
+    expect(last().sent.at(-1)).toEqual({ t: "forget", gen, a: bob });
+    expect(draw.scene(me, 0).pointers).toEqual([]);
+  });
+
+  it("drops leave frames while snapshotting so leave or move+leave spam cannot overflow GLASS_QUEUE_LIMIT", () => {
+    const { glass, draw, toBob, last } = setup();
+    draw.penDown(me, 0.1, 0.1);
+    glass.update(screen(STREAM), me);
+    const socket = last();
+    socket.readyState = 1;
+    socket.bufferedAmount = GLASS_BUFFER;
+    socket.receive({ t: "hello", app: "streamroom-glass", v: GLASS_VERSION });
+    expect(socket.sent.filter((m) => m.t === "share")).toHaveLength(1);
+
+    for (let i = 0; i < 15_000; i++) toBob.receive({ t: "leave", s: me });
+    for (let i = 0; i < 15_000; i++) {
+      toBob.receive({ t: "move", s: me, x: 0.2, y: 0.3 });
+      toBob.receive({ t: "leave", s: me });
+    }
+    expect(socket.sent.filter((m) => m.t === "share")).toHaveLength(1);
+    expect((glass as unknown as { sync: { bytes?: number } }).sync.bytes).toBe(0);
+  });
+
+  it("finalizes the returned gesture and does not store it if the socket disconnects while accepting a Glass down", () => {
+    const { glass, draw, last, live } = setup();
+    const gen = live();
+    const socket = last();
+    const origSend = socket.send.bind(socket);
+    socket.send = (data: string) => {
+      const msg = JSON.parse(data) as { t: string; m?: { t?: string } };
+      if (msg.t === "mark" && msg.m?.t === "down") throw new DOMException("OperationError");
+      origSend(data);
+    };
+    socket.receive({ t: "ink", gen, g: 39, m: { t: "down", x: 0.3, y: 0.4 } });
+    expect(glass.state.k).toBe("missing");
+    expect(socket.closed).toBe(true);
+    expect(draw.ownInk()!.strokes).toHaveLength(1);
+    expect(draw.ownInk()!.strokes[0]!.open).toBe(false);
+    expect((glass as unknown as { stroke: unknown }).stroke).toBeNull();
+  });
+
+  it("resets pen on unplaced status and accepts pen updates while synced across a monitor unplug/replug cycle", () => {
+    const { glass, last, live } = setup();
+    const gen = live();
+    const socket = last();
+    socket.receive({ t: "pen", gen, on: true });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-2", pen: true });
+
+    // Monitor unplug sends status(unplaced), then pen(false) on the same generation.
+    socket.receive({ t: "status", gen, output: null, why: "no-match", outputs: [] });
+    socket.receive({ t: "pen", gen, on: false });
+    expect(glass.state.k).toBe("unplaced");
+
+    // Monitor replug returns with pen off (Glass sends only status(DP-2)).
+    socket.receive({ t: "status", gen, output: "DP-2" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-2", pen: false });
+
+    // A pen(true) arriving while synced before placement is also preserved when status(DP-2) arrives.
+    socket.receive({ t: "status", gen, output: null, why: "no-match", outputs: [] });
+    socket.receive({ t: "pen", gen, on: true });
+    expect(glass.state.k).toBe("unplaced");
+    socket.receive({ t: "status", gen, output: "DP-2" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-2", pen: true });
+  });
+
+  it("retries a 0x0 monitor share until real dimensions arrive without another update, and cleans up on stop", () => {
+    const { glass, sockets, timers, last } = setup();
+    let w = 0;
+    let h = 0;
+    const scr = { id: STREAM, getVideoTracks: () => [{ readyState: "live", getSettings: () => ({ displaySurface: "monitor", width: w, height: h }) }] } as unknown as MediaStream;
+
+    glass.update(scr, me);
+    expect(glass.state).toEqual({ k: "not-monitor", surface: "monitor" });
+    expect(sockets).toHaveLength(0);
+    expect(timers).toHaveLength(1);
+
+    // Still 0x0 on first retry: stays unattached and schedules another check.
+    timers.shift()!.fn();
+    expect(sockets).toHaveLength(0);
+    expect(timers).toHaveLength(1);
+
+    // Real size arrives without an explicit glass.update() call.
+    w = 1920;
+    h = 1080;
+    timers.shift()!.fn();
+    expect(sockets).toHaveLength(1);
+    expect(glass.state).toEqual({ k: "connecting" });
+    last().accept();
+    expect(last().sent[0]).toMatchObject({ t: "share", w: 1920, h: 1080 });
+    last().receive({ t: "status", gen: 1, output: "DP-1" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-1", pen: false });
+
+    // Stopping a 0x0 share cancels retries so a stale timer never reconnects.
+    w = 0;
+    h = 0;
+    const scr2 = { id: "s2", getVideoTracks: () => [{ readyState: "live", getSettings: () => ({ displaySurface: "monitor", width: w, height: h }) }] } as unknown as MediaStream;
+    glass.update(scr2, me);
+    expect(timers).toHaveLength(1);
+    const stale = timers.shift()!;
+    glass.update(null, me);
+    w = 2560;
+    h = 1440;
+    stale.fn();
+    expect(sockets).toHaveLength(1);
+    expect(glass.state).toEqual({ k: "idle" });
+
+    // Turning Glass on after a 0x0 monitor has since acquired dimensions connects immediately.
+    glass.setEnabled(false);
+    w = 0;
+    h = 0;
+    const scr3 = { id: "s3", getVideoTracks: () => [{ readyState: "live", getSettings: () => ({ displaySurface: "monitor", width: w, height: h }) }] } as unknown as MediaStream;
+    glass.update(scr3, me);
+    w = 2560;
+    h = 1440;
+    glass.setEnabled(true);
+    expect(sockets).toHaveLength(2);
+    expect(glass.state).toEqual({ k: "connecting" });
   });
 });

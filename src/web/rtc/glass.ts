@@ -28,6 +28,8 @@ export const GLASS_QUEUE_LIMIT = 1024 * 1024;
 /** Past this much unsent data the app has stopped reading: the link restarts. */
 const HARD_BUFFER_LIMIT = 1024 * 1024;
 const PUMP_MS = 50;
+const SIZE_RETRY_MS = 200;
+const MAX_SIZE_RETRIES = 40;
 const RETRY_MIN_MS = 1000;
 const RETRY_MAX_MS = 10_000;
 
@@ -84,6 +86,11 @@ export class Glass {
   private retryMs = RETRY_MIN_MS;
   /** What we share and who we are, as last seen. */
   private key = "";
+  private lastScreen: MediaStream | null = null;
+  private lastSelfId: MemberId | null = null;
+  private sizeTimer: unknown = null;
+  private sizeToken: object | null = null;
+  private sizeTries = 0;
   private share: Share | null = null;
   private gen = 0;
   private sync: Sync = { k: "idle" };
@@ -119,6 +126,8 @@ export class Glass {
   setEnabled(on: boolean): void {
     this.enabled = on;
     this.suppressed = null;
+    this.clearSizeTimer();
+    this.sizeTries = 0;
     try {
       this.storage()?.setItem(STORAGE_KEY, on ? "1" : "0");
     } catch {
@@ -126,6 +135,10 @@ export class Glass {
     }
     this.disconnect();
     this.retryMs = RETRY_MIN_MS;
+    if (on && this.lastScreen && this.lastSelfId) {
+      // Re-read track settings in case a 0x0 monitor share acquired dimensions while Glass was off.
+      this.update(this.lastScreen, this.lastSelfId);
+    }
     this.reconcile();
   }
 
@@ -152,6 +165,13 @@ export class Glass {
 
   /** Call whenever our screen share or member id may have changed. */
   update(screen: MediaStream | null, selfId: MemberId | null): void {
+    const sameInput = screen === this.lastScreen && selfId === this.lastSelfId;
+    this.lastScreen = screen;
+    this.lastSelfId = selfId;
+    if (!sameInput) {
+      this.clearSizeTimer();
+      this.sizeTries = 0;
+    }
     const track = screen?.getVideoTracks()[0];
     const settings = (track?.getSettings() ?? {}) as MediaTrackSettings & { displaySurface?: string };
     const surface = settings.displaySurface ?? "";
@@ -159,7 +179,11 @@ export class Glass {
     const h = Math.round(settings.height ?? 0);
     // Include dimensions so an initial 0x0 monitor report before the first frame isn't cached as not-monitor.
     const key = screen && selfId ? `${screen.id}|${selfId}|${surface}|${w}x${h}` : "";
-    if (key === this.key) return;
+    if (key === this.key) {
+      this.watchSize(track, surface, w, h);
+      return;
+    }
+    this.clearSizeTimer();
     this.key = key;
     if (this.share) this.sendNow({ t: "stop", gen: this.share.gen });
     this.share = null;
@@ -171,6 +195,31 @@ export class Glass {
       if (this.ready) this.resync();
     }
     this.reconcile();
+    this.watchSize(track, surface, w, h);
+  }
+
+  private clearSizeTimer(): void {
+    this.sizeToken = null;
+    if (this.sizeTimer !== null) (this.deps.clearTimeout ?? clearTimeout)(this.sizeTimer as number);
+    this.sizeTimer = null;
+  }
+
+  /** Re-checks a live monitor track that initially reported 0x0 until real capture dimensions arrive. */
+  private watchSize(track: MediaStreamTrack | undefined, surface: string, w: number, h: number): void {
+    if (!this.enabled || !this.sharing || surface !== "monitor" || (w > 0 && h > 0) || track?.readyState === "ended") {
+      this.clearSizeTimer();
+      return;
+    }
+    if (this.sizeTimer !== null || this.sizeTries >= MAX_SIZE_RETRIES) return;
+    this.sizeTries++;
+    const token = {};
+    this.sizeToken = token;
+    this.sizeTimer = (this.deps.setTimeout ?? setTimeout)(() => {
+      if (this.sizeToken !== token) return;
+      this.sizeTimer = null;
+      this.sizeToken = null;
+      if (this.lastScreen && this.lastSelfId) this.update(this.lastScreen, this.lastSelfId);
+    }, SIZE_RETRY_MS);
   }
 
   /**
@@ -253,12 +302,15 @@ export class Glass {
         const msg: PointerMessage = event.msg;
         if (msg.s !== share.me) return;
         const m = msg.t === "leave" ? { t: "leave" } : { t: msg.t, x: msg.x, y: msg.y };
-        return this.out(this.markFrame(share.gen, event.author, m), msg.t === "move");
+        return this.out(this.markFrame(share.gen, event.author, m), msg.t === "move" || (msg.t === "leave" && this.sync.k !== "synced"));
       }
       case "forget":
         return this.out({ t: "forget", gen: share.gen, a: event.member });
       case "clear":
         // Draw closes when we leave the call; the share stopping follows through update().
+        this.clearSizeTimer();
+        this.lastScreen = null;
+        this.lastSelfId = null;
         this.sendNow({ t: "stop", gen: share.gen });
         return this.idle(false);
       case "rejected":
@@ -290,6 +342,9 @@ export class Glass {
     if (typeof msg.m !== "object" || msg.m === null) return;
     const m = msg.m as Record<string, unknown>;
     const gen = share.gen;
+    const socket = this.socket;
+    const stillActive = () =>
+      this.ready && this.socket === socket && this.share === share && share.gen === gen && this.sync.k === "synced" && this.sync.gen === gen;
     switch (m.t) {
       case "down":
       case "line": {
@@ -301,6 +356,10 @@ export class Glass {
           return;
         }
         const result = draw.penDown(share.me, x, y, msg.g);
+        if (!stillActive()) {
+          if (result.ok) draw.penUp(result.gesture);
+          return;
+        }
         this.stroke = { g: msg.g, gesture: result.ok ? result.gesture : null };
         if (!result.ok) this.out({ t: "inkRejected", gen, g: msg.g });
         return;
@@ -311,7 +370,8 @@ export class Glass {
           if (this.stroke.gesture) draw.penUp(this.stroke.gesture);
           this.stroke = null;
         }
-        return this.out({ t: "inkEnd", gen, g: msg.g });
+        if (stillActive()) this.out({ t: "inkEnd", gen, g: msg.g });
+        return;
       case "undo":
         return draw.undo(share.me);
       case "clear":
@@ -372,6 +432,7 @@ export class Glass {
         if (typeof msg.output === "string") {
           if (synced) this.set({ k: "drawing", output: msg.output, pen: this.pen });
         } else {
+          this.pen = false;
           this.set({
             k: "unplaced",
             why: msg.why === "ambiguous" ? "ambiguous" : "no-match",
@@ -380,9 +441,9 @@ export class Glass {
           });
         }
       } else if (msg.t === "pen" && typeof msg.on === "boolean") {
-        if (!synced || this.current.k !== "drawing") return;
+        if (!synced) return;
         this.pen = msg.on;
-        this.set({ ...this.current, pen: msg.on });
+        if (this.current.k === "drawing") this.set({ ...this.current, pen: msg.on });
       } else if (msg.t === "ink") this.fromApp(msg);
     };
     socket.onclose = (ev) => {
