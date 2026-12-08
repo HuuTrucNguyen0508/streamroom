@@ -36,6 +36,9 @@ pub struct Scene<'a> {
 pub struct Renderer {
     font: Option<FontVec>,
     ink: Option<InkCache>,
+    /// A new prefix being painted off screen after an undo or erase, so the old picture stays up
+    /// until the new one is whole instead of the board blanking and filling back in.
+    rebuild: Option<(Pixmap, Vec<StrokeKey>)>,
     suffix: Suffix,
 }
 
@@ -67,7 +70,7 @@ struct SuffixJob {
 /// How long one frame may spend painting committed ink before the rest waits for the next frame.
 const INK_BUDGET: Duration = Duration::from_millis(8);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct StrokeKey {
     serial: u64,
     len: usize,
@@ -76,11 +79,12 @@ struct StrokeKey {
 
 impl Renderer {
     pub fn new(font: Option<FontVec>) -> Self {
-        Self { font, ink: None, suffix: Suffix::default() }
+        Self { font, ink: None, rebuild: None, suffix: Suffix::default() }
     }
 
     pub fn clear_ink_cache(&mut self) {
         self.ink = None;
+        self.rebuild = None;
         self.suffix = Suffix::default();
     }
 
@@ -108,8 +112,9 @@ impl Renderer {
         let size = (pixmap.width(), pixmap.height());
         let (w, h) = (size.0 as f32, size.1 as f32);
         let same_size = |p: &Pixmap| (p.width(), p.height()) == size;
-        if self.ink.as_ref().is_none_or(|ink| !same_size(&ink.pixels)) {
+        if self.ink.as_ref().is_none_or(|ink| !same_size(&ink.pixels) || ink.scale != scale) {
             self.suffix = Suffix::default();
+            self.rebuild = None;
             self.ink = Pixmap::new(size.0, size.1).map(|pixels| InkCache { pixels, scale, strokes: Vec::new() });
         }
         let Some(ink) = self.ink.as_mut() else {
@@ -120,18 +125,54 @@ impl Renderer {
             }
             return false;
         };
-        if ink.scale != scale
-            || ink.strokes.len() > closed
-            || !ink.strokes.iter().zip(&ordered).all(|(cached, (key, _))| cached == key)
-        {
-            ink.pixels.fill(Color::TRANSPARENT);
-            ink.strokes.clear();
-            ink.scale = scale;
+        let deadline = Instant::now() + INK_BUDGET;
+        let fits = |keys: &[StrokeKey]| keys.len() <= closed && keys.iter().zip(&ordered).all(|(c, (k, _))| c == k);
+        if !fits(&ink.strokes) {
             self.suffix.job = None;
+            if self.rebuild.as_ref().is_some_and(|(_, keys)| !fits(keys)) {
+                let (pixels, keys) = self.rebuild.as_mut().unwrap();
+                pixels.fill(Color::TRANSPARENT);
+                keys.clear();
+            }
+            if self.rebuild.is_none() {
+                self.rebuild = Pixmap::new(size.0, size.1).map(|pixels| (pixels, Vec::new()));
+            }
+            match self.rebuild.as_mut() {
+                // No memory for a second picture: start over in place.
+                None => {
+                    ink.pixels.fill(Color::TRANSPARENT);
+                    ink.strokes.clear();
+                }
+                Some((pixels, keys)) => {
+                    for (key, stroke) in &ordered[keys.len()..closed] {
+                        paint_stroke(pixels, stroke.points, key.color, scale, w, h);
+                        keys.push(*key);
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                    if keys.len() < closed {
+                        // The old picture, plus what it lacks; what it has too many of stays a moment longer.
+                        pixmap.data_mut().copy_from_slice(ink.pixels.data());
+                        let have: std::collections::HashSet<_> = ink.strokes.iter().copied().collect();
+                        let until = Instant::now() + INK_BUDGET;
+                        for (key, stroke) in ordered.iter().filter(|(key, _)| !have.contains(key)) {
+                            paint_stroke(pixmap, stroke.points, key.color, scale, w, h);
+                            if Instant::now() >= until {
+                                break;
+                            }
+                        }
+                        return true;
+                    }
+                    std::mem::swap(&mut ink.pixels, pixels);
+                    ink.strokes = std::mem::take(keys);
+                    self.rebuild = None;
+                    self.suffix.shown = None;
+                }
+            }
         }
 
-        // The prefix grows by appending; a rebuild spreads over frames.
-        let deadline = Instant::now() + INK_BUDGET;
+        // The prefix grows by appending; a first paint spreads over frames.
         for (key, stroke) in &ordered[ink.strokes.len()..closed] {
             paint_stroke(&mut ink.pixels, stroke.points, key.color, scale, w, h);
             ink.strokes.push(*key);
@@ -727,6 +768,65 @@ mod tests {
         assert_eq!(paint(&mut renderer, &board, &mut pixmap, None), (255, 0, 0, 255));
         assert!(board.apply("red", "", red, Mark::Undo, 0.0));
         assert_eq!(paint(&mut renderer, &board, &mut pixmap, None), (0, 0, 255, 255));
+    }
+
+    #[test]
+    fn undo_and_a_stroke_coming_out_from_behind_its_preview_never_blank_surviving_ink() {
+        let size = 400;
+        let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+        let mut board = Board::default();
+        for g in 1..=150 {
+            let y = g as f32 / 155.0;
+            let points = (0..200).flat_map(|i| [i as f32 / 200.0, y + (i as f32 * 0.3).sin() * 0.01]).collect();
+            assert!(board.apply("friend00", "", blue, Mark::Pts { g, new: true, points }, 0.0));
+            assert!(board.apply("friend00", "", blue, Mark::Up { g }, 0.0));
+        }
+        // My desktop stroke starts, a friend's later stroke finishes while mine is still a preview.
+        assert!(board.apply("me000000", "", red, Mark::Pts { g: 1, new: true, points: vec![0.1, 0.1, 0.9, 0.9] }, 0.0));
+        assert!(board.apply("friend00", "", blue, Mark::Down { g: 151, x: 0.9, y: 0.1 }, 0.0));
+        assert!(board.apply("friend00", "", blue, Mark::Line { g: 151, x: 0.1, y: 0.9 }, 0.0));
+        assert!(board.apply("friend00", "", blue, Mark::Up { g: 151 }, 0.0));
+        board.apply("friend00", "", blue, Mark::Leave, 0.0);
+        assert!(board.apply("me000000", "", red, Mark::Up { g: 1 }, 0.0));
+        let mine = board.stroke_serial("me000000", 1);
+
+        let mut renderer = Renderer::new(None);
+        let mut pixmap = Pixmap::new(size, size).unwrap();
+        let frame = |r: &mut Renderer, b: &Board, px: &mut Pixmap, hidden| {
+            let marks = b.visible(0.0, None, hidden);
+            r.paint(px, &Scene { marks: &marks, provisional: &[], toolbar: None }, 1.0)
+        };
+        let full = |b: &Board| {
+            let mut px = Pixmap::new(size, size).unwrap();
+            let mut r = Renderer::new(None);
+            while frame(&mut r, b, &mut px, None) {}
+            px
+        };
+        // Every pixel the finished picture has ink on, every in-between frame has ink on too.
+        let keeps = |frame: &Pixmap, whole: &Pixmap| {
+            frame.pixels().iter().zip(whole.pixels()).all(|(f, w)| w.alpha() == 0 || f.alpha() > 0)
+        };
+        while frame(&mut renderer, &board, &mut pixmap, mine) {}
+
+        // My stroke's echo arrives: it slots in under the friend's later one.
+        let whole = full(&board);
+        let mut frames = 0;
+        while frame(&mut renderer, &board, &mut pixmap, None) {
+            frames += 1;
+            assert!(keeps(&pixmap, &whole), "frame {frames} after the echo lost ink");
+        }
+        assert!(frames > 0, "the board should be heavy enough to take several frames");
+        assert_eq!(pixmap, whole);
+
+        // Undo of the friend's newest stroke.
+        assert!(board.apply("friend00", "", blue, Mark::Undo, 0.0));
+        let whole = full(&board);
+        frames = 0;
+        while frame(&mut renderer, &board, &mut pixmap, None) {
+            frames += 1;
+            assert!(keeps(&pixmap, &whole), "frame {frames} after undo lost ink");
+        }
+        assert_eq!(pixmap, whole);
     }
 
     #[test]
