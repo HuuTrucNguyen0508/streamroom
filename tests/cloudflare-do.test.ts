@@ -1,3 +1,4 @@
+import { mkdirSync } from "node:fs";
 import * as Y from "yjs";
 import WebSocket from "ws";
 import { unstable_startWorker } from "wrangler";
@@ -53,6 +54,8 @@ async function nextOf<T extends ServerMessage["t"]>(client: Client, type: T): Pr
 
 describe("Cloudflare Durable Object board WebSocket", () => {
   it("delivers a board update, returns its receipt, and restores snapshot + receipt on reconnect", async () => {
+    // wrangler.jsonc serves ./dist/web as assets and refuses to start without it; tests run before the build in CI.
+    mkdirSync("dist/web", { recursive: true });
     const worker = await unstable_startWorker({
       entrypoint: "src/cloudflare/worker.ts",
       compatibilityDate: "2026-11-07",
