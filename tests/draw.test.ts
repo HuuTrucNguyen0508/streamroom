@@ -376,8 +376,12 @@ describe("Draw: the owner sequences its share's ink", () => {
 
   it("refuses ink past the budget, telling only its author", () => {
     const r = setup();
-    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) draw(r.get(alice).draw, host, [[0.5, 0.5]]);
-    r.flush();
+    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) {
+      r.tick(100);
+      draw(r.get(alice).draw, host, [[0.5, 0.5]]);
+      r.flush();
+    }
+    r.tick(100);
     const aliceEnd = r.get(alice).ends.get(host)!;
     const bobHeard = r.get(bob).events.length;
     r.get(alice).draw.penDown(host, 0.4, 0.4);
@@ -400,7 +404,11 @@ describe("Draw: the owner sequences its share's ink", () => {
 
   it("refuses the owner's own ink past its budget, with the same notice", () => {
     const r = setup();
-    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) draw(r.get(host).draw, host, [[0.5, 0.5]]);
+    for (let i = 0; i < MAX_AUTHOR_STROKES; i++) {
+      r.tick(100);
+      draw(r.get(host).draw, host, [[0.5, 0.5]]);
+    }
+    r.tick(100);
     expect(r.get(host).draw.penDown(host, 0.1, 0.1)).toEqual({ ok: false, why: "full" });
     expect(r.get(host).events.filter((e) => e.k === "rejected")).toEqual([{ k: "rejected", share: host }]);
   });
@@ -456,6 +464,107 @@ describe("Draw: the owner sequences its share's ink", () => {
     // That "begin" made a board for Alice's share, but she advertises none, so nothing shows.
     expect(r.strokes(bob, alice)).toEqual([]);
   });
+
+  it("rate-limits down floods across channel replacement and caps reject replies while keeping undo/clear available", () => {
+    const r = setup();
+    const aliceToHost = r.get(alice).ends.get(host)!;
+    const hostToAlice = r.get(host).ends.get(alice)!;
+    const hostToBob = r.get(host).ends.get(bob)!;
+    hostToAlice.sent.length = 0;
+    hostToBob.sent.length = 0;
+    // Flood 200 down+undo pairs in 0 ms.
+    for (let g = 1; g <= 200; g++) {
+      aliceToHost.send(encodeDraw({ t: "down", s: host, v: "screen-1", g, x: 0.5, y: 0.5 }));
+      aliceToHost.send(encodeDraw({ t: "undo", s: host, v: "screen-1" }));
+    }
+    r.flush();
+    // Broadcasts to Bob are bounded (at most 20 starts + 20 undos), and reject replies to Alice are bounded too.
+    expect(hostToBob.sent.length).toBeLessThanOrEqual(40);
+    const rejects = hostToAlice.sent.map((d) => JSON.parse(d) as DrawMessage).filter((m) => m.t === "reject");
+    expect(rejects.length).toBeLessThanOrEqual(20);
+
+    // Replacing Alice's channel in the same second does NOT reset her down allowance.
+    const [, aliceToHost2] = r.connect(host, alice);
+    r.flush();
+    const bobBefore = r.get(host).ends.get(bob)!.sent.length;
+    aliceToHost2.send(encodeDraw({ t: "down", s: host, v: "screen-1", g: 201, x: 0.5, y: 0.5 }));
+    r.flush();
+    expect(r.get(host).ends.get(bob)!.sent.length).toBe(bobBefore);
+
+    // A second later, down works again; clear/undo remain unthrottled even after saturating lines.
+    r.tick(1000);
+    aliceToHost2.send(encodeDraw({ t: "down", s: host, v: "screen-1", g: 202, x: 0.2, y: 0.2 }));
+    for (let i = 0; i < INK_RATE + 50; i++) aliceToHost2.send(encodeDraw({ t: "line", s: host, v: "screen-1", g: 202, x: 0.3, y: 0.3 }));
+    aliceToHost2.send(encodeDraw({ t: "clear", s: host, v: "screen-1" }));
+    r.flush();
+    expect(r.strokes(host, host)).toEqual([]);
+  });
+
+  it("caps per-peer out.queue bytes and drops obsolete queued snapshot frames when own share changes", () => {
+    const r = room([host, bob]);
+    r.get(host).stream = "screen-1";
+    r.signal();
+    // Draw enough to have a snapshot queued behind a full buffer.
+    for (let i = 0; i < 3; i++) {
+      r.tick(100);
+      draw(r.get(host).draw, host, Array.from({ length: 600 }, (_, j) => [j / 600, i / 3] as [number, number]));
+    }
+    const [toBob, toHost] = pair();
+    toBob.bufferedAmount = SNAPSHOT_BUFFER;
+    r.get(host).ends.set(bob, toBob);
+    r.get(bob).ends.set(host, toHost);
+    r.get(host).draw.channel(bob, toBob);
+    r.get(bob).draw.channel(host, toHost);
+    expect(toBob.sent).toEqual([]);
+
+    // Switching to screen-2 drops obsolete screen-1 snapshot frames instead of draining them first.
+    r.get(host).stream = "screen-2";
+    r.signal();
+    toBob.bufferedAmount = 0;
+    while (r.timers.length) r.timers.shift()!();
+    r.flush();
+    const sentMsgs = toBob.sent.map((d) => JSON.parse(d) as DrawMessage);
+    expect(sentMsgs.some((m) => m.t === "ink" && m.v === "screen-1")).toBe(false);
+    expect(sentMsgs.at(-1)).toEqual({ t: "begin", v: "screen-2" });
+
+    // Stalling Bob and overflowing the 1 MiB queue cap fails the channel so it will reopen and resnapshot.
+    toBob.bufferedAmount = SNAPSHOT_BUFFER;
+    for (let s = 0; s < 120 && r.get(host).draw.has(bob); s++) {
+      r.tick(1000);
+      const pen = r.get(host).draw.penDown(host, 0.1, 0.1);
+      if (!pen.ok) break;
+      for (let p = 1; p < INK_RATE; p++) r.get(host).draw.penLine(pen.gesture, (p % 100) / 100, 0.5);
+      r.get(host).draw.penUp(pen.gesture);
+      if (s % 10 === 9) r.get(host).draw.clearMine(host);
+    }
+    expect(toBob.closed).toBe(true);
+    expect(r.get(host).draw.has(bob)).toBe(false);
+    expect(r.get(host).reopened).toContain(bob);
+  });
+
+  it("ties provisional ink to a successful transport send even while our own snapshot is queued", () => {
+    const r = room([host, alice]);
+    r.get(host).stream = "screen-1";
+    r.get(alice).stream = "alice-screen";
+    r.signal();
+    const [hToA, aToH] = pair();
+    // Alice's channel to host is backed up with Alice's own snapshot.
+    aToH.bufferedAmount = SNAPSHOT_BUFFER;
+    r.get(host).ends.set(alice, hToA);
+    r.get(alice).ends.set(host, aToH);
+    r.get(host).draw.channel(alice, hToA);
+    r.get(alice).draw.channel(host, aToH);
+    r.flush();
+    // Alice draws on host's share: down must actually go onto the transport (not sit unseen behind Alice's snapshot).
+    const pen = r.get(alice).draw.penDown(host, 0.1, 0.2);
+    expect(pen.ok).toBe(true);
+    expect(aToH.sent.map((d) => (JSON.parse(d) as DrawMessage).t)).toContain("down");
+    // And if transport send throws, penDown fails and paints no provisional ink.
+    aToH.failSend = true;
+    const pen2 = r.get(alice).draw.penDown(host, 0.3, 0.4);
+    expect(pen2).toEqual({ ok: false, why: "offline" });
+    expect(r.strokes(alice, host)).toEqual([]);
+  });
 });
 
 describe("Draw: snapshots", () => {
@@ -504,7 +613,16 @@ describe("Draw: snapshots", () => {
     const r = room([host, bob]);
     r.get(host).stream = "screen-1";
     r.signal();
-    for (let i = 0; i < 3; i++) draw(r.get(host).draw, host, Array.from({ length: 600 }, (_, j) => [j / 600, i / 3] as [number, number]));
+    for (let i = 0; i < 3; i++) {
+      r.tick(1000);
+      const pen = r.get(host).draw.penDown(host, 0, i / 3);
+      if (!pen.ok) throw new Error("pen");
+      for (let j = 1; j < 600; j++) {
+        r.tick(10);
+        r.get(host).draw.penLine(pen.gesture, j / 600, i / 3);
+      }
+      r.get(host).draw.penUp(pen.gesture);
+    }
     const [toBob] = r.connect(host, bob);
     r.signal();
     const firstBurst = toBob.sent.length;
@@ -924,6 +1042,41 @@ describe("Draw: pointers and pings", () => {
     const { draw: d, toHost, toBob } = setup();
     d.close();
     expect(toHost.closed && toBob.closed).toBe(true);
+  });
+
+  it("ignores pointer/ping marks for unknown share ids so fake shares cannot exhaust MAX_SHARES", () => {
+    const { draw, toHost, toBob, receive } = setup();
+    for (let i = 0; i < 20; i++) {
+      receive(toBob, { t: "move", s: `fakeshare${String(i).padStart(2, "0")}` as MemberId, x: 0.5, y: 0.5 });
+    }
+    draw.sync(alice, "screen-1", new Map([[host, null], [bob, null]]));
+    receive(toHost, { t: "move", s: alice, x: 0.2, y: 0.3 });
+    receive(toHost, { t: "ping", s: alice, x: 0.4, y: 0.5 });
+    expect(draw.scene(alice, 0).pointers).toEqual([{ author: host, x: 0.2, y: 0.3 }]);
+    expect(draw.scene(alice, 0).pings).toEqual([{ author: host, x: 0.4, y: 0.5, age: 0 }]);
+  });
+
+  it("bounds attributed ephemeral pointers independently of ink and skips pending unadvertised shares", () => {
+    const { draw, toHost, receive, tick } = setup();
+    // Pending share (not advertised yet): attributed ink creates no pointer entries.
+    receive(toHost, { t: "begin", v: "s1" });
+    for (let i = 0; i < 64; i++) {
+      const a = `history${String(i).padStart(3, "0")}` as MemberId;
+      receive(toHost, { t: "ink", v: "s1", a, m: { t: "down", g: 1, x: 0.1, y: 0.2 } });
+      receive(toHost, { t: "ink", v: "s1", a: host, m: { t: "wipe" } });
+    }
+    expect(draw.scene(host, 1).pointers).toEqual([]);
+
+    // Active share: attributed pointers are strictly bounded even without calling scene().
+    draw.sync(alice, null, new Map([[host, "s1"]]));
+    for (let i = 0; i < 64; i++) {
+      const a = `artist${String(i).padStart(4, "0")}` as MemberId;
+      receive(toHost, { t: "ink", v: "s1", a, m: { t: "down", g: 1, x: 0.1, y: 0.2 } });
+      receive(toHost, { t: "ink", v: "s1", a: host, m: { t: "wipe" } });
+    }
+    expect(draw.scene(host, 1).pointers.length).toBeLessThanOrEqual(16);
+    tick(POINTER_IDLE_MS + 1);
+    expect(draw.scene(host, POINTER_IDLE_MS + 1).pointers).toEqual([]);
   });
 });
 

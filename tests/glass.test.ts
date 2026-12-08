@@ -103,7 +103,7 @@ function setup(enabled = true) {
     last().sent.length = 0;
     return gen;
   };
-  return { glass, draw, toBob, sockets, timers, stored, last, types, bobDraws, live };
+  return { glass, draw, toBob, sockets, timers, stored, last, types, bobDraws, live, tick: (ms: number) => (now += ms) };
 }
 
 const mark = (gen: number, a: MemberId, name: string, m: object) => ({ t: "mark", gen, a, name, color: colorFor(a), m });
@@ -187,7 +187,7 @@ describe("Glass", () => {
   });
 
   it("starts the snapshot over under a new generation when the queue outgrows the app", () => {
-    const { glass, last, toBob, bobDraws } = setup();
+    const { glass, last, toBob, bobDraws, tick } = setup();
     // Something to send, so the snapshot has to wait on the app.
     bobDraws(1, [[0.1, 0.1]]);
     glass.update(screen(STREAM), me);
@@ -198,6 +198,7 @@ describe("Glass", () => {
     // Bob keeps drawing (and clearing, to stay in budget) while the app can't take anything.
     let i = 1;
     while (socket.sent.filter((m) => m.t === "share").length === 1 && i < 100_000) {
+      tick(100);
       toBob.receive({ t: "down", s: me, v: STREAM, g: ++i, x: 0.5, y: 0.5 });
       toBob.receive({ t: "up", s: me, v: STREAM, g: i });
       if (i % 150 === 0) toBob.receive({ t: "clear", s: me, v: STREAM });
@@ -285,12 +286,14 @@ describe("Glass", () => {
   });
 
   it("tells the app when its stroke is refused, and still answers its end", () => {
-    const { draw, last, live } = setup();
+    const { draw, last, live, tick } = setup();
     const gen = live();
     for (let i = 0; i < 200; i++) {
+      tick(100);
       const pen = draw.penDown(me, 0.5, 0.5);
       if (pen.ok) draw.penUp(pen.gesture);
     }
+    tick(100);
     const notices: string[] = [];
     draw.onEvent((e) => { if (e.k === "rejected") notices.push(e.share); });
     last().sent.length = 0;

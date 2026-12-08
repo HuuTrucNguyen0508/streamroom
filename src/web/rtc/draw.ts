@@ -49,16 +49,23 @@ export const PING_EVERY_MS = 500;
  * network jitter brings closer together both arrive, while a flood is still cut down.
  */
 export const PING_RECEIVE_GAP_MS = PING_EVERY_MS / 2;
-/** The owner takes at most this many ink submissions per author per second; extra points are dropped. */
+/** The owner takes at most this many ink ops (down + line) per author per second; excess points are dropped. */
 export const INK_RATE = 200;
+/** The owner takes at most this many new strokes (`down`) per author per second, across channel replacements. */
+export const DOWN_RATE = 20;
+/** Reject replies sent back to one author per second, capping amplification from over-budget floods. */
+export const REJECT_RATE = 20;
 /** Snapshot frames carry points; every other message is small. */
 export const MAX_INK_FRAME = 4096;
 export const MAX_FRAME = 1024;
 /** A snapshot waits while this much is still unsent on the channel. */
 export const SNAPSHOT_BUFFER = 256 * 1024;
+/** Queued owner frames past this size reset the peer's channel so it catches up with a fresh snapshot. */
+export const OUT_QUEUE_LIMIT = 1024 * 1024;
 const SNAPSHOT_RETRY_MS = 50;
-/** Rooms hold at most 10 members; pointers for more shares than this are junk from a misbehaving peer. */
+/** Rooms hold at most 10 members; pointers for more shares or authors than this are bounded. */
 const MAX_SHARES = 16;
+export const MAX_MARK_AUTHORS = 16;
 const MAX_STREAM_ID = 128;
 /** Pointer moves are dropped rather than queued behind this much unsent data. */
 const MOVE_BUFFER_LIMIT = 64 * 1024;
@@ -179,9 +186,17 @@ export interface DrawDeps {
 
 interface Out {
   dc: Channel;
-  /** Frames waiting behind a snapshot, in order. */
+  /** Owner messages for our share waiting behind a snapshot or full buffer, in order. */
   queue: string[];
+  bytes: number;
   timer: unknown;
+}
+
+interface Rate {
+  at: number;
+  ops: number;
+  downs: number;
+  rejects: number;
 }
 
 /** One share's ink as its owner last said: `v` is the stream it belongs to. */
@@ -214,8 +229,8 @@ export class Draw {
   private readonly gestures = new Map<MemberId, { v: string; g: number }>();
   private readonly provisional = new Map<MemberId, Provisional>();
   private readonly marks = new Map<MemberId, Map<MemberId, Marks>>();
-  /** Ink submissions taken per author in the current second, on our share. */
-  private readonly rates = new Map<MemberId, { at: number; n: number }>();
+  /** Ink submissions and reject replies per author in the current second, on our share. Survives channel replacement. */
+  private readonly rates = new Map<MemberId, Rate>();
   private readonly lastPing = new Map<MemberId, number>();
   private readonly listeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: DrawEvent) => void>();
@@ -243,7 +258,7 @@ export class Draw {
       this.lost(member, false);
       old.close();
     }
-    const out: Out = { dc, queue: [], timer: null };
+    const out: Out = { dc, queue: [], bytes: 0, timer: null };
     this.outs.set(member, out);
     dc.onmessage = (ev) => {
       if (this.outs.get(member) === out) this.receive(member, ev.data);
@@ -272,10 +287,10 @@ export class Draw {
     out.dc.onmessage = null;
     out.dc.onclose = null;
     out.dc.onopen = null;
-    if (out.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.timer as number);
+    this.clearQueue(out);
     this.outs.delete(member);
     this.lastPing.delete(member);
-    this.rates.delete(member);
+    // Keep this.rates for the current share so channel replacement cannot refresh an author's rate window.
     // Their stroke in progress on our share ends where it got to.
     const open = this.own && this.slots.get(this.own.me)?.board.open(member);
     if (open) this.admit(member, { t: "up", g: open.g });
@@ -299,6 +314,13 @@ export class Draw {
     }
   }
 
+  private clearQueue(out: Out): void {
+    if (out.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(out.timer as number);
+    out.timer = null;
+    out.queue.length = 0;
+    out.bytes = 0;
+  }
+
   private snapshotTo(member: MemberId): void {
     const own = this.own;
     const out = this.outs.get(member);
@@ -308,7 +330,9 @@ export class Draw {
     const frames = [encodeDraw({ t: "begin", v: own.v })];
     for (const { a, m } of snapshotOps(this.ownStrokes(), (a, m) => ink(a, m).length <= limit)) frames.push(ink(a, m));
     // Anything queued is from an older picture of the board, which this one replaces.
+    this.clearQueue(out);
     out.queue = frames;
+    out.bytes = frames.reduce((n, f) => n + f.length, 0);
     this.pump(member);
   }
 
@@ -323,21 +347,30 @@ export class Draw {
         out.timer = (this.deps.setTimeout ?? setTimeout)(() => this.pump(member), SNAPSHOT_RETRY_MS);
         return;
       }
+      const data = out.queue.shift()!;
+      out.bytes -= data.length;
       try {
-        out.dc.send(out.queue.shift()!);
+        out.dc.send(data);
       } catch {
         return this.fail(member);
       }
     }
   }
 
-  /** Sends a persistent ink message to one friend, failing the channel on transport error so a fresh snapshot converges. */
-  private sendTo(member: MemberId, msg: DrawMessage, deferFail?: MemberId[]): boolean {
+  /** Sends an owner message for our share, behind any snapshot going out. Fails the channel on error or overflow. */
+  private sendOwner(member: MemberId, msg: OwnerMessage, deferFail?: MemberId[]): boolean {
     const out = this.outs.get(member);
     if (!out || out.dc.readyState !== "open") return false;
     const data = encodeDraw(msg);
-    if (out.queue.length > 0) {
+    if (out.queue.length > 0 || out.dc.bufferedAmount >= SNAPSHOT_BUFFER) {
+      if (out.bytes + data.length > OUT_QUEUE_LIMIT) {
+        if (deferFail) deferFail.push(member);
+        else this.fail(member);
+        return false;
+      }
       out.queue.push(data);
+      out.bytes += data.length;
+      if (out.timer === null) out.timer = (this.deps.setTimeout ?? setTimeout)(() => this.pump(member), SNAPSHOT_RETRY_MS);
       return true;
     }
     try {
@@ -350,9 +383,22 @@ export class Draw {
     }
   }
 
+  /** Sends an author submission straight onto the transport. Fails the channel on transport error. */
+  private sendSubmit(member: MemberId, msg: SubmitMessage): boolean {
+    const out = this.outs.get(member);
+    if (!out || out.dc.readyState !== "open") return false;
+    try {
+      out.dc.send(encodeDraw(msg));
+      return true;
+    } catch {
+      this.fail(member);
+      return false;
+    }
+  }
+
   private broadcast(msg: OwnerMessage): void {
     const failed: MemberId[] = [];
-    for (const member of [...this.outs.keys()]) this.sendTo(member, msg, failed);
+    for (const member of [...this.outs.keys()]) this.sendOwner(member, msg, failed);
     for (const member of failed) this.fail(member);
   }
 
@@ -368,6 +414,8 @@ export class Draw {
     const own = self && share ? { me: self, v: share } : null;
     if (own?.me !== this.own?.me || own?.v !== this.own?.v) {
       const old = this.own;
+      // Drop obsolete queued frames for the previous share before sending end/begin.
+      for (const out of this.outs.values()) this.clearQueue(out);
       if (old) {
         if (old.me === self) this.broadcast({ t: "end", v: old.v });
         this.dropSlot(old.me);
@@ -448,18 +496,42 @@ export class Draw {
     }
   }
 
+  private rateFor(author: MemberId): Rate {
+    const at = this.now();
+    let rate = this.rates.get(author);
+    if (!rate) {
+      if (this.rates.size >= 64) {
+        for (const [id, r] of this.rates) if (at - r.at >= 1000) this.rates.delete(id);
+      }
+      this.rates.set(author, (rate = { at, ops: 0, downs: 0, rejects: 0 }));
+    } else if (at - rate.at >= 1000) {
+      rate.at = at;
+      rate.ops = 0;
+      rate.downs = 0;
+      rate.rejects = 0;
+    }
+    return rate;
+  }
+
+  private sendReject(author: MemberId, v: string, g: number): void {
+    const rate = this.rateFor(author);
+    if (rate.rejects >= REJECT_RATE) return;
+    rate.rejects++;
+    this.sendOwner(author, { t: "reject", v, g });
+  }
+
   /** A friend's ink for our share. */
   private submitted(author: MemberId, msg: SubmitMessage): void {
     const own = this.own;
     if (!own || msg.s !== own.me) return;
     if (msg.v !== own.v) {
       // Drawn on a stream we no longer show.
-      if (msg.t === "down") this.sendTo(author, { t: "reject", v: msg.v, g: msg.g });
+      if (msg.t === "down") this.sendReject(author, msg.v, msg.g);
       return;
     }
     const op: InkOp =
       msg.t === "down" || msg.t === "line" ? { t: msg.t, g: msg.g, x: msg.x, y: msg.y } : msg.t === "up" ? { t: "up", g: msg.g } : { t: msg.t };
-    if (this.admit(author, op) === "rejected" && msg.t === "down") this.sendTo(author, { t: "reject", v: own.v, g: msg.g });
+    if (this.admit(author, op) === "rejected" && msg.t === "down") this.sendReject(author, own.v, msg.g);
   }
 
   /** Takes ink into our share's board, and tells everyone what it took. */
@@ -467,11 +539,18 @@ export class Draw {
     const own = this.own;
     const slot = own && this.slots.get(own.me);
     if (!own || !slot) return "ignored";
-    const at = this.now();
-    let rate = this.rates.get(author);
-    if (!rate || at - rate.at >= 1000) this.rates.set(author, (rate = { at, n: 0 }));
-    rate.n++;
-    if (op.t === "line" && rate.n > INK_RATE) return "ignored";
+    // Per A7, up/undo/clear/wipe are never throttled.
+    if (op.t === "down" || op.t === "line") {
+      const rate = this.rateFor(author);
+      if (op.t === "down") {
+        if (rate.downs >= DOWN_RATE || rate.ops >= INK_RATE) return "rejected";
+        rate.downs++;
+        rate.ops++;
+      } else {
+        if (rate.ops >= INK_RATE) return "ignored";
+        rate.ops++;
+      }
+    }
     const result = slot.board.apply(author, op);
     if (result !== "applied") return result;
     this.broadcast({ t: "ink", v: own.v, a: author, m: op });
@@ -519,11 +598,12 @@ export class Draw {
     }
   }
 
-  /** Ink a share took: the author's pointer follows their pen. */
+  /** Ink a share took: the author's pointer follows their pen on active shares. */
   private inked(share: MemberId, author: MemberId, m: InkOp): void {
-    if (m.t === "down" || m.t === "line") {
-      const marks = this.marksFor(share, author);
-      if (marks) marks.pointer = { x: m.x, y: m.y, at: this.now() };
+    if ((m.t === "down" || m.t === "line") && this.board(share) !== null) {
+      const now = this.now();
+      const marks = this.marksFor(share, author, now);
+      if (marks) marks.pointer = { x: m.x, y: m.y, at: now };
     }
     this.event({ k: "ink", share, a: author, m });
     this.changed();
@@ -532,21 +612,61 @@ export class Draw {
   // ---------------------------------------------------------------------------
   // Pointers and pings
 
-  private marksFor(share: MemberId, author: MemberId): Marks | null {
+  private isKnownShare(share: MemberId): boolean {
+    return share === this.selfId || share === this.own?.me || this.advertised.has(share) || this.slots.has(share) || this.outs.has(share);
+  }
+
+  private pruneAuthorMarks(byAuthor: Map<MemberId, Marks>, now: number): void {
+    for (const [author, marks] of byAuthor) {
+      if (marks.pointer && now - marks.pointer.at >= POINTER_IDLE_MS) marks.pointer = null;
+      marks.pings = marks.pings.filter((ping) => now - ping.at < PING_MS);
+      if (!marks.pointer && marks.pings.length === 0) byAuthor.delete(author);
+    }
+  }
+
+  private marksFor(share: MemberId, author: MemberId, now: number): Marks | null {
+    if (!this.isKnownShare(share)) return null;
     let byAuthor = this.marks.get(share);
     if (!byAuthor) {
-      if (this.marks.size >= MAX_SHARES) return null;
+      if (this.marks.size >= MAX_SHARES) {
+        for (const [s, map] of this.marks) {
+          this.pruneAuthorMarks(map, now);
+          if (map.size === 0) this.marks.delete(s);
+        }
+        if (this.marks.size >= MAX_SHARES) return null;
+      }
       this.marks.set(share, (byAuthor = new Map()));
     }
-    let marks = byAuthor.get(author);
-    if (!marks) byAuthor.set(author, (marks = { pointer: null, pings: [] }));
+    const existing = byAuthor.get(author);
+    if (existing) {
+      // Refresh LRU order so active authors are evicted last.
+      byAuthor.delete(author);
+      byAuthor.set(author, existing);
+      return existing;
+    }
+    if (byAuthor.size >= MAX_MARK_AUTHORS) {
+      this.pruneAuthorMarks(byAuthor, now);
+      if (byAuthor.size >= MAX_MARK_AUTHORS) {
+        let evict: MemberId | null = null;
+        for (const id of byAuthor.keys()) {
+          if (id !== this.selfId && !this.outs.has(id)) {
+            evict = id;
+            break;
+          }
+        }
+        evict ??= byAuthor.keys().next().value ?? null;
+        if (evict !== null) byAuthor.delete(evict);
+      }
+    }
+    const marks: Marks = { pointer: null, pings: [] };
+    byAuthor.set(author, marks);
     return marks;
   }
 
   private mark(author: MemberId, msg: PointerMessage): void {
-    const marks = this.marksFor(msg.s, author);
-    if (!marks) return;
     const now = this.now();
+    const marks = this.marksFor(msg.s, author, now);
+    if (!marks) return;
     if (msg.t === "move") marks.pointer = { x: msg.x, y: msg.y, at: now };
     else if (msg.t === "leave") marks.pointer = null;
     else {
@@ -581,10 +701,6 @@ export class Draw {
     for (const out of this.outs.values()) {
       if (out.dc.readyState !== "open") continue;
       if (msg.t === "move" && out.dc.bufferedAmount > MOVE_BUFFER_LIMIT) continue;
-      if (out.queue.length > 0) {
-        if (msg.t !== "move") out.queue.push(data);
-        continue;
-      }
       try {
         out.dc.send(data);
       } catch {
@@ -629,7 +745,7 @@ export class Draw {
       return { ok: true, gesture: { share, v, g } };
     }
     const v = this.slots.get(share)!.v;
-    if (!this.sendTo(share, { t: "down", s: share, v, g, x, y })) return { ok: false, why: "offline" };
+    if (!this.sendSubmit(share, { t: "down", s: share, v, g, x, y })) return { ok: false, why: "offline" };
     this.gestures.set(share, { v, g });
     this.provisional.set(share, { v, g, points: [round4(x), round4(y)] });
     this.changed();
@@ -643,7 +759,7 @@ export class Draw {
       this.admit(this.selfId!, { t: "line", g, x, y });
       return;
     }
-    if (!this.sendTo(share, { t: "line", s: share, v, g, x, y })) return;
+    if (!this.sendSubmit(share, { t: "line", s: share, v, g, x, y })) return;
     const prov = this.provisional.get(share);
     if (prov?.g === g) {
       prov.points.push(round4(x), round4(y));
@@ -657,7 +773,7 @@ export class Draw {
     this.gestures.delete(share);
     // Our provisional copy stays until the owner's echo of this "up" replaces it.
     if (this.own?.me === share) this.admit(this.selfId!, { t: "up", g });
-    else this.sendTo(share, { t: "up", s: share, v, g });
+    else this.sendSubmit(share, { t: "up", s: share, v, g });
   }
 
   private current(gesture: Gesture): boolean {
@@ -688,7 +804,7 @@ export class Draw {
       this.admit(me, { t });
       return;
     }
-    this.sendTo(share, { t, s: share, v: this.slots.get(share)!.v });
+    this.sendSubmit(share, { t, s: share, v: this.slots.get(share)!.v });
   }
 
   /** Clear everyone's ink on our own share. */
@@ -764,6 +880,7 @@ export class Draw {
     this.gestures.clear();
     this.provisional.clear();
     this.marks.clear();
+    this.rates.clear();
     this.event({ k: "clear" });
     this.changed();
   }
