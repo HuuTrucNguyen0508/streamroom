@@ -98,6 +98,13 @@ test("the host removes a friend, who sees why and can come back only while the r
     await expect(ben.locator(".lobby-lede")).toHaveText("The host locked this room. You can join once they unlock it.");
     await expect(ben.getByRole("button", { name: "Join room", exact: true })).toBeDisabled();
     await expect(ada.getByTestId("seat")).toHaveCount(2);
+
+    await seat(ada, "Cy").getByTestId("seat-remove").click();
+    await expect(ada.getByTestId("remove-cancel")).toBeFocused();
+    await cy.getByTestId("leave").click();
+    await expect(check).toHaveCount(0);
+    await expect(seat(ada, "Cy")).toHaveCount(0);
+    await expect(ada.getByRole("list", { name: "People in the room" })).toBeFocused();
   } finally {
     for (const page of [ada, ben, cy]) await page.context().close();
   }

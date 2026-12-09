@@ -1,3 +1,4 @@
+import type { RefObject } from "preact";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
@@ -280,11 +281,17 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     else if (menuBefore.current === "leave" && (document.activeElement === document.body || document.activeElement === null)) leaveRef.current?.focus();
     menuBefore.current = menu;
   }, [menu]);
+  const seatsRef = useRef<HTMLUListElement>(null);
+  const removeConfirmRef = useRef<HTMLDivElement>(null);
   const removing = typeof menu === "object" && menu !== null ? menu.remove : null;
-  // The friend left, or we stopped being host, while the check was open: nothing left to confirm.
-  useEffect(() => {
-    if (removing !== null && (!view.isHost || !view.members.some((m) => m.id === removing))) setMenu(null);
-  }, [removing, view.isHost, view.members]);
+  const removeTargetGone = removing !== null && (!view.isHost || !view.members.some((m) => m.id === removing));
+  // Read before the confirmation unmounts and the browser moves focus to the body.
+  const restoreRemoveFocus = removeTargetGone && removeConfirmRef.current?.contains(document.activeElement);
+  useLayoutEffect(() => {
+    if (!removeTargetGone) return;
+    if (restoreRemoveFocus && (document.activeElement === document.body || document.activeElement === null)) seatsRef.current?.focus();
+    setMenu(null);
+  }, [removeTargetGone, restoreRemoveFocus]);
   // Coming back to the tab with the chat open counts as reading it.
   useEffect(() => {
     if (!chatOpen) return;
@@ -477,7 +484,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           </div>
         )}
 
-        <ul class="seats" aria-label="People in the room">
+        <ul ref={seatsRef} class="seats" aria-label="People in the room" tabIndex={-1}>
           <Seat
             name={view.name}
             you
@@ -504,6 +511,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
                 open: removing === m.id,
                 locked: view.locked,
                 connected: view.phase === "in-call",
+                confirmRef: removeConfirmRef,
                 onAsk: () => setMenu(removing === m.id ? null : { remove: m.id }),
                 onCancel: () => setMenu(null),
                 onConfirm: () => {
@@ -949,7 +957,15 @@ interface SeatProps {
   volume?: number;
   onVolume?: (v: number) => void;
   /** The host's way to take this friend out, behind a check. */
-  remove?: { open: boolean; locked: boolean; connected: boolean; onAsk: () => void; onCancel: () => void; onConfirm: () => void };
+  remove?: {
+    open: boolean;
+    locked: boolean;
+    connected: boolean;
+    confirmRef: RefObject<HTMLDivElement | null>;
+    onAsk: () => void;
+    onCancel: () => void;
+    onConfirm: () => void;
+  };
 }
 
 function Seat({ name, you, host, muted, deafened, sharing, connection, away = false, level, volume, onVolume, remove }: SeatProps) {
@@ -999,7 +1015,7 @@ function Seat({ name, you, host, muted, deafened, sharing, connection, away = fa
         )}
       </div>
       {remove && open && (
-        <div class="menu leave-confirm seat-confirm" role="dialog" aria-labelledby={checkId} data-testid="remove-confirm">
+        <div ref={remove.confirmRef} class="menu leave-confirm seat-confirm" role="dialog" aria-labelledby={checkId} data-testid="remove-confirm">
           <p id={checkId} class="leave-confirm-text">
             Remove {name}?{" "}
             {!remove.connected
