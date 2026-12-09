@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use tiny_skia::{Color, Pixmap};
 use windows_sys::Win32::Foundation::{
     FALSE, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SetLastError, TRUE,
-    WAIT_OBJECT_0, WPARAM,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
@@ -286,6 +286,7 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         failures: 0,
         pen: hook_failed.is_none(),
         exit: None,
+        quitting: false,
     };
     match hook_failed {
         // The mouse and keyboard Windows gives every program.
@@ -305,8 +306,14 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         loop {
-            let woken = !PENDING.load(Ordering::SeqCst)
-                && MsgWaitForMultipleObjectsEx(1, &wake, WAKE_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0;
+            let waited = (!PENDING.load(Ordering::SeqCst))
+                .then(|| MsgWaitForMultipleObjectsEx(1, &wake, WAKE_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE));
+            let woken = waited == Some(WAIT_OBJECT_0);
+            // Idle for WAKE_MS: a deadline is due whether or not its timer could be set (a hotkey that
+            // won't let go must still be retried, and given up on, with nothing else happening).
+            if waited == Some(WAIT_TIMEOUT) {
+                deliver(Note::Timer);
+            }
             if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
                     break;
@@ -770,6 +777,8 @@ struct Glass {
     pen: bool,
     /// Why Glass gave up, once it has.
     exit: Option<String>,
+    /// The run is ending: nothing more is drawn or told before the loop ends.
+    quitting: bool,
 }
 
 impl Glass {
@@ -778,8 +787,8 @@ impl Glass {
     }
 
     fn note(&mut self, note: Note) {
-        // Given up: nothing more goes up before the loop ends.
-        if self.exit.is_some() {
+        // Given up or quitting: nothing more goes up before the loop ends.
+        if self.exit.is_some() || self.quitting {
             return;
         }
         let now = self.now();
@@ -826,6 +835,7 @@ impl Glass {
                 }
             }
             Note::Quit => {
+                self.quitting = true;
                 self.drop_overlay();
                 self.send_outgoing();
                 // SAFETY: ends this thread's message loop.
@@ -899,6 +909,10 @@ impl Glass {
         }
         if self.overlay.as_ref().map(|o| &o.name) != want.as_ref() {
             self.drop_overlay();
+            // Letting go of the hotkeys can end the run; then no overlay comes back.
+            if self.exit.is_some() {
+                return;
+            }
             if let Some(name) = want
                 && self.retry.is_none()
                 && let Some(m) = self.monitors.iter().find(|m| m.output.name == name)
@@ -1286,7 +1300,7 @@ impl Glass {
         // SAFETY: a timer on the hidden window, which outlives it.
         unsafe {
             if let Some(t) = due {
-                if SetTimer(self.hidden, TIMER, ((t - now).ceil() as u32).max(1), None) == 0 {
+                if fault("settimer") || SetTimer(self.hidden, TIMER, ((t - now).ceil() as u32).max(1), None) == 0 {
                     // Nothing will fire; the next event tries again.
                     self.timer = None;
                 }

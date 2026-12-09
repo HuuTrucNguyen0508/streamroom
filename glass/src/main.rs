@@ -87,13 +87,13 @@ fn main() -> ExitCode {
     let listener = match listen(PORT) {
         Ok(l) => l,
         Err(e) => {
-            return fail(&format!("can't listen on 127.0.0.1:{PORT}: {e} (is Streamroom Glass already running?)"));
+            return error(&format!("can't listen on 127.0.0.1:{PORT}: {e} (is Streamroom Glass already running?)"));
         }
     };
     eprintln!("Streamroom Glass is listening on 127.0.0.1:{PORT} for {}", origins.join(", "));
     match run(listener, origins, output) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(&e),
+        Err(e) => error(&e),
     }
 }
 
@@ -143,8 +143,15 @@ fn run(_: TcpListener, _: Vec<String>, _: Option<String>) -> Result<(), String> 
     Err("this build has no overlay for this system yet".into())
 }
 
+/// A mistake in how Glass was started: the error, then how to start it.
 fn fail(message: &str) -> ExitCode {
     eprintln!("streamroom-glass: {message}\n\n{USAGE}");
+    ExitCode::FAILURE
+}
+
+/// Glass started fine but couldn't go on: the error alone.
+fn error(message: &str) -> ExitCode {
+    eprintln!("streamroom-glass: {message}");
     ExitCode::FAILURE
 }
 
