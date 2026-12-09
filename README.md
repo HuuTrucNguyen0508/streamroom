@@ -145,9 +145,9 @@ Pointers and pings travel directly between browsers on a `draw` data channel, as
 
 ### Marks and a pen on the sharer's desktop
 
-The person sharing sees the marks on their own preview in Streamroom. To see them on their real desktop as well, over whatever app they're using, and to draw straight on the desktop, they can run [Streamroom Glass](glass/README.md). It's a small app that draws the marks on a see-through layer. It works on Windows 11, and on Linux desktops with Wayland layer-shell support. On Linux, the marks are tested on Hyprland, and the desktop pen so far only on Sway (in a scripted, headless session), not yet on Hyprland or KDE Plasma, which should work too. GNOME doesn't support it.
+The person sharing sees the marks on their own preview in Streamroom. To see them on their real desktop as well, over whatever app they're using, and to draw straight on the desktop, they can run [Streamroom Glass](glass/README.md). It's a small app that draws the marks on a see-through layer. It works on Windows 11 (tested so far in a Windows 11 VM and Windows Server CI, not yet on GPU-backed hardware or mixed DPI), and on Linux desktops with Wayland layer-shell support. On Linux, the marks are tested on Hyprland, and the desktop pen so far only on Sway (in a scripted, headless session), not yet on Hyprland or KDE Plasma, which should work too. GNOME doesn't support it.
 
-1. Build it once with `cargo build --release` in `glass/`, and copy `glass/target/release/streamroom-glass` to a folder on your `PATH`, such as `~/.local/bin`. On Windows, build it the same way or download `streamroom-glass.exe` from a CI run; see [Glass on Windows](glass/README.md#windows).
+1. Build it once with `cargo build --release` in `glass/`, and copy `glass/target/release/streamroom-glass` to a folder on your `PATH`, such as `~/.local/bin`. On Windows, build it the same way or unpack `streamroom-glass.exe` from the `streamroom-glass-windows` `.zip` artifact of a CI run on `main`; see [Glass on Windows](glass/README.md#windows).
 2. Share an entire screen in Chrome or Edge, then select **Show marks on my desktop** next to the pen on your own share. The note above the button shows the command to run, with your Streamroom address filled in. **Copy** copies it.
 3. Run the command. The button lights up once the marks show on your desktop, ink already drawn included.
 
@@ -157,7 +157,7 @@ The browser asks once for permission to reach apps on this computer. If you bloc
 
 This Streamroom needs Streamroom Glass 0.2. An older build says it doesn't match this Streamroom: build it again with `cargo build --release` and copy it over the old one.
 
-On Linux, the marks on your desktop are also in your shared screen, so viewers see each mark twice: their own copy right away, and the one in the video a moment later. Other people's pointers trail behind them the same way. On Windows, Streamroom Glass is left out of the share, so viewers see each mark once. Quit it before games with anti-cheat, which may flag a window hidden from capture.
+On Linux, the marks on your desktop are also in your shared screen, so viewers see each mark twice: their own copy right away, and the one in the video a moment later. Other people's pointers trail behind them the same way. On Windows, Streamroom Glass asks Windows to leave its windows out of screen capture so viewers see each mark once; if Windows doesn't allow it, Glass prints a warning and the marks appear in the video too, as on Linux. Quit it before games with anti-cheat, which may flag a window hidden from capture.
 
 ## Install as an app
 

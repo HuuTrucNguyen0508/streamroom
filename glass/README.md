@@ -2,7 +2,7 @@
 
 Streamroom Glass shows the pointers, pings and ink from a Streamroom call on the real desktop of the person sharing their screen, and gives that person a pen to draw on their desktop. It puts a see-through layer over the shared monitor. While the pen is put away, clicks and typing pass straight through it, so you keep using your computer as usual. Viewers don't need it.
 
-It runs on Windows 11 and on Linux desktops whose compositor supports wlr-layer-shell. On Linux, the marks are tested on Hyprland. The pen is tested so far only on Sway, in a scripted headless session; Hyprland and KDE Plasma should work too but haven't been tried with it. GNOME doesn't support it. On Windows, see [Windows](#windows) for how to build and run it and what's different. There's no macOS version yet.
+It runs on Windows 11 and on Linux desktops whose compositor supports wlr-layer-shell. On Linux, the marks are tested on Hyprland. The pen is tested so far only on Sway, in a scripted headless session; Hyprland and KDE Plasma should work too but haven't been tried with it. GNOME doesn't support it. On Windows 11, it has been tested so far in a Windows 11 VM and Windows Server CI, not yet on GPU-backed hardware or mixed/fractional DPI; see [Windows](#windows) for how to build and run it and what's different. There's no macOS version yet.
 
 Version 0.2 speaks version 2 of the protocol, which needs a Streamroom from the same release or later. An older Streamroom tab says the app is the wrong version; so does a new tab with Glass 0.1. Rebuild Glass after updating Streamroom.
 
@@ -64,7 +64,7 @@ Glass runs on Windows 11 as a console app, with no installer.
 
 ### Build and run on Windows
 
-Download `streamroom-glass.exe` from the `streamroom-glass-windows` artifact of a CI run, or build it yourself with [Rust](https://rustup.rs) 1.88 or newer and its default MSVC toolchain (rustup asks to install the Visual Studio C++ build tools if they're missing):
+Download the `streamroom-glass-windows` artifact from a CI run on `main` (GitHub downloads it as a `.zip` file) and unpack `streamroom-glass.exe`, or build it yourself with [Rust](https://rustup.rs) 1.88 or newer and its default MSVC toolchain (rustup asks to install the Visual Studio C++ build tools if they're missing):
 
 ```powershell
 cd glass
@@ -85,8 +85,8 @@ Win+Alt+P opens the pen, or puts it away if it's open. It works only while your 
 
 ### What's different on Windows
 
-- Glass is hidden from screen capture, so friends see each mark once, in their own layer, not again a moment later in the video. Linux can't do this.
-- The `.exe` from CI isn't signed. SmartScreen warns about it the first time (select **More info**, then **Run anyway**), and Smart App Control may block it outright. If it does, build it from source on that computer.
+- Glass asks Windows to hide its windows from screen capture (`WDA_EXCLUDEFROMCAPTURE`), so friends normally see each mark once, in their own layer, not again a moment later in the video. This is best-effort: if Windows doesn't support it or refuses the call, Glass prints a warning and keeps running with the marks visible in the share video, as on Linux.
+- The `.exe` inside the CI `.zip` artifact isn't signed. SmartScreen warns about it the first time (select **More info**, then **Run anyway**), Windows Defender may still flag an unsigned binary, and Smart App Control may block it outright. Download only from CI runs on `main`, or build it from source on that computer.
 - Anti-cheat software may flag a window that's hidden from screen capture. Quit Glass before you start a game with anti-cheat.
 - Apps in exclusive fullscreen, such as some games, draw over Glass. Use their borderless or windowed mode.
 - Other always-on-top windows can sit above it, for example the taskbar after you click it.
@@ -98,9 +98,9 @@ Your Streamroom tab keeps the ink on your share in order and sends it to friends
 
 On Linux, the app paints it on a layer-shell surface on the Overlay layer. That surface has an empty input region and never takes keyboard focus while the pen is put away. While the pen is open, it takes every click on that monitor and the keyboard, so Esc works. While **Start drawing** is showing, it takes clicks on that button only.
 
-On Windows, the app uses two see-through, always-on-top windows over the shared monitor, both left out of screen capture, and neither ever takes the foreground from your apps. The ink window lets every click through while the pen is put away and takes every click while it's open. A second, small window holds **Start drawing**, and only it takes clicks while that's showing. Esc and Win+Alt+P are system-wide hotkeys, held only while they do something.
+On Windows, the app uses two see-through, always-on-top windows over the shared monitor, both requesting capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and neither ever takes the foreground from your apps. The ink window lets every click through while the pen is put away and takes every click while it's open. A second, small window holds **Start drawing**, and only it takes clicks while that's showing. Esc and Win+Alt+P are system-wide hotkeys, held only while they do something.
 
-- The app listens on 127.0.0.1 only and accepts connections only from the `--origin` addresses, with a `Host` of `127.0.0.1:47291` or `localhost:47291`.
+- The app listens on `127.0.0.1:47291` only and checks the `Origin` header against `--origin` and `Host` against `127.0.0.1:47291` or `localhost:47291`. That restricts browser pages, not other local programs on the same computer. On a shared or multi-user Windows PC, another signed-in user can still reach `127.0.0.1:47291` with forged headers while Glass is running, or bind port `47291` when Glass is not running (or during a restart) to catch your browser tab's next reconnect.
 - One tab at a time: a newer tab takes over and the older one stops trying. A tab that takes over has to be allowed with **Start drawing** again.
 - On Linux, `--toggle` talks to the running app over `$XDG_RUNTIME_DIR/streamroom-glass.sock`, which only your user can open. The app checks that `$XDG_RUNTIME_DIR` belongs to your user and is private to it (0700), removes the socket when it exits normally, and replaces only a stale socket left behind after a crash.
 - It sends your Streamroom tab only your own pen strokes and whether the pen is open. It doesn't read the screen, send input anywhere else or keep anything.
