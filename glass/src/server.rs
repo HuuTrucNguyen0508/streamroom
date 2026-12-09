@@ -65,11 +65,21 @@ struct Socket {
     wake: Option<Arc<Wake>>,
     events: Events,
     readable: bool,
+    /// While set, no read or write may run past it: the handshake's bound, however slowly a client
+    /// trickles its bytes.
+    deadline: Option<Instant>,
 }
 
 impl Socket {
     fn new(stream: TcpStream) -> Self {
-        Socket { stream, wake: None, events: Events::with_capacity(NonZeroUsize::MIN), readable: false }
+        Socket { stream, wake: None, events: Events::with_capacity(NonZeroUsize::MIN), readable: false, deadline: None }
+    }
+
+    /// The time left before the deadline, as a socket timeout; an error once it has passed.
+    fn remaining(&self) -> io::Result<Option<Duration>> {
+        let Some(deadline) = self.deadline else { return Ok(None) };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { Err(ErrorKind::TimedOut.into()) } else { Ok(Some(left)) }
     }
 
     fn watch(&mut self) -> io::Result<Arc<Wake>> {
@@ -109,12 +119,18 @@ impl Read for Socket {
                 self.readable = !self.events.is_empty();
             }
         }
+        if let Some(left) = self.remaining()? {
+            self.stream.set_read_timeout(Some(left))?;
+        }
         self.stream.read(buffer)
     }
 }
 
 impl Write for Socket {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if let Some(left) = self.remaining()? {
+            self.stream.set_write_timeout(Some(left))?;
+        }
         self.stream.write(buffer)
     }
 
@@ -262,6 +278,10 @@ impl LogThrottle {
 
 struct Shared {
     current: Arc<Mutex<Option<Current>>>,
+    /// Held by a tab taking over until its Connected is out, so those arrive in the order tabs took
+    /// over. Only connection threads take it: `emit` can wait for the app, and the app's own sends
+    /// (through `current`) must never wait behind that.
+    takeover: Mutex<()>,
     origins: Vec<String>,
     slots: Arc<Slots>,
     refusal_log: LogThrottle,
@@ -285,6 +305,7 @@ fn start_with(
     let slots = Arc::new(Slots::new(limits.max_total, limits.max_pending));
     let shared = Arc::new(Shared {
         current,
+        takeover: Mutex::new(()),
         origins: config.origins,
         slots: slots.clone(),
         refusal_log: LogThrottle::new(LOG_THROTTLE),
@@ -347,9 +368,9 @@ fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
 }
 
 fn serve(id: u64, stream: TcpStream, port: u16, shared: &Shared, emit: &impl Fn(Event), mut guards: ConnGuards) {
-    let _ = stream.set_read_timeout(Some(shared.handshake_timeout));
-    let _ = stream.set_write_timeout(Some(shared.handshake_timeout));
     let _ = stream.set_nodelay(true);
+    let mut socket = Socket::new(stream);
+    socket.deadline = Some(Instant::now() + shared.handshake_timeout);
     #[allow(clippy::result_large_err)] // tungstenite's callback type
     let check = |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
         let header = |k| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -380,23 +401,25 @@ fn serve(id: u64, stream: TcpStream, port: u16, shared: &Shared, emit: &impl Fn(
             Err(refusal)
         }
     };
-    let Ok(mut ws) = tungstenite::accept_hdr_with_config(Socket::new(stream), check, Some(websocket_config())) else {
+    let Ok(mut ws) = tungstenite::accept_hdr_with_config(socket, check, Some(websocket_config())) else {
         return;
     };
     guards.handshake_done();
     let (out, outgoing) = mpsc::channel();
     let socket = ws.get_mut();
+    socket.deadline = None;
     let Ok(wake) = socket.watch() else { return };
     // Bounds the close handshake and any write to a tab that stops reading.
     let _ = socket.stream.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = socket.stream.set_write_timeout(Some(Duration::from_secs(1)));
 
     {
-        // Under the lock, so Connected events arrive in the order tabs took over.
-        let mut cur = shared.current.lock().unwrap();
-        if let Some(old) = cur.replace(Current { id, out, wake }) {
+        let _order = shared.takeover.lock().unwrap();
+        let old = shared.current.lock().unwrap().replace(Current { id, out, wake });
+        if let Some(old) = old {
             old.send(Out::Replaced);
         }
+        // Outside `current`: the app may be sending while this waits for it to take events.
         emit(Event::Connected(id));
     }
     if ws.send(Message::text(protocol::hello())).is_ok() {
@@ -589,10 +612,18 @@ mod tests {
         tab.write_all(b"frame").unwrap();
         thread::sleep(Duration::from_millis(20));
         wake.ring();
-        let mut buffer = [0; 16];
-        assert_eq!(socket.read(&mut buffer).unwrap_err().kind(), ErrorKind::WouldBlock);
-        assert_eq!(socket.read(&mut buffer).unwrap(), 5);
-        assert_eq!(&buffer[..5], b"frame");
+        // The reads wait on the poller with no timeout of their own, so they run where a regression
+        // fails the test instead of hanging it.
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buffer = [0; 16];
+            let first = socket.read(&mut buffer).map_err(|e| e.kind());
+            let second = socket.read(&mut buffer).map(|n| buffer[..n].to_vec());
+            let _ = done.send((first, second.ok()));
+        });
+        let (first, second) = result.recv_timeout(TEST_TIMEOUT).expect("the reads didn't return");
+        assert_eq!(first, Err(ErrorKind::WouldBlock));
+        assert_eq!(second.as_deref(), Some(&b"frame"[..]));
     }
 
     #[test]
@@ -757,6 +788,43 @@ mod tests {
     }
 
     #[test]
+    fn the_app_can_send_while_a_takeover_waits_for_it_to_take_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Room for one event, like a full inbox the app hasn't drained yet.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let config = Config { origins: vec![ORIGIN.into()] };
+        let (outbox, _slots) = start_with(config, listener, Limits::default(), move |e| {
+            let _ = tx.send(e);
+        });
+        let host = format!("127.0.0.1:{port}");
+        let mut first = connect(port, ORIGIN, &host).unwrap();
+        assert_eq!(read_text(&mut first), protocol::hello());
+        // Connected(1) fills the inbox. The second tab's Connected(2) waits for room.
+        let mut second = connect(port, ORIGIN, &host).unwrap();
+        assert_eq!(read_close_code(&mut first, TEST_TIMEOUT), Some(REPLACED));
+
+        // The app sends before it takes any event, as its window thread may.
+        let (done, sent) = mpsc::channel();
+        let app = outbox.clone();
+        thread::spawn(move || {
+            app.send(1, "stale".into());
+            app.send(2, "fresh".into());
+            let _ = done.send(());
+        });
+        assert!(sent.recv_timeout(TEST_TIMEOUT).is_ok(), "the app's send waited for the takeover");
+
+        let mut events = Vec::new();
+        while events.len() < 3 {
+            events.push(rx.recv_timeout(TEST_TIMEOUT).unwrap());
+        }
+        assert_eq!(events[0], Event::Connected(1));
+        assert!(events.contains(&Event::Connected(2)) && events.contains(&Event::Disconnected(1)));
+        assert_eq!(read_text(&mut second), protocol::hello());
+        assert_eq!(read_text(&mut second), "fresh");
+    }
+
+    #[test]
     fn caps_total_connections_including_active_tabs() {
         let limits = Limits { max_total: 2, max_pending: 2, handshake_timeout: HANDSHAKE_TIMEOUT };
         let (port, _outbox, rx, slots) = server_with(limits);
@@ -797,6 +865,27 @@ mod tests {
     }
 
     #[test]
+    fn the_handshake_bound_holds_however_slowly_a_client_sends() {
+        let limits = Limits { max_total: 2, max_pending: 1, handshake_timeout: Duration::from_millis(300) };
+        let (port, _outbox, _rx, slots) = server_with(limits);
+        let mut slow = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\nX-Slow: ").unwrap();
+        let started = Instant::now();
+        let trickle = thread::spawn(move || {
+            // A byte every 50 ms, each well inside any per-read timeout.
+            while started.elapsed() < Duration::from_secs(2) && slow.write_all(b"a").is_ok() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        assert!(wait_until(TEST_TIMEOUT, || slots.pending.load(Ordering::Acquire) == 1));
+        assert!(wait_until(Duration::from_millis(1500), || {
+            slots.pending.load(Ordering::Acquire) == 0 && slots.total.load(Ordering::Acquire) == 0
+        }));
+        assert!(started.elapsed() < Duration::from_secs(2), "released only once the client stopped");
+        trickle.join().unwrap();
+    }
+
+    #[test]
     fn failed_thread_spawn_releases_slots_and_keeps_accepting() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -808,6 +897,7 @@ mod tests {
         let slots = Arc::new(Slots::new(2, 2));
         let shared = Arc::new(Shared {
             current: Arc::default(),
+            takeover: Mutex::new(()),
             origins: vec![ORIGIN.into()],
             slots: slots.clone(),
             refusal_log: LogThrottle::new(LOG_THROTTLE),
