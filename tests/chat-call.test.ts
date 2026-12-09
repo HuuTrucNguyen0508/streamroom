@@ -1344,6 +1344,26 @@ describe("links that outlive a signaling drop", () => {
     expect(await retry).toBe("Dana was removed.");
   });
 
+  it("lets go of a removal when the friend's seat runs out before the server answers", async () => {
+    const call = start(dana);
+    signal.events!.message({ t: "member-left", id: dana.id });
+    const removal = call.remove(dana.id);
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(await removal).toBeNull();
+    signal.events!.message({ t: "member-joined", member: dana });
+    const retry = call.remove(dana.id);
+    expect(signal.sent.filter((message) => message.t === "remove")).toHaveLength(2);
+    signal.events!.message({ t: "member-left", id: dana.id, gone: true });
+    expect(await retry).toBe("Dana was removed.");
+  });
+
+  it("lets go of a removal when host passes to someone else", async () => {
+    const call = start(dana);
+    const removal = call.remove(dana.id);
+    signal.events!.message({ t: "room", hostId: eli.id, locked: false });
+    expect(await removal).toBeNull();
+  });
+
   it("keeps a friend's link through their blip, with no tones, and drops them once the grace runs out", async () => {
     const call = start(dana);
     const [pc] = pcs();

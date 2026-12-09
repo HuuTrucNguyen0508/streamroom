@@ -620,6 +620,25 @@ describe("the host removes someone", () => {
     expect(rooms.remove("a", b.memberId)).toEqual([]);
   });
 
+  it("bars someone whose reload raced the removal", () => {
+    const { rooms } = setup();
+    joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    joinOk(rooms, "c");
+    rooms.leave("b", true); // the reload closes cleanly, and everyone already heard they're gone
+    expect(rooms.remove("a", b.memberId)).toEqual([]);
+    expect(rooms.join("b2", ROOM, "B", state, b.joined.resume, true)).toMatchObject({ ok: false, error: "removed" });
+  });
+
+  it("won't let a stand-in host remove the host who dropped", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    rooms.leave("a"); // b holds host until a is back
+    expect(sent(rooms.remove("b", a.memberId), "b")).toEqual([{ t: "error", code: "not_host", message: expect.any(String) }]);
+    expect(rooms.join("a2", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: true, memberId: a.memberId });
+  });
+
   it.each(["connected", "away"])("rejects both resume tokens after removing someone who is %s and the grace expires", (presence) => {
     const { rooms, now } = setup();
     joinOk(rooms, "a");

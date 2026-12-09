@@ -539,6 +539,8 @@ export class Call {
   private onMessage(msg: ServerMessage): void {
     switch (msg.t) {
       case "joined": {
+        // Requests from before a rejoin got no answer, and may name seats that are gone.
+        this.cancelRemovals();
         const rejoining = this.selfId !== null;
         const sameId = rejoining && msg.you === this.selfId;
         // A rejoin under a new member id: nobody can request the old file cards any more. With the
@@ -669,6 +671,8 @@ export class Call {
         return;
       }
       case "room":
+        // Host moved on (the original came back): our removal requests will be refused.
+        if (msg.hostId !== this.selfId) this.cancelRemovals();
         this.hostId = msg.hostId;
         this.locked = msg.locked;
         this.emit();
@@ -845,6 +849,7 @@ export class Call {
       // they're already back under a new id.
       const ghost = this.isGhost(remote);
       this.dropRemote(remote.info.id);
+      this.forgetRemoval(remote.info.id);
       if (!ghost) this.leaveCue(remote.info.name);
     } else if (this.online) this.replaceLink(remote);
     // Offline: our `joined` builds the new link.
@@ -1571,6 +1576,12 @@ export class Call {
     this.pendingRemovals.clear();
   }
 
+  /** Their seat went before the server answered (it gives up on them sooner than we do). */
+  private forgetRemoval(id: MemberId): void {
+    this.pendingRemovals.get(id)?.resolve(null);
+    this.pendingRemovals.delete(id);
+  }
+
   /** A friend's voice. Remembered by name, so it survives reconnects and the next call. */
   setVolume(id: MemberId, volume: number): void {
     const r = this.remotes.get(id);
@@ -1618,6 +1629,7 @@ export class Call {
       const remote = this.remotes.get(id);
       if (remote?.away) {
         this.dropRemote(id);
+        this.forgetRemoval(id);
         this.leaveCue(remote.info.name);
         this.emit();
       }

@@ -482,19 +482,25 @@ export class Rooms {
         ...this.leaveMember(target.conn, true),
         { kind: "close", to: target.conn, reason: "removed" },
       ];
-      room.revoked.add(target.resume);
-      if (target.previousResume !== null) room.revoked.add(target.previousResume);
+      revoke(room, target.resume);
+      if (target.previousResume !== null) revoke(room, target.previousResume);
       this.spend(target.resume);
       return effects;
     }
-    const away = [...this.departed.values()].find((d) => d.away && d.id === id && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
-    if (!away) return [];
-    for (const token of away.tokens) {
-      room.revoked.add(token);
+    // Gone from the room but still able to resume: a dropped link, or a reload that raced this request.
+    const departed = [...this.departed.values()].find((d) => d.id === id && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
+    if (!departed) return [];
+    if (departed.wasHost) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "They're the host. The room goes back to them if they return." } }];
+    }
+    for (const token of departed.tokens) {
+      revoke(room, token);
       this.departed.delete(token);
     }
+    // A deliberate leave already told everyone they're gone and withdrew their ballots.
+    if (!departed.away) return [];
     const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id, gone: true } }));
-    if (away.voter !== null) effects.push(...this.withdrawOpenBallots(room, [away.voter], now));
+    if (departed.voter !== null) effects.push(...this.withdrawOpenBallots(room, [departed.voter], now));
     return effects;
   }
 
@@ -1162,4 +1168,12 @@ function snapshot(room: Room): RoomInfo {
 
 function notJoined(conn: ConnId): Effect {
   return { kind: "send", to: conn, msg: { t: "error", code: "not_joined", message: "Join a room first." } };
+}
+
+/** Tokens a room refuses for the rest of its life. Bounded: the oldest go first, long after their grace has passed. */
+const MAX_REVOKED = 1024;
+
+function revoke(room: Room, token: string): void {
+  room.revoked.add(token);
+  if (room.revoked.size > MAX_REVOKED) room.revoked.delete(room.revoked.values().next().value!);
 }

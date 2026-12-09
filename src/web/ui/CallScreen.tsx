@@ -515,6 +515,8 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
                 onAsk: () => setMenu(removing === m.id ? null : { remove: m.id }),
                 onCancel: () => setMenu(null),
                 onConfirm: () => {
+                  // The confirmation is about to unmount under the focused button.
+                  seatsRef.current?.focus();
                   setMenu(null);
                   void call.remove(m.id).then((message) => { if (message) setToast(message); });
                 },
