@@ -91,6 +91,7 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features fault-injection -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
       # Starts the release exe, speaks the tab's protocol to it, and clicks through its overlay with
