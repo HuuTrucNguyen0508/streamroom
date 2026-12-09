@@ -674,6 +674,45 @@ describe("Glass", () => {
     expect(glass.state).toEqual({ k: "drawing", output: "DP-2", pen: true });
   });
 
+  it("keeps the app's session and pen when the share's quality changes its size but not its shape", () => {
+    const { glass, sockets, last } = setup();
+    let w = 2560;
+    let h = 1440;
+    const scr = { id: STREAM, getVideoTracks: () => [{ readyState: "live", getSettings: () => ({ displaySurface: "monitor", width: w, height: h }) }] } as unknown as MediaStream;
+    glass.update(scr, me);
+    last().accept();
+    last().receive({ t: "status", gen: 1, output: "DP-1" });
+    last().receive({ t: "pen", gen: 1, on: true });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-1", pen: true });
+    const sent = last().sent.length;
+
+    // "Lower quality": same monitor, smaller capture.
+    w = 1280;
+    h = 720;
+    glass.update(scr, me);
+    expect(sockets).toHaveLength(1);
+    expect(last().sent.slice(sent)).toEqual([]);
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-1", pen: true });
+
+    // A different shape is a different monitor: the app places the share again.
+    w = 1080;
+    h = 1920;
+    glass.update(scr, me);
+    expect(last().sent.slice(sent).map((m) => (m as { t: string }).t)).toEqual(["stop", "share", "synced"]);
+  });
+
+  it("shows the app putting its layer back up as connecting, not as a monitor it can't match", () => {
+    const { glass, last } = setup();
+    glass.update(screen(STREAM), me);
+    last().accept();
+    last().receive({ t: "status", gen: 1, output: "DP-1" });
+    last().receive({ t: "pen", gen: 1, on: true });
+    last().receive({ t: "status", gen: 1, output: null, why: "configuring", outputs: [] });
+    expect(glass.state).toEqual({ k: "connecting" });
+    last().receive({ t: "status", gen: 1, output: "DP-1" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-1", pen: false });
+  });
+
   it("retries a 0x0 monitor share until real dimensions arrive without another update, and cleans up on stop", () => {
     const { glass, sockets, timers, last } = setup();
     let w = 0;

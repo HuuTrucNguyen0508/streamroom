@@ -2,7 +2,7 @@
 
 Streamroom Glass shows the pointers, pings and ink from a Streamroom call on the real desktop of the person sharing their screen, and gives that person a pen to draw on their desktop. It puts a see-through layer over the shared monitor. While the pen is put away, clicks and typing pass straight through it, so you keep using your computer as usual. Viewers don't need it.
 
-It runs on Linux desktops whose compositor supports wlr-layer-shell. It's tested on Hyprland; Sway and KDE Plasma should work too. GNOME doesn't support it. There's no Windows or macOS version yet.
+It runs on Linux desktops whose compositor supports wlr-layer-shell. The marks are tested on Hyprland. The pen is tested so far only on Sway, in a scripted headless session; Hyprland and KDE Plasma should work too but haven't been tried with it. GNOME doesn't support it. There's no Windows or macOS version yet.
 
 Version 0.2 speaks version 2 of the protocol, which needs a Streamroom from the same release or later. An older Streamroom tab says the app is the wrong version; so does a new tab with Glass 0.1. Rebuild Glass after updating Streamroom.
 
@@ -72,4 +72,6 @@ Known limits:
 - The layer is part of your screen share, so viewers also see the marks and the toolbar in the video, a moment after their own copy.
 - Fractional display scaling isn't handled yet: on a monitor scaled to 125% or 150%, lines are drawn at the next whole scale.
 - Rotated monitors are matched by their rotated size. This was tested with a scripted Streamroom tab, not a real browser capture of a rotated monitor.
+- Each point of a stroke being drawn is repainted every frame, so a very long stroke (thousands of points, a minute of drawing) makes the layer slower to follow, down to about 15 frames a second at 4K. Finished ink is kept and isn't repainted.
+- On a 4K monitor the layer can use up to about 200 MB of memory for its copies of the ink.
 - If you press Ctrl+C, the `--toggle` socket file stays until the next start; `--toggle` then says Streamroom Glass isn't running.

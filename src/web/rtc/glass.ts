@@ -21,6 +21,8 @@ const REPLACED = 4001;
 const STORAGE_KEY = "streamroom:glass";
 /** The app reads frames up to this size. */
 export const MAX_GLASS_FRAME = 8192;
+/** How far a share's shape may drift before the app is asked to place it again (matches glass/src/monitor.rs). */
+const ASPECT_TOLERANCE = 0.015;
 /** A snapshot goes out while less than this is unsent, and pointer moves are dropped behind it. */
 export const GLASS_BUFFER = 256 * 1024;
 /** Changes waiting behind a snapshot past this size start the snapshot over. */
@@ -177,9 +179,14 @@ export class Glass {
     const surface = settings.displaySurface ?? "";
     const w = Math.round(settings.width ?? 0);
     const h = Math.round(settings.height ?? 0);
-    // Include dimensions so an initial 0x0 monitor report before the first frame isn't cached as not-monitor.
-    const key = screen && selfId ? `${screen.id}|${selfId}|${surface}|${w}x${h}` : "";
-    if (key === this.key) {
+    // Whether the size is known yet, so an initial 0x0 monitor report before the first frame isn't
+    // cached as not-monitor. The size itself changes with the share's quality; only a new shape
+    // (one the app would place on another monitor) starts the app over.
+    const sized = w > 0 && h > 0;
+    const key = screen && selfId ? `${screen.id}|${selfId}|${surface}|${sized ? "sized" : "unsized"}` : "";
+    const ratio = (a: { w: number; h: number }) => a.w / a.h;
+    const reshaped = key === this.key && this.share !== null && sized && Math.abs(ratio({ w, h }) - ratio(this.share)) / ratio(this.share) > ASPECT_TOLERANCE;
+    if (key === this.key && !reshaped) {
       this.watchSize(track, surface, w, h);
       return;
     }
@@ -431,6 +438,10 @@ export class Glass {
       if (msg.t === "status") {
         if (typeof msg.output === "string") {
           if (synced) this.set({ k: "drawing", output: msg.output, pen: this.pen });
+        } else if (msg.why === "configuring") {
+          // The app is putting its layer back up (a monitor came back, or the compositor redid it).
+          this.pen = false;
+          this.set({ k: "connecting" });
         } else {
           this.pen = false;
           this.set({

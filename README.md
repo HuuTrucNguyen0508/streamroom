@@ -145,7 +145,7 @@ Pointers and pings travel directly between browsers on a `draw` data channel, as
 
 ### Marks and a pen on the sharer's desktop
 
-The person sharing sees the marks on their own preview in Streamroom. To see them on their real desktop as well, over whatever app they're using, and to draw straight on the desktop, they can run [Streamroom Glass](glass/README.md). It's a small app that draws the marks on a see-through layer. It works on Linux desktops with Wayland layer-shell support. It's tested on Hyprland, and Sway and KDE Plasma should work too; GNOME doesn't support it. There's no Windows version yet.
+The person sharing sees the marks on their own preview in Streamroom. To see them on their real desktop as well, over whatever app they're using, and to draw straight on the desktop, they can run [Streamroom Glass](glass/README.md). It's a small app that draws the marks on a see-through layer. It works on Linux desktops with Wayland layer-shell support. The marks are tested on Hyprland. The desktop pen is tested so far only on Sway (in a scripted, headless session), not yet on Hyprland or KDE Plasma, which should work too. GNOME doesn't support it. There's no Windows version yet.
 
 1. Build it once with `cargo build --release` in `glass/`, and copy `glass/target/release/streamroom-glass` to a folder on your `PATH`, such as `~/.local/bin`.
 2. Share an entire screen in Chrome or Edge, then select **Show marks on my desktop** next to the pen on your own share. The note above the button shows the command to run, with your Streamroom address filled in. **Copy** copies it.
