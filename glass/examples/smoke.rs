@@ -10,6 +10,13 @@
 //!      step 1 can tell "let through" from "swallowed";
 //!   3. Esc: the pen goes away and clicks pass through again.
 //!
+//! Before Glass starts, one click must reach that window, so a desktop that can't take injected input
+//! (locked, or not the interactive session) fails as such rather than as Glass.
+//!
+//! What this can't show is the friend's ink under the click point: the overlay is left out of screen
+//! capture, and a screen read or PrintWindow from here gets no pixels of it. The ink is checked by a
+//! screenshot from outside Windows instead (the VM's own screen).
+//!
 //! Finally Glass is killed by its PID and must be gone, with its port closed. Needs a desktop session
 //! (SendInput, layered windows); everything is bounded by a 60 s budget. Run it with:
 //!   cargo build --release --locked --examples && target/release/examples/smoke.exe
@@ -129,6 +136,13 @@ mod smoke {
             ));
             self.origin = (primary.left, primary.top);
             start_target_window(&primary)?;
+            let middle = (primary.left + primary.w / 2, primary.top + primary.h / 2);
+            self.click("a click before Glass starts", middle, Click::Through).map_err(|e| {
+                format!(
+                    "the desktop, not Glass: {e}. Injected input doesn't reach this session's windows (a locked \
+                     screen, or no interactive desktop), so nothing here can say whether Glass lets clicks through."
+                )
+            })?;
 
             let (given, hold) = options()?;
             let exe = glass_exe(given)?;
