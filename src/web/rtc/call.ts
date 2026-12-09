@@ -60,6 +60,8 @@ export interface RemoteView {
 const MIC_FLAP_MS = 10_000;
 const MIC_GONE = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
 
+const removalDropped = (name: string): string => `${name} wasn't removed because the connection dropped. Try again.`;
+
 export interface CallView {
   phase: Phase;
   roomId: RoomId;
@@ -269,6 +271,7 @@ export class Call {
   private hostId: MemberId | null = null;
   private locked = false;
   private name = "";
+  private readonly pendingRemovals = new Map<MemberId, { name: string; resolve: (toast: string | null) => void }>();
   private noticeText: string | null = null;
   private noticeSeq = 0;
   /** Every `this.notice = …` goes through here, so a notice raised again gets a new number. */
@@ -336,6 +339,10 @@ export class Call {
       open: () => void this.onOpen(),
       message: (msg) => this.onMessage(msg),
       drop: () => {
+        if (this.pendingRemovals.size > 0) {
+          this.notice = [...this.pendingRemovals.values()].map(({ name }) => removalDropped(name)).join(" ");
+          this.cancelRemovals();
+        }
         if (this.phase === "in-call") this.setPhase("reconnecting");
         this.online = false;
         this.board.offline();
@@ -458,6 +465,7 @@ export class Call {
     this.goneTimers.clear();
     navigator.mediaDevices.removeEventListener("devicechange", this.onDeviceChange);
     this.sig.close();
+    this.cancelRemovals();
     for (const pending of [...this.pendingChat]) this.settleChat(pending, true);
     for (const id of [...this.remotes.keys()]) this.dropRemote(id);
     this.transfers.close();
@@ -637,8 +645,14 @@ export class Call {
         const id = msg.id;
         clearTimeout(this.goneTimers.get(id));
         this.goneTimers.delete(id);
-        if (msg.gone) this.transfers.memberGone(id);
-        else this.startGoneTimer(id);
+        if (msg.gone) {
+          this.transfers.memberGone(id);
+          const removal = this.pendingRemovals.get(id);
+          if (removal) {
+            this.pendingRemovals.delete(id);
+            removal.resolve(`${removal.name} was removed.`);
+          }
+        } else this.startGoneTimer(id);
         if (name !== undefined) this.leaveCue(name);
         this.emit();
         return;
@@ -699,8 +713,9 @@ export class Call {
         this.board.reply(msg);
         return;
       case "error": {
-        // not_host answers a lock request.
-        if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
+        // not_host answers a lock or removal request.
+        if (msg.code === "not_host") this.cancelRemovals();
+        else if (this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
           // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
           // the old page), so drop the token and don't let the lobby promise a held seat. The server
@@ -1536,9 +1551,24 @@ export class Call {
     this.sig.send({ t: "lock", locked });
   }
 
-  /** Host only: take a friend out of the room. They can come back with the link unless it's locked. */
-  remove(id: MemberId): void {
-    this.sig.send({ t: "remove", id });
+  /** Resolve with a toast once the server confirms the friend's departure. */
+  async remove(id: MemberId): Promise<string | null> {
+    const name = this.remotes.get(id)?.info.name;
+    if (name === undefined || this.pendingRemovals.has(id)) return null;
+    if (this.phase !== "in-call" || !this.sig.open) {
+      this.notice = removalDropped(name);
+      this.emit();
+      return null;
+    }
+    return new Promise((resolve) => {
+      this.pendingRemovals.set(id, { name, resolve });
+      this.sig.send({ t: "remove", id });
+    });
+  }
+
+  private cancelRemovals(): void {
+    for (const { resolve } of this.pendingRemovals.values()) resolve(null);
+    this.pendingRemovals.clear();
   }
 
   /** A friend's voice. Remembered by name, so it survives reconnects and the next call. */

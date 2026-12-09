@@ -503,12 +503,12 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               remove={view.isHost ? {
                 open: removing === m.id,
                 locked: view.locked,
+                connected: view.phase === "in-call",
                 onAsk: () => setMenu(removing === m.id ? null : { remove: m.id }),
                 onCancel: () => setMenu(null),
                 onConfirm: () => {
-                  call.remove(m.id);
                   setMenu(null);
-                  setToast(`${m.name} was removed.`);
+                  void call.remove(m.id).then((message) => { if (message) setToast(message); });
                 },
               } : undefined}
             />
@@ -949,7 +949,7 @@ interface SeatProps {
   volume?: number;
   onVolume?: (v: number) => void;
   /** The host's way to take this friend out, behind a check. */
-  remove?: { open: boolean; locked: boolean; onAsk: () => void; onCancel: () => void; onConfirm: () => void };
+  remove?: { open: boolean; locked: boolean; connected: boolean; onAsk: () => void; onCancel: () => void; onConfirm: () => void };
 }
 
 function Seat({ name, you, host, muted, deafened, sharing, connection, away = false, level, volume, onVolume, remove }: SeatProps) {
@@ -1001,11 +1001,14 @@ function Seat({ name, you, host, muted, deafened, sharing, connection, away = fa
       {remove && open && (
         <div class="menu leave-confirm seat-confirm" role="dialog" aria-labelledby={checkId} data-testid="remove-confirm">
           <p id={checkId} class="leave-confirm-text">
-            {remove.locked ? `Remove ${name}? The room is locked, so the link won't let them back in.` : `Remove ${name}? They can come back with the link unless you lock the room.`}
+            Remove {name}?{" "}
+            {!remove.connected
+              ? "Wait until you reconnect to the room to remove them."
+              : remove.locked ? "The room is locked, so the link won't let them back in." : "They can come back with the link unless you lock the room."}
           </p>
           <div class="leave-confirm-actions">
             <button ref={cancelRef} class="btn btn-ghost" data-testid="remove-cancel" onClick={remove.onCancel}>Cancel</button>
-            <button class="btn btn-leave" data-testid="remove-confirm-button" onClick={remove.onConfirm}>Remove</button>
+            <button class="btn btn-leave" data-testid="remove-confirm-button" disabled={!remove.connected} onClick={remove.onConfirm}>Remove</button>
           </div>
         </div>
       )}
