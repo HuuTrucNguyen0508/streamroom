@@ -2,21 +2,26 @@
 //! the person sharing their screen, and lets them draw there too. Their Streamroom tab and Glass talk
 //! over a loopback WebSocket.
 
-#[cfg(target_os = "linux")]
+// The Windows backend that drives the shared modules isn't built yet.
+#![cfg_attr(windows, allow(dead_code))]
+
+#[cfg(any(target_os = "linux", windows))]
 mod app;
 mod board;
 mod monitor;
 mod protocol;
 mod render;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod server;
 #[cfg(unix)]
 mod toggle;
 mod toolbar;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(windows)]
+mod win;
 
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::TcpListener;
 use std::process::ExitCode;
 
 const PORT: u16 = 47291;
@@ -64,7 +69,7 @@ fn main() -> ExitCode {
     if origins.is_empty() {
         return fail("give the Streamroom address with --origin");
     }
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)) {
+    let listener = match listen(PORT) {
         Ok(l) => l,
         Err(e) => {
             return fail(&format!("can't listen on 127.0.0.1:{PORT}: {e} (is Streamroom Glass already running?)"));
@@ -89,17 +94,36 @@ fn toggle() -> ExitCode {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn toggle() -> ExitCode {
+    eprintln!("streamroom-glass: on Windows, press Win+Alt+P to put the pen on or away");
+    ExitCode::FAILURE
+}
+
+#[cfg(not(any(unix, windows)))]
 fn toggle() -> ExitCode {
     fail("--toggle isn't available on this system yet")
 }
+
+#[cfg(not(windows))]
+fn listen(port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+}
+
+#[cfg(windows)]
+use win::listen;
 
 #[cfg(target_os = "linux")]
 fn run(listener: TcpListener, origins: Vec<String>, output: Option<String>) -> Result<(), String> {
     wayland::run(listener, origins, output)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn run(listener: TcpListener, origins: Vec<String>, output: Option<String>) -> Result<(), String> {
+    win::run(listener, origins, output)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn run(_: TcpListener, _: Vec<String>, _: Option<String>) -> Result<(), String> {
     Err("this build has no overlay for this system yet".into())
 }

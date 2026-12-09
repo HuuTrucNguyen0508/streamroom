@@ -555,6 +555,7 @@ dependencies = [
  "tiny-skia",
  "tungstenite",
  "wayland-client",
+ "windows-sys",
 ]
 
 [[package]]
