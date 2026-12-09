@@ -1147,12 +1147,12 @@ impl Glass {
     }
 
     /// Ends the run: the windows and the mouse capture go now, the tab hears the pen is off, and the
-    /// loop ends, after which the hidden window, and every hotkey with it, goes too.
+    /// loop ends, after which the hidden window, and every hotkey with it, goes too. `why` is the
+    /// run's error, which main prints.
     fn give_up(&mut self, why: String) {
         if self.exit.is_some() {
             return;
         }
-        log!("{why}");
         self.exit = Some(why);
         self.overlay = None;
         if self.pressed.take().is_some() {
