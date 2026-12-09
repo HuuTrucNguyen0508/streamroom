@@ -201,6 +201,7 @@ describe("kept boards in Rooms", () => {
       const { rooms } = setup(keeper);
       const a = join(rooms, "a");
       expect(notesOf(a.board)).toBe("");
+      expect(stored.has(ROOM)).toBe(false);
       expect(sent(writeNotes(rooms, "a", a.board, "fresh"), "a")).toContainEqual({ t: "board-reply", seq: 1, code: "ok" });
     }
     const throwing: BoardKeeper = {
@@ -214,6 +215,16 @@ describe("kept boards in Rooms", () => {
     writeNotes(rooms, "a", a.board, "still works");
     expect(sent(rooms.clearBoard("a"), "a")[0]).toMatchObject({ t: "error", code: "board_clear_failed" });
     expect(() => rooms.leave("a")).not.toThrow();
+  });
+
+  it("rejects a valid Yjs document with an invalid checklist", () => {
+    const doc = new Y.Doc();
+    const row = new Y.Map<unknown>();
+    for (const [field, value] of Object.entries({ id: "1", text: "A row", done: "no", by: "Ada", doneBy: null, pos: 1 })) row.set(field, value);
+    doc.getArray("items").push([row]);
+    const stored = Y.encodeStateAsUpdate(doc);
+    doc.destroy();
+    expect(restoredBoard(stored)).toBeNull();
   });
 
   it("compacts what it keeps under an author nobody can write as", () => {
@@ -293,9 +304,13 @@ describe("kept board files (Bun)", () => {
     expect(files.restore(ROOM)).toBeNull();
     writeFileSync(path, JSON.stringify({ v: BOARD_PROTOCOL_VERSION, visitedAt: 0, board: "!!" }));
     expect(files.restore(ROOM)).toBeNull();
+    writeFileSync(path, JSON.stringify({ v: BOARD_PROTOCOL_VERSION, visitedAt: 0, board: "A".repeat(400_000) }));
+    expect(files.restore(ROOM)).toBeNull();
+    expect(existsSync(path)).toBe(false);
     // A blob that decodes but isn't a board gives an empty one through Rooms.
     writeFileSync(path, JSON.stringify({ v: BOARD_PROTOCOL_VERSION, visitedAt: 0, board: toBase64(Uint8Array.of(9, 9, 9, 9)) }));
     expect(notesOf(join(setup(files).rooms, "a").board)).toBe("");
+    expect(existsSync(path)).toBe(false);
   });
 
   it("knows a usable record", () => {

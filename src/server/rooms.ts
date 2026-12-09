@@ -541,7 +541,10 @@ export class Rooms {
     try {
       if (!this.boards?.keeps(roomId)) return null;
       const bytes = this.boards.restore(roomId);
-      return bytes ? restoredBoard(bytes) : null;
+      if (!bytes) return null;
+      const board = restoredBoard(bytes);
+      if (!board) this.boards.clear(roomId);
+      return board;
     } catch {
       return null;
     }
@@ -894,9 +897,9 @@ export class Rooms {
   }
 }
 
-function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof voteChangeProblem>[2]): { problem: BoardRejection } | { problem: null; polls: PollRecord[] } {
-  const invalid = { problem: { code: "board_invalid", message: "The board couldn't apply that change." } as const };
-  const full = (message: string) => ({ problem: { code: "board_full", message } as const });
+function boardStructureProblem(doc: Y.Doc): BoardRejection | null {
+  const invalid = { code: "board_invalid", message: "The board couldn't apply that change." } as const;
+  const full = (message: string): BoardRejection => ({ code: "board_full", message });
   if (doc.store.pendingStructs || doc.store.pendingDs) return invalid;
   for (const root of doc.share.keys()) if (root !== "items" && root !== "notes" && root !== "votes") return invalid;
 
@@ -941,7 +944,12 @@ function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof 
     if (text.length > MAX_ITEM_TEXT) return full(`An item can be ${MAX_ITEM_TEXT} characters long.`);
     ids.add(id);
   }
+  return null;
+}
 
+function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof voteChangeProblem>[2]): { problem: BoardRejection } | { problem: null; polls: PollRecord[] } {
+  const structure = boardStructureProblem(doc);
+  if (structure) return { problem: structure };
   const polls = readPolls(doc);
   if (!Array.isArray(polls)) return { problem: polls };
   const problem = voteChangeProblem(before, polls, author);
@@ -1219,16 +1227,14 @@ export function boardToKeep(encoded: Uint8Array): Uint8Array | null {
 
 /**
  * A kept board read back from storage, compacted under a fresh author, or null if it can't be trusted:
- * too big, not a whole Yjs update, or votes the board wouldn't accept. A bad blob means an empty board.
+ * too big, an incomplete Yjs update, or content the board would reject.
  */
 export function restoredBoard(bytes: Uint8Array): { encoded: Uint8Array; client: number } | null {
   if (bytes.byteLength > MAX_BOARD_STATE_BYTES) return null;
   const doc = new Y.Doc();
   try {
     Y.applyUpdate(doc, bytes);
-    // Missing structs or deletes mean the blob was cut short or isn't ours.
-    if (doc.store.pendingStructs !== null || doc.store.pendingDs !== null) return null;
-    if (!Array.isArray(readPolls(doc))) return null;
+    if (boardStructureProblem(doc) || !Array.isArray(readPolls(doc))) return null;
     const compacted = compactBoard(doc);
     return compacted.encoded.byteLength > MAX_BOARD_STATE_BYTES ? null : compacted;
   } catch {

@@ -1,8 +1,8 @@
 // Bun's BoardKeeper: one JSON file per kept room next to ROOMS_FILE, written atomically.
 
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fromBase64, toBase64 } from "../shared/board.ts";
+import { BOARD_MAX_UPDATE_BASE64, fromBase64, isBoardUpdate, toBase64 } from "../shared/board.ts";
 import { isRoomId, type RoomId } from "../shared/protocol.ts";
 import { keptBoardMeta, keptBoardUsable } from "./kept-boards.ts";
 import type { BoardKeeper } from "./rooms.ts";
@@ -52,17 +52,22 @@ export class BoardFiles implements BoardKeeper {
   }
 
   private path(roomId: RoomId): string {
+    if (!isRoomId(roomId)) throw new TypeError("Invalid room id");
     return join(this.dir, `${roomId}.json`);
   }
 
   /** The stored board, or null. A stale or unreadable file is deleted. */
   private read(roomId: RoomId): Uint8Array | null {
-    let text: string;
-    try { text = readFileSync(this.path(roomId), "utf8"); } catch { return null; }
+    const path = this.path(roomId);
+    const file = statSync(path, { throwIfNoEntry: false });
+    if (!file?.isFile()) return null;
+
     let board: Uint8Array | null = null;
     try {
-      const record: unknown = JSON.parse(text);
-      if (keptBoardUsable(record, this.now()) && "board" in record && typeof record.board === "string") board = fromBase64(record.board);
+      if (file.size <= BOARD_MAX_UPDATE_BASE64 + 128) {
+        const record: unknown = JSON.parse(readFileSync(path, "utf8"));
+        if (keptBoardUsable(record, this.now()) && "board" in record && isBoardUpdate(record.board)) board = fromBase64(record.board);
+      }
     } catch {
       // Unreadable: dropped below.
     }
