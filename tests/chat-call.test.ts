@@ -1084,13 +1084,23 @@ describe("share audio and strain", () => {
   const watchStrain = async (call: Call) => {
     let reason = "bandwidth";
     let reads = 0;
+    let active = true;
     const link = fakeLink();
     let held: Promise<void> | null = null;
-    const video = (): Transceiver & { sender: { getStats(): Promise<Map<string, object>> } } => ({ sender: Object.assign(transceiver({ kind: "video" }).sender, { getStats: async () => { reads++; if (held) await held; return new Map([["o", { type: "outbound-rtp", kind: "video", qualityLimitationReason: reason }]]); } }) });
+    const video = () => ({
+      sender: Object.assign(transceiver({ kind: "video" }).sender, {
+        getParameters: () => ({ encodings: [{ active }] }),
+        getStats: async () => {
+          reads++;
+          if (held) await held;
+          return new Map([["o", { type: "outbound-rtp", kind: "video", qualityLimitationReason: reason }]]);
+        },
+      }),
+    });
     const senders: Senders = { mic: null, screen: [video()], screenAudio: null };
     sendersOf(call).set(link, senders);
     (call as unknown as { remotes: Map<string, unknown> }).remotes.set("sam", { info: { id: "sam", name: "Sam", state: { muted: false, hasMic: false, share: null } }, link, streams: new Map(), volume: 1, shareVolume: 1, shareStreams: new Set(), meter: null });
-    return { setReason: (r: string) => { reason = r; }, reads: () => reads, reconnect: () => { senders.screen = [video()]; }, hold: (p: Promise<void> | null) => { held = p; }, link };
+    return { setReason: (r: string) => { reason = r; }, setActive: (a: boolean) => { active = a; }, reads: () => reads, reconnect: () => { senders.screen = [video()]; }, hold: (p: Promise<void> | null) => { held = p; }, link };
   };
   const startSharing = async (call: Call) => {
     const sharing = shareWith(call);
@@ -1203,16 +1213,25 @@ describe("share audio and strain", () => {
     call.leave();
   });
 
-  it("doesn't judge a friend who watches another share", async () => {
+  it("judges the applied sender state even when the requested watch state differs", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
     const call = setup();
     await startSharing(call);
     const sam = await watchStrain(call);
-    signal.events!.message({ t: "member-state", id: "sam" as MemberId, state: { muted: false, hasMic: false, share: null, watching: "someone-else" } });
+    const watch = (watching: string) => signal.events!.message({ t: "member-state", id: "sam" as MemberId, state: { muted: false, hasMic: false, share: null, watching } });
+    // A failed resume has left the sender paused.
+    sam.setActive(false);
+    watch(call.view.localScreen!.id);
     await vi.advanceTimersByTimeAsync(40_000);
     expect(sam.reads()).toBe(0);
     expect(call.view.shareStrain).toBeNull();
+    // A failed pause leaves the sender active, so its strain still matters.
+    sam.setActive(true);
+    watch("someone-else");
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(sam.reads()).toBeGreaterThan(0);
+    expect(call.view.shareStrain).toMatchObject({ names: ["Sam"] });
     call.leave();
   });
 

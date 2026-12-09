@@ -1370,8 +1370,8 @@ export class Call {
         const link = remote.link;
         const s = link ? this.senders.get(link) : undefined;
         const video = s?.screen.find((t) => t !== s.screenAudio && t.sender.track?.kind === "video");
-        // A friend watching another share gets no picture from us, so it can't be lowered.
-        if (!link || !video || !this.watchesMyShare(remote)) return;
+        // A paused sender has no picture to lower. The last requested change can have failed.
+        if (!link || !video || video.sender.getParameters().encodings[0]?.active === false) return;
         names.set(video, remote.info.name);
         reasons.set(video, undefined);
         // A blip doesn't count either way. A longer outage (the link restarts ICE after 4 s, keeping

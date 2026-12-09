@@ -266,39 +266,22 @@ export class PeerLink {
 
   private async applySendParametersNow(): Promise<void> {
     if (this.closed) return;
-    for (const { transceiver, options } of this.outgoing) {
+    for (const entry of this.outgoing) {
+      const { transceiver, options } = entry;
       const sender = transceiver.sender;
       if (!sender.track || transceiver.currentDirection === "stopped") continue;
-      const params = sender.getParameters() as RTCRtpSendParameters & { degradationPreference?: DegradationPreference };
-      if (!params.encodings || params.encodings.length === 0) continue;
-      let changed = false;
-      const active = options.active ?? true;
-      for (const enc of params.encodings) {
-        if (enc.active !== active) {
-          enc.active = active;
-          changed = true;
-        }
-        if (enc.maxBitrate !== options.maxBitrate) {
-          enc.maxBitrate = options.maxBitrate;
-          changed = true;
-        }
-        if (options.maxFramerate !== undefined && enc.maxFramerate !== options.maxFramerate) {
-          enc.maxFramerate = options.maxFramerate;
-          changed = true;
-        }
-      }
-      if (options.degradation && params.degradationPreference !== options.degradation) {
-        params.degradationPreference = options.degradation;
-        changed = true;
-      }
-      if (!changed) continue;
+      const params = nextSendParameters(sender, options);
+      if (!params) continue;
       try {
         await sender.setParameters(params);
       } catch {
-        // Older browsers reject degradationPreference; keep the bitrate cap at least.
+        if (this.closed) return;
+        if (!this.outgoing.has(entry)) continue;
+        // A rejected update can consume its transaction. Retry with fresh parameters and omit the
+        // degradation preference, which some browsers reject.
         try {
-          delete params.degradationPreference;
-          await sender.setParameters(params);
+          const retry = nextSendParameters(sender, entry.options, true);
+          if (retry) await sender.setParameters(retry);
         } catch (err) {
           console.warn(`[${this.remoteId}] setParameters failed`, err);
         }
@@ -323,4 +306,31 @@ export class PeerLink {
     this.pc.ondatachannel = null;
     this.pc.close();
   }
+}
+
+function nextSendParameters(sender: RTCRtpSender, options: SendOptions, omitDegradation = false): RTCRtpSendParameters | undefined {
+  const params = sender.getParameters() as RTCRtpSendParameters & { degradationPreference?: DegradationPreference };
+  if (!params.encodings?.length) return;
+  let changed = false;
+  const active = options.active ?? true;
+  for (const enc of params.encodings) {
+    if (enc.active !== active) {
+      enc.active = active;
+      changed = true;
+    }
+    if (enc.maxBitrate !== options.maxBitrate) {
+      enc.maxBitrate = options.maxBitrate;
+      changed = true;
+    }
+    if (options.maxFramerate !== undefined && enc.maxFramerate !== options.maxFramerate) {
+      enc.maxFramerate = options.maxFramerate;
+      changed = true;
+    }
+  }
+  if (omitDegradation) delete params.degradationPreference;
+  else if (options.degradation && params.degradationPreference !== options.degradation) {
+    params.degradationPreference = options.degradation;
+    changed = true;
+  }
+  return changed ? params : undefined;
 }
