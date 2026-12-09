@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { JOIN_BURST, JOIN_REFILL_MS, Rooms, type Effect } from "../src/server/rooms.ts";
-import { CHAT_HISTORY, CHAT_HISTORY_BYTES, MAX_CHAT_TEXT, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
+import { CHAT_HISTORY, CHAT_HISTORY_BYTES, MAX_CHAT_TEXT, RESUME_GRACE_MS, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const OTHER = "BBBBBBBBBBBBBBBBBBBBBB" as RoomId;
@@ -620,13 +620,27 @@ describe("the host removes someone", () => {
     expect(rooms.remove("a", b.memberId)).toEqual([]);
   });
 
+  it.each(["connected", "away"])("rejects both resume tokens after removing someone who is %s and the grace expires", (presence) => {
+    const { rooms, now } = setup();
+    joinOk(rooms, "a");
+    const previous = joinOk(rooms, "b");
+    const current = joinOk(rooms, "b2", ROOM, previous.joined.resume);
+    if (presence === "away") rooms.leave("b2");
+    rooms.remove("a", current.memberId);
+    now.t += RESUME_GRACE_MS + 1;
+    rooms.sweep();
+    expect(rooms.join("b3", ROOM, "B", state, current.joined.resume, true)).toMatchObject({ ok: false, error: "removed" });
+    expect(rooms.join("b4", ROOM, "B", state, previous.joined.resume, true)).toMatchObject({ ok: false, error: "removed" });
+  });
+
   it("doesn't carry the bar into a room started again at the invite", () => {
     const { rooms } = setup();
     joinOk(rooms, "a");
-    const b = joinOk(rooms, "b");
-    rooms.remove("a", b.memberId);
-    rooms.leave("b");
+    const previous = joinOk(rooms, "b");
+    const current = joinOk(rooms, "b2", ROOM, previous.joined.resume);
+    rooms.remove("a", current.memberId);
     rooms.leave("a", true); // the room empties
-    expect(rooms.join("b2", ROOM, "B", state, b.joined.resume)).toMatchObject({ ok: true });
+    expect(rooms.join("b3", ROOM, "B", state, current.joined.resume)).toMatchObject({ ok: true });
+    expect(rooms.join("b4", ROOM, "B", state, previous.joined.resume)).toMatchObject({ ok: true });
   });
 });

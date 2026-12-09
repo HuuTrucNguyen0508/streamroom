@@ -168,6 +168,7 @@ interface Room {
   members: Member[];
   hostId: MemberId | null;
   locked: boolean;
+  revoked: Set<string>;
   /** Oldest first. Lives only as long as the room has members. */
   chat: { entry: ChatEntry; bytes: number }[];
   chatBytes: number;
@@ -201,8 +202,6 @@ interface Departed {
   wasHost: boolean;
   /** True after an unclean drop: open-vote ballots stay until the resume grace expires. */
   away: boolean;
-  /** The host removed them: the token turns away the reconnect an older client makes anyway. */
-  removed: boolean;
   voter: string | null;
   buckets: Buckets;
   roomId: RoomId;
@@ -272,6 +271,9 @@ export class Rooms {
    * `voterSecret` stays with the browser across tabs and reloads; ballots are keyed by a hash of it.
    */
   join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string, boardVersion = BOARD_PROTOCOL_VERSION): JoinOutcome {
+    if (resume !== null && this.rooms.get(roomId)?.revoked.has(resume)) {
+      return { ok: false, error: "removed", effects: [] };
+    }
     const expired = this.pruneDeparted();
     const now = this.now();
     let connState = this.connBuckets.get(conn);
@@ -285,8 +287,6 @@ export class Rooms {
     if (this.byConn.has(conn)) effects.push(...this.leaveMember(conn));
 
     let room = this.rooms.get(roomId);
-    const barred = resume === null ? undefined : this.departed.get(resume);
-    if (barred?.removed && barred.roomId === roomId && barred.instance === room?.instance) return { ok: false, error: "removed", effects };
     let inheritHost = false;
     let mayPassLock = false;
     let buckets: Buckets | undefined;
@@ -341,7 +341,7 @@ export class Rooms {
       if (room.locked && !mayPassLock) return { ok: false, error: "locked", effects };
     } else {
       room = {
-        id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
+        id: roomId, members: [], hostId: null, locked: false, revoked: new Set(), chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
           encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(), staged: new Map(),
           ballotSeq: 0, voterBallotRev: new Map(), ballotRevEvicted: false,
@@ -426,7 +426,7 @@ export class Rooms {
     const claimed = [...this.departed.values()].some((d) => d.wasHost && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
     const record: Departed = {
       tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate && !claimed,
-      away: !deliberate, removed: false, voter: member.voter, buckets: member.buckets, roomId: room.id, expiresAt: now + this.resumeGraceMs,
+      away: !deliberate, voter: member.voter, buckets: member.buckets, roomId: room.id, expiresAt: now + this.resumeGraceMs,
     };
     for (const token of tokens) this.departed.set(token, record);
 
@@ -482,14 +482,17 @@ export class Rooms {
         ...this.leaveMember(target.conn, true),
         { kind: "close", to: target.conn, reason: "removed" },
       ];
-      this.departed.get(target.resume)!.removed = true;
+      room.revoked.add(target.resume);
+      if (target.previousResume !== null) room.revoked.add(target.previousResume);
+      this.spend(target.resume);
       return effects;
     }
     const away = [...this.departed.values()].find((d) => d.away && d.id === id && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
     if (!away) return [];
-    away.away = false;
-    away.wasHost = false;
-    away.removed = true;
+    for (const token of away.tokens) {
+      room.revoked.add(token);
+      this.departed.delete(token);
+    }
     const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id, gone: true } }));
     if (away.voter !== null) effects.push(...this.withdrawOpenBallots(room, [away.voter], now));
     return effects;
