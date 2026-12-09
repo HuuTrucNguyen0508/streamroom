@@ -1112,7 +1112,7 @@ describe("share audio and strain", () => {
     await vi.advanceTimersByTimeAsync(38_000);
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(call.view.shareStrain).toMatchObject({ lower: ["text"] });
+    expect(call.view.shareStrain).toMatchObject({ lower: ["text", "saver"] });
     sam.setReason("none");
     await vi.advanceTimersByTimeAsync(10_000);
     expect(call.view.shareStrain).toBeNull();
@@ -1162,7 +1162,7 @@ describe("share audio and strain", () => {
     await vi.advanceTimersByTimeAsync(28_000);
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(call.view.shareStrain).toMatchObject({ lower: ["text"] });
+    expect(call.view.shareStrain).toMatchObject({ lower: ["text", "saver"] });
     call.leave();
   });
 

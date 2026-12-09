@@ -85,7 +85,8 @@ export function newRoomId(): RoomId {
   return randomId(16) as RoomId;
 }
 
-export const PRESET_IDS = ["text", "motion", "max"] as const;
+/** Lightest first, as the share menu lists them. */
+export const PRESET_IDS = ["saver", "text", "motion", "max"] as const;
 export type PresetId = (typeof PRESET_IDS)[number];
 
 /** What a member tells the room about itself. Media flows peer-to-peer; this is just presence. */

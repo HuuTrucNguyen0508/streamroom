@@ -1095,7 +1095,7 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
         <p class="share-audio-warning">{strainNote(strain, preset)}</p>
         <div class="share-strain-actions">
           {strain.lower.map((lower) => (
-            // One way down is the obvious move; two (from Max) are equal choices.
+            // One way down is the obvious move; two (from Max or Motion) are equal choices.
             <button key={lower} class={strain.lower.length === 1 ? "btn btn-primary btn-sm" : "btn btn-sm"} data-testid={`share-strain-${lower}`} disabled={busy} onClick={() => {
               keepFocus();
               setBusy(true); void call.setSharePreset(lower).catch(() => onError("Couldn't change the quality. Stop sharing and share again to pick another.")).finally(() => setBusy(false));

@@ -50,6 +50,26 @@ test("the share-strain note: its step-down, and keyboard focus when it goes away
     await expect.poll(() => page.evaluate(() => (window as unknown as { __streamroom: { view: { self: { share: { preset: string } | null } } } }).__streamroom.view.self.share?.preset)).toBe("motion");
     await expect(note).toHaveCount(0);
     await expect(page.getByTestId("share-quality")).toBeFocused();
+
+    // From Motion, Text and code comes first, then Saver.
+    const strainAt = (lower: string[]) => page.evaluate((l) => {
+      const call = (window as unknown as { __streamroom: { shareStrain: unknown; emit(): void } }).__streamroom;
+      call.shareStrain = { names: ["Ben"], everyone: true, reason: "bandwidth", lower: l };
+      call.emit();
+    }, lower);
+    const preset = () => page.evaluate(() => (window as unknown as { __streamroom: { view: { self: { share: { preset: string } | null } } } }).__streamroom.view.self.share?.preset);
+    await strainAt(["text", "saver"]);
+    await expect(note.getByRole("button", { name: /^Switch to/ })).toHaveText(["Switch to Text and code", "Switch to Saver"]);
+    await page.getByTestId("share-strain-text").click();
+    await expect.poll(preset).toBe("text");
+
+    // From Text and code, Saver is the one way down.
+    await strainAt(["saver"]);
+    await expect(note.getByRole("button", { name: /^Switch to/ })).toHaveText(["Switch to Saver"]);
+    await expect(page.getByTestId("share-strain-saver")).toHaveClass(/btn-primary/);
+    await page.getByTestId("share-strain-saver").click();
+    await expect.poll(preset).toBe("saver");
+    await expect(note).toHaveCount(0);
   } finally {
     await context.close();
   }
