@@ -40,6 +40,9 @@ pub struct Renderer {
     /// until the new one is whole instead of the board blanking and filling back in.
     rebuild: Option<(Pixmap, Vec<StrokeKey>)>,
     suffix: Suffix,
+    /// Tests turn the second picture off to take the low-memory path.
+    #[cfg(test)]
+    no_spare: bool,
 }
 
 /// Closed strokes in start order, up to the first open one.
@@ -79,7 +82,14 @@ struct StrokeKey {
 
 impl Renderer {
     pub fn new(font: Option<FontVec>) -> Self {
-        Self { font, ink: None, rebuild: None, suffix: Suffix::default() }
+        Self {
+            font,
+            ink: None,
+            rebuild: None,
+            suffix: Suffix::default(),
+            #[cfg(test)]
+            no_spare: false,
+        }
     }
 
     pub fn clear_ink_cache(&mut self) {
@@ -135,13 +145,18 @@ impl Renderer {
                 keys.clear();
             }
             if self.rebuild.is_none() {
-                self.rebuild = Pixmap::new(size.0, size.1).map(|pixels| (pixels, Vec::new()));
+                let spare = Pixmap::new(size.0, size.1);
+                #[cfg(test)]
+                let spare = spare.filter(|_| !self.no_spare);
+                self.rebuild = spare.map(|pixels| (pixels, Vec::new()));
             }
             match self.rebuild.as_mut() {
-                // No memory for a second picture: start over in place.
+                // No memory for a second picture: start over in place. The last finished suffix
+                // picture was painted over the old prefix, so it can't stand in once this is done.
                 None => {
                     ink.pixels.fill(Color::TRANSPARENT);
                     ink.strokes.clear();
+                    self.suffix.shown = None;
                 }
                 Some((pixels, keys)) => {
                     for (key, stroke) in &ordered[keys.len()..closed] {
@@ -827,6 +842,63 @@ mod tests {
             assert!(keeps(&pixmap, &whole), "frame {frames} after undo lost ink");
         }
         assert_eq!(pixmap, whole);
+    }
+
+    #[test]
+    fn a_finished_suffix_picture_never_outlives_the_prefix_or_scale_it_was_painted_on() {
+        let size = 400;
+        let (red, green, blue) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        let frame = |r: &mut Renderer, b: &Board, px: &mut Pixmap, scale| {
+            let marks = b.visible(0.0, None, None);
+            r.paint(px, &Scene { marks: &marks, provisional: &[], toolbar: None }, scale)
+        };
+        let settle = |r: &mut Renderer, b: &Board, px: &mut Pixmap, scale| {
+            let mut frames = 0;
+            while frame(r, b, px, scale) {
+                frames += 1;
+                assert!(frames < 1000, "never settled");
+            }
+        };
+        let full = |b: &Board, scale| {
+            let mut px = Pixmap::new(size, size).unwrap();
+            settle(&mut Renderer::new(None), b, &mut px, scale);
+            px
+        };
+        for no_spare in [false, true] {
+            // Alice's closed stroke is the whole prefix; Bob's open stroke starts the suffix, and
+            // Carol's heavy ink after it takes a suffix job over several frames.
+            let mut board = Board::default();
+            assert!(board.apply("alice000", "", red, Mark::Down { g: 1, x: 0.1, y: 0.3 }, 0.0));
+            assert!(board.apply("alice000", "", red, Mark::Line { g: 1, x: 0.9, y: 0.3 }, 0.0));
+            assert!(board.apply("alice000", "", red, Mark::Up { g: 1 }, 0.0));
+            board.apply("alice000", "", red, Mark::Leave, 0.0);
+            assert!(board.apply("bob00000", "", green, Mark::Down { g: 1, x: 0.5, y: 0.05 }, 0.0));
+            assert!(board.apply("bob00000", "", green, Mark::Line { g: 1, x: 0.5, y: 0.1 }, 0.0));
+            board.apply("bob00000", "", green, Mark::Leave, 0.0);
+            for g in 1..=180 {
+                let y = 0.4 + g as f32 / 400.0;
+                let points = (0..200).flat_map(|i| [i as f32 / 200.0, y + (i as f32 * 0.3).sin() * 0.01]).collect();
+                assert!(board.apply("carol000", "", blue, Mark::Pts { g, new: true, points }, 0.0));
+                assert!(board.apply("carol000", "", blue, Mark::Up { g }, 0.0));
+            }
+            let mut renderer = Renderer::new(None);
+            renderer.no_spare = no_spare;
+            let mut pixmap = Pixmap::new(size, size).unwrap();
+            settle(&mut renderer, &board, &mut pixmap, 1.0);
+            assert!(renderer.suffix.shown.is_some(), "the suffix should be heavy enough to need a job");
+            assert_eq!(pixmap, full(&board, 1.0));
+
+            // Alice undoes her stroke: the prefix empties, the suffix is unchanged.
+            assert!(board.apply("alice000", "", red, Mark::Undo, 0.0));
+            assert!(!board.has_ink("alice000"));
+            settle(&mut renderer, &board, &mut pixmap, 1.0);
+            assert_eq!(pixmap, full(&board, 1.0), "undone prefix ink stayed up (no_spare {no_spare})");
+            assert_eq!(pixmap.pixel(200, 120).unwrap().alpha(), 0);
+
+            // The monitor's scale changes at the same buffer size.
+            settle(&mut renderer, &board, &mut pixmap, 2.0);
+            assert_eq!(pixmap, full(&board, 2.0), "old scale's picture stayed up (no_spare {no_spare})");
+        }
     }
 
     #[test]
