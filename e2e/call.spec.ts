@@ -157,7 +157,7 @@ test("three friends: voice, simultaneous screen shares, presets, full room, lock
   expect(copied).not.toMatch(/\b\d{1,3}(?:\.\d{1,3}){3}\b/);
   const snapshot = JSON.parse(copied) as { phase: string; friends: { name: string; connection: string; route: { local: string } }[] };
   expect(snapshot.phase).toBe("in-call");
-  expect(snapshot.friends.map((f) => f.name).sort()).toEqual(["Ada", "Ben"]);
+  expect(snapshot.friends.map((f) => f.name)).toEqual(["Friend 1", "Friend 2"]);
   for (const f of snapshot.friends) expect(f.connection).toBe("connected");
   await expect(copyDiagnostics).toHaveText("Copy diagnostics", { timeout: 5000 });
   // A refused clipboard shows the snapshot to copy by hand.

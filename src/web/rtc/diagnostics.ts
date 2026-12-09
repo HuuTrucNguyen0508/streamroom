@@ -16,12 +16,12 @@ export interface DiagnosticsInput {
 const round = (n: number | null, digits = 0): number | null => (n === null ? null : Number(n.toFixed(digits)));
 
 function stream(s: StreamStats) {
+  const codec = s.codecFormat;
   return {
     direction: s.direction,
     kind: s.kind,
     label: s.label,
-    codec: s.codec,
-    codecDetail: s.codecDetail,
+    codec: codec ? { mimeType: codec.mimeType, clockRate: codec.clockRate, channels: codec.channels } : null,
     frame: s.kind === "video" ? { width: s.width, height: s.height, fps: round(s.fps, 1) } : null,
     bitrateKbps: round(s.bitrateKbps),
     maxBitrateKbps: round(s.maxBitrateKbps),
@@ -38,8 +38,8 @@ export function diagnostics({ at, userAgent, phase, relayOnly, self, peers }: Di
     phase,
     relayOnly,
     you: { muted: self.muted, deafened: self.deafened === true, hasMic: self.hasMic, sharing: self.share?.preset ?? null },
-    friends: peers.map((p) => ({
-      name: p.name,
+    friends: peers.map((p, index) => ({
+      name: `Friend ${index + 1}`,
       connection: p.connection,
       route: { local: p.localCandidate, remote: p.remoteCandidate, protocol: p.protocol },
       rttMs: round(p.rttMs),
