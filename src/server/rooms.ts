@@ -1235,6 +1235,13 @@ export function restoredBoard(bytes: Uint8Array): { encoded: Uint8Array; client:
   try {
     Y.applyUpdate(doc, bytes);
     if (boardStructureProblem(doc) || !Array.isArray(readPolls(doc))) return null;
+    // A restore starts a new room lifetime. Open ballots only count while the voter is present.
+    doc.transact(() => {
+      for (const vote of doc.getArray<Y.Map<unknown>>("votes").toArray()) {
+        if (vote.get("closed") === true) continue;
+        for (const key of vote.keys()) if (key.startsWith(BALLOT_PREFIX)) vote.delete(key);
+      }
+    });
     const compacted = compactBoard(doc);
     return compacted.encoded.byteLength > MAX_BOARD_STATE_BYTES ? null : compacted;
   } catch {

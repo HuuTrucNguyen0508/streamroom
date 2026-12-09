@@ -8,6 +8,7 @@ import { KEPT_BOARD_MS, keptBoardUsable } from "../src/server/kept-boards.ts";
 import { Rooms, boardToKeep, restoredBoard, type BoardKeeper, type Effect } from "../src/server/rooms.ts";
 import { SignalingSession } from "../src/server/signaling.ts";
 import { BOARD_PROTOCOL_VERSION, fromBase64, toBase64 } from "../src/shared/board.ts";
+import { BALLOT_PREFIX, voterKey } from "../src/shared/votes.ts";
 import { parseClientMessage, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
@@ -225,6 +226,30 @@ describe("kept boards in Rooms", () => {
     const stored = Y.encodeStateAsUpdate(doc);
     doc.destroy();
     expect(restoredBoard(stored)).toBeNull();
+  });
+
+  it("restores open votes without ballots and preserves the closed results", () => {
+    const doc = new Y.Doc();
+    const voter = voterKey(ROOM, "AAAAAAAAAAAAAAAAAAAAAA");
+    const ballot = BALLOT_PREFIX + voter;
+    for (const closed of [false, true]) {
+      const poll = new Y.Map<unknown>();
+      for (const [field, value] of Object.entries({
+        id: closed ? "closed" : "open", question: "Play again?", creator: voter, by: "Ada",
+        options: [{ id: "yes", text: "Yes" }, { id: "no", text: "No" }],
+        closed, closedBy: closed ? "Ada" : null, [ballot]: { option: "yes", name: "Ada", ver: "abcdefgh" },
+      })) poll.set(field, value);
+      doc.getArray("votes").push([poll]);
+    }
+    const restored = restoredBoard(Y.encodeStateAsUpdate(doc))!;
+    doc.destroy();
+
+    const fresh = new Y.Doc();
+    Y.applyUpdate(fresh, restored.encoded);
+    const [open, closed] = fresh.getArray<Y.Map<unknown>>("votes").toArray();
+    expect(open?.has(ballot)).toBe(false);
+    expect(closed?.get(ballot)).toMatchObject({ option: "yes", name: "Ada" });
+    fresh.destroy();
   });
 
   it("compacts what it keeps under an author nobody can write as", () => {
