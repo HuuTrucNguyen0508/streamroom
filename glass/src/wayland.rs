@@ -479,7 +479,9 @@ impl Glass {
             }
         }
         let waiting = self.overlay.as_ref().is_none_or(|o| o.frame_pending || o.size.is_none());
-        let (paint, deadline) = frame_work(waiting, self.dirty || self.app.board.animating(), self.app.next_wake());
+        let ask = matches!(wanted.clicks, Clicks::Toolbar(_)) && self.app.consent_due();
+        let (paint, deadline) =
+            frame_work(waiting, self.dirty || self.app.board.animating() || ask, self.app.next_wake());
         self.wake_at(deadline, now);
         self.send_outgoing();
         if paint {
@@ -572,13 +574,18 @@ impl Glass {
             surface.damage_buffer(0, 0, pw as i32, ph as i32);
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             overlay.layer.commit();
-            let consent_shown = matches!(wanted.clicks, Clicks::Toolbar(_)) && overlay.applied.clicks != wanted.clicks;
+            // A new bar, or a new ask on the bar already up.
+            let consent_shown = matches!(wanted.clicks, Clicks::Toolbar(_))
+                && (overlay.applied.clicks != wanted.clicks || self.app.consent_due());
             let capture_started = wanted.clicks == Clicks::All && overlay.applied.clicks != Clicks::All;
             overlay.applied = wanted;
             overlay.frame_pending = true;
             self.dirty = ink_pending;
             if consent_shown {
-                self.app.consent_shown(now);
+                // The grace runs from when the frame is out, not from before it was painted.
+                let _ = self.conn.flush();
+                let shown = self.now();
+                self.app.consent_shown(shown);
             }
             if capture_started {
                 let _ = self.conn.flush();

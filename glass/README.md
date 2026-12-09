@@ -39,7 +39,7 @@ Stop it with Ctrl+C. Stopping it, closing the tab or stopping the share clears t
 
 Once your marks show on the desktop, open the pen in either of two ways:
 
-- Select **Pen on desktop** on your own share in Streamroom. The first time for each Streamroom tab, a **Start drawing** button appears at the top of your screen; click it to let that tab open the pen. After that, the button in Streamroom opens it straight away, until the tab reloads or reconnects to Glass. If you leave **Start drawing** alone, it goes away after 20 seconds.
+- Select **Pen on desktop** on your own share in Streamroom. The first time for each Streamroom tab, a **Start drawing** button appears at the top of your screen; click it to let that tab open the pen. After that, the button in Streamroom opens it straight away, until the tab reloads or reconnects to Glass. If you leave **Start drawing** alone, it goes away after 20 seconds. It ignores clicks for its first half second on the screen, so a click meant for whatever was there can't start the pen. Once it goes away unanswered, the tab can't bring it back for 3 seconds, so it can't stay on your screen by asking again and again; select **Pen on desktop** again after that.
 - Run `streamroom-glass --toggle`, best from a keyboard shortcut. It opens the pen, or puts it away if it's open. In Hyprland, add this to `hyprland.conf`:
 
   ```

@@ -1028,7 +1028,10 @@ impl Glass {
         let bar = self.toolbar();
         let wanted = self.wanted(bar.as_ref());
         let repaint = |g: &Self| {
-            g.overlay.as_ref().is_some_and(|o| g.dirty || g.app.board.animating() || o.applied != wanted || !o.shown)
+            let ask = matches!(wanted, Capture::Bar(_)) && g.app.consent_due();
+            g.overlay
+                .as_ref()
+                .is_some_and(|o| g.dirty || g.app.board.animating() || o.applied != wanted || !o.shown || ask)
         };
         if repaint(self) && now >= overlay::frame_due(self.last_paint) {
             match self.draw(now, bar.as_ref(), wanted) {
@@ -1255,14 +1258,17 @@ impl Glass {
             o.shown = true;
         }
         let capture_started = wanted == Capture::All && o.applied != Capture::All;
-        let consent_shown = matches!(wanted, Capture::Bar(_)) && o.applied != wanted;
+        // A new bar, or a new ask on the bar already up.
+        let consent_shown = matches!(wanted, Capture::Bar(_)) && (o.applied != wanted || self.app.consent_due());
         if wanted != o.applied {
             o.apply(wanted)?;
         }
         self.dirty = ink_pending;
         self.last_paint = Some(now);
         if consent_shown {
-            self.app.consent_shown(now);
+            // The grace runs from when it's up, not from before it was painted.
+            let shown = self.now();
+            self.app.consent_shown(shown);
         }
         if capture_started {
             self.app.pen_capture_committed();
