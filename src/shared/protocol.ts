@@ -151,6 +151,8 @@ export type ClientMessage =
   | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
+  /** Host only: empty the board for everyone, and drop a kept room's saved copy. */
+  | { t: "board-clear" }
   | { t: "chat"; body: ChatBody }
   | BoardUpdate
   | { t: "ping" };
@@ -348,6 +350,8 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     }
     case "lock":
       return typeof v.locked === "boolean" ? { t: "lock", locked: v.locked } : null;
+    case "board-clear":
+      return { t: "board-clear" };
     case "chat": {
       const body = parseChatBody(v.body);
       return body === null ? null : { t: "chat", body };

@@ -419,12 +419,14 @@ textarea {
   font-size: 0.875rem;
 }
 
-.room-delete {
+.room-delete,
+.board-clear-yes {
   border-color: var(--flare);
   color: var(--flare);
 }
 
-.room-delete:hover:not(:disabled) {
+.room-delete:hover:not(:disabled),
+.board-clear-yes:hover:not(:disabled) {
   border-color: var(--flare);
   background: var(--flare-soft);
 }
@@ -2329,6 +2331,36 @@ button.file-preview {
   order: -1;
   flex-basis: 100%;
   padding: 0 0.4rem 0.25rem;
+  font-size: 0.8125rem;
+}
+
+/* Clearing is rare and final, so it sits apart from the export buttons, at the row's far end. */
+.board-clear {
+  margin-left: auto;
+}
+
+.board-clear-check {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  padding-top: 0.25rem;
+}
+
+.board-clear-text {
+  flex-basis: 100%;
+  margin: 0 0 0.15rem;
+  padding: 0 0.4rem;
+  font-size: 0.875rem;
+}
+
+.board-kept {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0.1rem 0.4rem 0;
+  color: var(--dust);
   font-size: 0.8125rem;
 }
 

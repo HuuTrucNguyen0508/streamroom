@@ -174,7 +174,7 @@ interface Room {
   nextSeq: number;
   /** Tells this room apart from a later one at the same invite after it empties. */
   instance: string;
-  /** The shared checklist and notes. Like chat, it lives only as long as the room has members. */
+  /** The shared checklist and notes. Like chat, it lives only as long as the room has members, unless a BoardKeeper keeps it. */
   board: {
     encoded: Uint8Array;
     compactedBytes: number;
@@ -207,6 +207,20 @@ interface Departed {
   expiresAt: number;
 }
 
+/**
+ * Lets a kept room's board outlive its members. Rooms never touches storage: it hands the transport a
+ * compacted board when a kept room empties and asks for it back when the room starts again.
+ */
+export interface BoardKeeper {
+  keeps(roomId: RoomId): boolean;
+  /** The board this room left behind, or null. */
+  restore(roomId: RoomId): Uint8Array | null;
+  /** The room emptied. Null: the board is blank, so drop whatever is kept. */
+  keep(roomId: RoomId, board: Uint8Array | null): void;
+  /** The host cleared the board for good. */
+  clear(roomId: RoomId): void;
+}
+
 export interface RoomsOptions {
   /** Seats when a room has no recorded size. */
   maxMembers?: number;
@@ -216,6 +230,7 @@ export interface RoomsOptions {
   resumeGraceMs?: number;
   now?: () => number;
   makeId?: (bytes: number) => string;
+  boards?: BoardKeeper;
 }
 
 export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError | "slow_down"; effects: Effect[] };
@@ -230,6 +245,7 @@ export class Rooms {
   private readonly resumeGraceMs: number;
   private readonly now: () => number;
   private readonly makeId: (bytes: number) => string;
+  private readonly boards: BoardKeeper | undefined;
 
   constructor(opts: RoomsOptions = {}) {
     this.maxMembers = opts.maxMembers ?? DEFAULT_SEATS;
@@ -237,6 +253,7 @@ export class Rooms {
     this.resumeGraceMs = opts.resumeGraceMs ?? RESUME_GRACE_MS;
     this.now = opts.now ?? (() => Date.now());
     this.makeId = opts.makeId ?? randomId;
+    this.boards = opts.boards;
   }
 
   get roomCount(): number {
@@ -336,10 +353,13 @@ export class Rooms {
       if (room.members.length >= this.seats(roomId)) return { ok: false, error: "full", effects };
       if (room.locked && !mayPassLock) return { ok: false, error: "locked", effects };
     } else {
+      const kept = this.restoreBoard(roomId);
       room = {
         id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
-          encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(), staged: new Map(),
+          encoded: kept?.encoded ?? Uint8Array.of(0, 0), compactedBytes: kept?.encoded.byteLength ?? 0, generation: 0,
+          // Nobody may write as the restored board's author, like after a compaction.
+          receipts: new Map(), owners: kept ? new Map([[kept.client, ""]]) : new Map(), staged: new Map(),
           ballotSeq: 0, voterBallotRev: new Map(), ballotRevEvicted: false,
           bucket: { tokens: ROOM_BOARD_LIMIT.burst, refilledAt: now },
           compactBucket: { tokens: ROOM_COMPACT_LIMIT.burst, refilledAt: now },
@@ -428,6 +448,7 @@ export class Rooms {
 
     if (room.members.length === 0) {
       this.rooms.delete(room.id);
+      this.keepBoard(room);
       return [];
     }
     const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id: member.id, ...(deliberate ? { gone: true as const } : {}) } }));
@@ -456,6 +477,57 @@ export class Rooms {
     if (room.locked === locked) return [];
     room.locked = locked;
     return this.broadcastRoom(room);
+  }
+
+  /** The host empties the board for everyone. In a kept room, what was kept goes too. */
+  clearBoard(conn: ConnId): Effect[] {
+    const entry = this.byConn.get(conn);
+    if (!entry) return [notJoined(conn)];
+    const { room, member } = entry;
+    if (room.hostId !== member.id) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "Only the host can clear the board." } }];
+    }
+    const { board } = room;
+    board.encoded = Uint8Array.of(0, 0);
+    board.compactedBytes = 0;
+    board.owners = new Map();
+    board.staged.clear();
+    // A new generation, like a compaction: edits sent against the old board come back stale and rebase.
+    const generation = ++board.generation;
+    if (this.boards?.keeps(room.id)) {
+      try { this.boards.clear(room.id); } catch { /* The kept copy expires on its own. */ }
+    }
+    const update = toBase64(board.encoded);
+    return room.members.map((m): Effect => {
+      const rev = ballotRevOf(board, m.voter);
+      return {
+        kind: "send", to: m.conn,
+        msg: { t: "board-snapshot", board: update, generation, settled: board.receipts.get(m.boardWriter) ?? null, ...(rev !== undefined ? { ballotRev: rev } : {}) },
+      };
+    });
+  }
+
+  /** Hand every kept room's board to the keeper now, as if it emptied. For a server about to stop. */
+  keepBoards(): void {
+    for (const room of this.rooms.values()) this.keepBoard(room);
+  }
+
+  private keepBoard(room: Room): void {
+    try {
+      if (this.boards?.keeps(room.id)) this.boards.keep(room.id, boardToKeep(room.board.encoded));
+    } catch {
+      // Storage failed: the room still works, its board just won't come back.
+    }
+  }
+
+  private restoreBoard(roomId: RoomId): { encoded: Uint8Array; client: number } | null {
+    try {
+      if (!this.boards?.keeps(roomId)) return null;
+      const bytes = this.boards.restore(roomId);
+      return bytes ? restoredBoard(bytes) : null;
+    } catch {
+      return null;
+    }
   }
 
   updateState(conn: ConnId, state: MemberState): Effect[] {
@@ -1110,6 +1182,39 @@ function compactBoard(doc: Y.Doc): { encoded: Uint8Array; client: number } {
   const encoded = Y.encodeStateAsUpdate(compact);
   compact.destroy();
   return { encoded, client };
+}
+
+/** The board compacted for keeping, or null when there's nothing on it. */
+export function boardToKeep(encoded: Uint8Array): Uint8Array | null {
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, encoded);
+    const blank = doc.getArray("items").length === 0 && doc.getText("notes").length === 0 && doc.getArray("votes").length === 0;
+    return blank ? null : compactBoard(doc).encoded;
+  } finally {
+    doc.destroy();
+  }
+}
+
+/**
+ * A kept board read back from storage, compacted under a fresh author, or null if it can't be trusted:
+ * too big, not a whole Yjs update, or votes the board wouldn't accept. A bad blob means an empty board.
+ */
+export function restoredBoard(bytes: Uint8Array): { encoded: Uint8Array; client: number } | null {
+  if (bytes.byteLength > MAX_BOARD_STATE_BYTES) return null;
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, bytes);
+    // Missing structs or deletes mean the blob was cut short or isn't ours.
+    if (doc.store.pendingStructs !== null || doc.store.pendingDs !== null) return null;
+    if (!Array.isArray(readPolls(doc))) return null;
+    const compacted = compactBoard(doc);
+    return compacted.encoded.byteLength > MAX_BOARD_STATE_BYTES ? null : compacted;
+  } catch {
+    return null;
+  } finally {
+    doc.destroy();
+  }
 }
 
 function publicInfo(m: Member): MemberInfo {

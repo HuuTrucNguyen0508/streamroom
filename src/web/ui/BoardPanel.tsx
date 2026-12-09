@@ -18,8 +18,9 @@ function today(): string {
 
 const label = (item: BoardItem) => (item.text.trim() === "" ? "the empty item" : `“${item.text}”`);
 
-export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
-  call: Call; view: CallView; roomName: string | null; onClose: () => void; menuOpen: boolean;
+/** `kept`: a kept room, whose board stays for 7 days after everyone leaves. */
+export function BoardPanel({ call, view, roomName, kept, onClose, menuOpen }: {
+  call: Call; view: CallView; roomName: string | null; kept: boolean; onClose: () => void; menuOpen: boolean;
 }) {
   const panelRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -28,6 +29,9 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const notesRef = useRef<HTMLTextAreaElement>(null);
   const mobile = useSidePanelFit(panelRef);
   const [draft, setDraft] = useState("");
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const clearRef = useRef<HTMLButtonElement>(null);
+  const keepClearRef = useRef<HTMLButtonElement>(null);
   const notesComposing = useRef(false);
   const notesBase = useRef<{ text: string; start: number; end: number }>({ text: "", start: 0, end: 0 });
   const pendingNotes = useRef<NotesChange[]>([]);
@@ -102,10 +106,12 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
         latest.current.onClose();
       } else if (e.key === "Tab" && latest.current.mobile) {
         const active = document.activeElement;
-        const edge = e.shiftKey ? closeRef.current : downloadRef.current;
+        // The footer's last button: Download, or the host's Clear board and its check.
+        const last = [...panelRef.current?.querySelectorAll<HTMLElement>(".board-export button") ?? []].at(-1) ?? downloadRef.current;
+        const edge = e.shiftKey ? closeRef.current : last;
         if (active !== edge && panelRef.current?.contains(active)) return;
         e.preventDefault();
-        (e.shiftKey ? downloadRef.current : closeRef.current)?.focus();
+        (e.shiftKey ? last : closeRef.current)?.focus();
       }
     };
     window.addEventListener("keydown", key);
@@ -250,6 +256,22 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
     say(`Removed ${label(item)}.`);
     refocus(next ? `[data-item="${CSS.escape(next.id)}"] .board-check` : ".board-add-input", () => addRef.current);
   };
+
+  // The check opens on its safe answer. Closing it puts focus back on the button that opened it.
+  useEffect(() => {
+    if (confirmingClear) keepClearRef.current?.focus();
+  }, [confirmingClear]);
+  const closeClear = () => {
+    setConfirmingClear(false);
+    requestAnimationFrame(() => clearRef.current?.focus());
+  };
+  const clearBoard = () => {
+    call.clearBoard();
+    setConfirmingClear(false);
+    say("Cleared the board.");
+    requestAnimationFrame(() => addRef.current?.focus());
+  };
+  const canClear = kept && view.isHost;
 
   const markdown = () => boardMarkdown(roomName ? `Board for ${roomName}, ${today()}` : `Streamroom board, ${today()}`, call.board.content);
 
@@ -455,6 +477,30 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
         <button ref={downloadRef} class="btn btn-ghost btn-sm" data-testid="board-download" onClick={download}>
           <DownloadIcon width={16} height={16} /> Download .md
         </button>
+        {canClear && !confirmingClear && (
+          <button ref={clearRef} class="btn btn-ghost btn-sm board-clear" data-testid="board-clear" aria-haspopup="dialog" onClick={() => setConfirmingClear(true)}>
+            Clear board
+          </button>
+        )}
+        {canClear && confirmingClear && (
+          <div
+            class="board-clear-check"
+            role="group"
+            aria-labelledby="board-clear-text"
+            data-testid="board-clear-confirm"
+            onKeyDown={(e) => {
+              if (e.key !== "Escape") return;
+              // Before the panel's own Escape, which would close the board.
+              e.preventDefault();
+              closeClear();
+            }}
+          >
+            <p id="board-clear-text" class="board-clear-text">Clear the board for everyone? Its votes, checklist and notes are deleted for good.</p>
+            <button ref={keepClearRef} class="btn btn-ghost btn-sm" data-testid="board-clear-cancel" onClick={closeClear}>Cancel</button>
+            <button class="btn btn-sm board-clear-yes" data-testid="board-clear-yes" onClick={clearBoard}>Clear board</button>
+          </div>
+        )}
+        {kept && <p class="board-kept" data-testid="board-kept">This board stays for 7 days after everyone leaves.</p>}
         {said && <p class="board-said" aria-hidden="true">{said.text}</p>}
         {view.board.notice && <p class="board-said" aria-hidden="true">{view.board.notice}</p>}
         <p class="board-said" role="status">{view.board.pending ? "Board changes are waiting to sync." : ""}</p>

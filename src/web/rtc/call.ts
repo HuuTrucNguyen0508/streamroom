@@ -1531,6 +1531,11 @@ export class Call {
     this.sig.send({ t: "lock", locked });
   }
 
+  /** Host only. Everyone gets the empty board back as a new generation, like a compaction. */
+  clearBoard(): void {
+    this.sig.send({ t: "board-clear" });
+  }
+
   /** A friend's voice. Remembered by name, so it survives reconnects and the next call. */
   setVolume(id: MemberId, volume: number): void {
     const r = this.remotes.get(id);

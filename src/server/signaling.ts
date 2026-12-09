@@ -47,6 +47,7 @@ export class SignalingSession {
       case "signal": return this.rooms.signal(this.conn, msg.to, msg.data, msg.session);
       case "state": return this.rooms.updateState(this.conn, msg.state);
       case "lock": return this.rooms.setLocked(this.conn, msg.locked);
+      case "board-clear": return this.rooms.clearBoard(this.conn);
       case "chat": return this.rooms.chat(this.conn, msg.body);
       case "board": return this.rooms.board(this.conn, msg);
       case "ping": return [{ kind: "send", to: this.conn, msg: { t: "pong" } }];

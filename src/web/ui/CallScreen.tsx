@@ -654,7 +654,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         </div>
       </footer>
 
-      {boardOpen && <BoardPanel call={call} view={view} roomName={room.name} onClose={closeBoard} menuOpen={menu !== null} />}
+      {boardOpen && <BoardPanel call={call} view={view} roomName={room.name} kept={room.permanent} onClose={closeBoard} menuOpen={menu !== null} />}
       {chatOpen && <ChatPanel call={call} view={view} onClose={closeChat} focusInput={focusChatInput.current} menuOpen={menu !== null} draft={draft} setDraft={setDraft} staged={staged} stage={stageFiles} unstage={(key) => setStaged((now) => now.filter((s) => s.key !== key))} sending={sending} send={sendChat} />}
       {dropping && (
         <div class="drop-veil" aria-hidden="true">
