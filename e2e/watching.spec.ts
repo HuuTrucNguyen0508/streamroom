@@ -42,6 +42,33 @@ function find(all: PeerStats[], peerName: string, pick: (s: StreamStats) => bool
 }
 
 const outScreen = (s: StreamStats) => s.direction === "out" && s.kind === "video";
+const outScreenAudio = (s: StreamStats) => s.direction === "out" && s.label === "screen audio";
+
+/** Bytes `from` has sent `to` on one stream. */
+function sentBytes(from: Friend, to: string, pick: (s: StreamStats) => boolean): () => Promise<number> {
+  return async () => find(await stats(from), to, pick)?.bytes ?? 0;
+}
+
+/**
+ * Frames of `from`'s screen encoded for `to`. A paused sender still sends a few kilobytes of
+ * bandwidth probes now and then, so bytes alone can't show that no picture goes out.
+ */
+function sentFrames(from: Friend, to: string): () => Promise<number> {
+  return async () => find(await stats(from), to, outScreen)?.framesEncoded ?? 0;
+}
+
+async function expectGrowing(label: string, read: () => Promise<number>): Promise<void> {
+  let last = await read();
+  await expect.poll(async () => { const now = await read(); const grew = now > last; last = now; return grew; }, { message: label, intervals: [1000], timeout: 20_000 }).toBe(true);
+}
+
+/** Waits for a paused sender to settle (frames in flight), then checks it stays put for 3 s. */
+async function expectFlat(label: string, read: () => Promise<number>): Promise<void> {
+  let last = await read();
+  await expect.poll(async () => { const now = await read(); const still = now === last; last = now; return still; }, { message: `${label} settles`, intervals: [1000], timeout: 20_000 }).toBe(true);
+  await new Promise((r) => setTimeout(r, 3000));
+  expect(await read(), label).toBe(last);
+}
 
 test.describe.configure({ mode: "serial" });
 
@@ -57,4 +84,37 @@ test("a Saver share is capped at 2.5 Mbps per viewer", async ({ browser, baseURL
   await expect.poll(async () => find(await stats(ada), "Ben", outScreen)?.maxBitrateKbps, { timeout: 15_000 }).toBe(2500);
   await expect(ben.page.locator(".stage-preset")).toHaveText("Saver");
   for (const f of [ada, ben]) await f.context.close();
+});
+
+test("a sharer sends its picture only to friends with that share on their stage", async ({ browser, baseURL }) => {
+  const ada = await open(browser, "Ada");
+  const ben = await open(browser, "Ben");
+  const cy = await open(browser, "Cy");
+  const roomUrl = await newRoom(ada, baseURL!);
+  for (const f of [ada, ben, cy]) await join(f, roomUrl);
+  for (const f of [ada, ben]) {
+    await f.page.getByTestId("share").click();
+    await f.page.getByTestId("preset-text").click();
+    await expect(f.page.getByTestId("stop-share")).toBeVisible();
+  }
+  await expect(cy.page.getByRole("tab")).toHaveCount(2);
+
+  await cy.page.getByRole("tab", { name: "Ada's screen" }).click();
+  await expectGrowing("Ada sends Cy her picture", sentBytes(ada, "Cy", outScreen));
+  await expectFlat("Ben encodes no picture for Cy", sentFrames(ben, "Cy"));
+  await expectGrowing("Ada still encodes her picture for Cy", sentFrames(ada, "Cy"));
+  // Ada and Ben each have the other's share on stage, so they get each other's picture.
+  await expectGrowing("Ada sends Ben her picture", sentBytes(ada, "Ben", outScreen));
+  await expectGrowing("Ben sends Ada his picture", sentBytes(ben, "Ada", outScreen));
+  // A share's sound still reaches a friend watching another one.
+  if (find(await stats(ben), "Cy", outScreenAudio)) await expectGrowing("Ben sends Cy his screen's sound", sentBytes(ben, "Cy", outScreenAudio));
+  else console.log("fake capture has no screen audio: skipped the sound check");
+
+  await cy.page.getByRole("tab", { name: "Ben's screen" }).click();
+  await expectGrowing("Ben sends Cy his picture", sentBytes(ben, "Cy", outScreen));
+  await expectGrowing("Ben encodes his picture for Cy", sentFrames(ben, "Cy"));
+  await expectFlat("Ada encodes no picture for Cy", sentFrames(ada, "Cy"));
+  await expect.poll(async () => find(await stats(cy), "Ben", (s) => s.direction === "in" && s.kind === "video")?.framesDecoded ?? 0).toBeGreaterThan(0);
+
+  for (const f of [ada, ben, cy]) await f.context.close();
 });

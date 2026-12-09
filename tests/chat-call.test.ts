@@ -1200,6 +1200,70 @@ describe("share audio and strain", () => {
     expect(call.view.shareStrain).not.toBeNull();
     call.leave();
   });
+
+  it("doesn't judge a friend who watches another share", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+    const call = setup();
+    await startSharing(call);
+    const sam = await watchStrain(call);
+    signal.events!.message({ t: "member-state", id: "sam" as MemberId, state: { muted: false, hasMic: false, share: null, watching: "someone-else" } });
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(sam.reads()).toBe(0);
+    expect(call.view.shareStrain).toBeNull();
+    call.leave();
+  });
+
+  describe("sending the picture only to friends watching it", () => {
+    type Options = { maxBitrate: number; active?: boolean };
+    const watcher = (call: Call, id: string, watching?: string | null) => {
+      const options = new Map<Transceiver, Options>();
+      const link = {
+        remoteId: id,
+        state: "connected",
+        options,
+        addTrack(track: unknown, _stream: unknown, o: Options) { const t = transceiver(track); options.set(t, o); return t; },
+        setSendOptions(t: Transceiver, o: Options) { options.set(t, o); },
+        removeTrack() {},
+        close() {},
+      };
+      sendersOf(call).set(link, { mic: null, screen: [], screenAudio: null });
+      const state = { muted: false, hasMic: false, share: null, ...(watching === undefined ? {} : { watching }) };
+      (call as unknown as { remotes: Map<string, unknown> }).remotes.set(id, { info: { id, name: id, state }, link, streams: new Map(), volume: 1, shareVolume: 1, shareStreams: new Set(), meter: null });
+      const sent = (kind: string) => [...options].find(([t]) => (t.sender.track as { kind: string }).kind === kind)?.[1];
+      return { video: () => sent("video")?.active, audio: () => sent("audio")?.active ?? true, watch: (w: string | null) => signal.events!.message({ t: "member-state", id: id as MemberId, state: { ...state, watching: w } }) };
+    };
+
+    it("pauses the picture to friends watching something else, and resumes it when they pick ours", async () => {
+      vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+      const call = setup();
+      const old = watcher(call, "old00001");
+      const lee = watcher(call, "lee00001", null);
+      const { stream } = await shareWith(call);
+      // An older client doesn't say what it watches, so it gets every share.
+      expect(old.video()).toBe(true);
+      expect(lee.video()).toBe(false);
+      lee.watch(stream.id);
+      expect(lee.video()).toBe(true);
+      lee.watch("someone-else");
+      expect(lee.video()).toBe(false);
+      // The sound goes to everyone, and a new quality keeps each friend's picture paused or not.
+      expect(lee.audio()).toBe(true);
+      await call.setSharePreset("saver");
+      expect(lee.video()).toBe(false);
+      expect(old.video()).toBe(true);
+      call.leave();
+    });
+
+    it("tells the room what's on its stage only when that changes", () => {
+      const call = setup();
+      const states = () => signal.sent.filter((m) => m.t === "state");
+      call.setWatching("screen-a");
+      call.setWatching("screen-a");
+      call.setWatching(null);
+      expect(states().map((m) => m.t === "state" && m.state.watching)).toEqual(["screen-a", null]);
+    });
+  });
 });
 
 it("numbers each notice raised, so the same text raised again counts as new", async () => {

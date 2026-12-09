@@ -97,6 +97,12 @@ export interface MemberState {
   share: { streamId: string; preset: PresetId; hasAudio: boolean } | null;
   /** Hears nothing from the room (and is muted). Absent from older clients, which means false. */
   deafened?: boolean;
+  /**
+   * The stream id of the friend's share on this member's stage, or null for none or their own. A
+   * sharer sends its screen's picture only to friends watching it. Absent from older clients, which
+   * means every share.
+   */
+  watching?: string | null;
 }
 
 export interface MemberInfo {
@@ -273,7 +279,7 @@ export function parseChatBody(v: unknown): ChatBody | null {
 function parseState(v: unknown): MemberState | null {
   if (!isObject(v)) return null;
   // Older clients also send `music`; extra fields are ignored.
-  const { muted, hasMic, share, deafened } = v;
+  const { muted, hasMic, share, deafened, watching } = v;
   if (typeof muted !== "boolean" || typeof hasMic !== "boolean") return null;
   let parsedShare: MemberState["share"] = null;
   if (share !== null && share !== undefined) {
@@ -285,8 +291,9 @@ function parseState(v: unknown): MemberState | null {
     parsedShare = { streamId, preset: preset as PresetId, hasAudio };
   }
   if (deafened !== undefined && typeof deafened !== "boolean") return null;
+  if (watching !== undefined && watching !== null && (typeof watching !== "string" || watching.length === 0 || watching.length > 128)) return null;
   // Deafened always means muted too; a state claiming otherwise is read as not deafened.
-  return { muted, hasMic, share: parsedShare, ...(deafened === true && muted ? { deafened: true } : {}) };
+  return { muted, hasMic, share: parsedShare, ...(deafened === true && muted ? { deafened: true } : {}), ...(watching !== undefined ? { watching } : {}) };
 }
 
 const DESCRIPTION_TYPES = new Set(["offer", "answer", "rollback", "pranswer"]);

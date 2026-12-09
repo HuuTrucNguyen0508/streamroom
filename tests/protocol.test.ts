@@ -186,6 +186,28 @@ describe("deafened state", () => {
   });
 });
 
+describe("watching state", () => {
+  const state = { muted: false, hasMic: true, share: null };
+  const parse = (extra: object) => {
+    const msg = parseClientMessage(JSON.stringify({ t: "state", state: { ...state, ...extra } }));
+    return msg?.t === "state" ? msg.state : null;
+  };
+  it("passes a stream id or null through, and leaves it out when missing (an older client)", () => {
+    expect(parse({ watching: "{5f0c-stream}" })).toEqual({ ...state, watching: "{5f0c-stream}" });
+    expect(parse({ watching: null })).toEqual({ ...state, watching: null });
+    expect(parse({})).toEqual(state);
+    expect(parse({})).not.toHaveProperty("watching");
+  });
+  it("rejects a watching that isn't a stream id", () => {
+    for (const watching of [7, true, {}, ["x"], "", "x".repeat(129)]) expect(parse({ watching })).toBeNull();
+    expect(parse({ watching: "x".repeat(128) })).toEqual({ ...state, watching: "x".repeat(128) });
+  });
+  it("keeps it through a join", () => {
+    const msg = parseClientMessage(JSON.stringify({ t: "join", room: "AAAAAAAAAAAAAAAAAAAAAA", name: "Ada", resume: null, state: { ...state, watching: "s1" } }));
+    expect(msg).toMatchObject({ t: "join", state: { watching: "s1" } });
+  });
+});
+
 describe("kept ids and sessions", () => {
   const state = { muted: false, hasMic: true, share: null };
   it("reads join.keep only when it is exactly true", () => {

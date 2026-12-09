@@ -26,7 +26,7 @@ import { Cues, type Cue } from "./cues.ts";
 import { MutedTalk, TALK_SAMPLE_MS } from "./talk.ts";
 import { LOWER_PRESET, STRAIN_SAMPLE_MS, ShareStrain, type StrainReason } from "./strain.ts";
 import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, saveMic, speakerBehindReplayer } from "./media.ts";
-import { PeerLink } from "./peer.ts";
+import { PeerLink, type SendOptions } from "./peer.ts";
 import { AUDIO_MAX_BITRATE, PRESETS } from "./presets.ts";
 import { Signaling } from "./signaling.ts";
 import { StatsSampler, type MediaLabel, type PeerStats } from "./stats.ts";
@@ -262,7 +262,7 @@ export class Call {
   private noDisplayAudio = false;
   private callInDisplayAudio = false;
   private audioRevision = 0;
-  private state: MemberState = { muted: false, hasMic: false, share: null };
+  private state: MemberState = { muted: false, hasMic: false, share: null, watching: null };
   private micDeviceId: string | null = null;
   private phase: Phase = "idle";
   private selfId: MemberId | null = null;
@@ -646,7 +646,9 @@ export class Call {
       case "member-state": {
         const r = this.remotes.get(msg.id);
         if (r) {
+          const watched = this.watchesMyShare(r);
           r.info = { ...r.info, state: msg.state };
+          if (this.watchesMyShare(r) !== watched) this.updateScreenVideo(r);
           if (msg.state.share) r.shareStreams.add(msg.state.share.streamId);
           // The share's stream id can arrive after its audio track.
           this.applyVolumes(r);
@@ -769,7 +771,7 @@ export class Call {
       if (this.senders.get(link) !== senders) return; // dropped meanwhile
       if (this.mic && !senders.mic) senders.mic = this.sendMic(link, this.mic);
       if (this.screen && this.state.share && senders.screen.length === 0) {
-        senders.screen = this.sendScreen(link, this.screen, this.state.share.preset);
+        senders.screen = this.sendScreen(link, this.screen, this.state.share.preset, this.watchesMyShare(remote));
         senders.screenAudio = senders.screen.find((t) => t.sender.track?.kind === "audio") ?? null;
       }
     };
@@ -902,13 +904,38 @@ export class Call {
     return track ? link.addTrack(track, mic, { maxBitrate: AUDIO_MAX_BITRATE }) : null;
   }
 
-  private sendScreen(link: PeerLink, screen: MediaStream, presetId: PresetId): RTCRtpTransceiver[] {
-    const preset = PRESETS[presetId];
+  private sendScreen(link: PeerLink, screen: MediaStream, presetId: PresetId, watched: boolean): RTCRtpTransceiver[] {
     return screen.getTracks().map((track) =>
       track.kind === "video"
-        ? link.addTrack(track, screen, { maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate, degradation: preset.degradation })
+        ? link.addTrack(track, screen, screenVideoOptions(presetId, watched))
         : link.addTrack(track, screen, { maxBitrate: AUDIO_MAX_BITRATE }),
     );
+  }
+
+  /**
+   * A friend gets our screen's picture only while our share is on their stage. Its sound goes to
+   * everyone: music from one friend can play under another's shared code. Older clients don't say
+   * what they watch, so they get every share.
+   */
+  private watchesMyShare(remote: Remote): boolean {
+    const watching = remote.info.state.watching;
+    return watching === undefined || watching === this.state.share?.streamId;
+  }
+
+  /** Pause or resume our screen's picture to a friend who changed what they watch, without renegotiating. */
+  private updateScreenVideo(remote: Remote): void {
+    const link = remote.link;
+    const s = link && this.senders.get(link);
+    if (!s || !this.state.share) return;
+    const options = screenVideoOptions(this.state.share.preset, this.watchesMyShare(remote));
+    for (const t of s.screen) if (t !== s.screenAudio) link.setSendOptions(t, options);
+  }
+
+  /** The share on this tab's stage, by stream id: null for none or our own. */
+  setWatching(streamId: string | null): void {
+    if (this.state.watching === streamId) return;
+    this.state = { ...this.state, watching: streamId };
+    this.broadcastState();
   }
 
   // ---------------------------------------------------------------------------
@@ -1160,11 +1187,12 @@ export class Call {
     try { await this.switchShareAudio(this.audioSource); }
     catch { this.audioSource = "browser"; this.notice = "Couldn't open the saved audio source. Choose another source."; }
     if (this.screen !== stream) return;
+    this.state = { ...this.state, share: { streamId: stream.id, preset: presetId, hasAudio: stream.getAudioTracks().length > 0 } };
     for (const [link, s] of this.senders) {
-      s.screen = this.sendScreen(link, stream, presetId);
+      const remote = this.remotes.get(link.remoteId);
+      s.screen = this.sendScreen(link, stream, presetId, remote !== undefined && this.watchesMyShare(remote));
       s.screenAudio = s.screen.find((t) => t.sender.track?.kind === "audio") ?? null;
     }
-    this.state = { ...this.state, share: { streamId: stream.id, preset: presetId, hasAudio: stream.getAudioTracks().length > 0 } };
     this.watchStrain();
     this.broadcastState();
   }
@@ -1300,11 +1328,8 @@ export class Call {
       video.contentHint = preset.contentHint;
     }
     if (this.screen !== stream || !this.state.share) return;
-    const options = { maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate, degradation: preset.degradation };
-    for (const [link, s] of this.senders) {
-      for (const t of s.screen) if (t !== s.screenAudio) link.setSendOptions(t, options);
-    }
     this.state = { ...this.state, share: { ...this.state.share, preset: presetId } };
+    for (const remote of this.remotes.values()) this.updateScreenVideo(remote);
     // The new quality ramps up from scratch: judge it on its own.
     this.watchStrain();
     this.broadcastState();
@@ -1343,7 +1368,8 @@ export class Call {
         const link = remote.link;
         const s = link ? this.senders.get(link) : undefined;
         const video = s?.screen.find((t) => t !== s.screenAudio && t.sender.track?.kind === "video");
-        if (!link || !video) return;
+        // A friend watching another share gets no picture from us, so it can't be lowered.
+        if (!link || !video || !this.watchesMyShare(remote)) return;
         names.set(video, remote.info.name);
         reasons.set(video, undefined);
         // A blip doesn't count either way. A longer outage (the link restarts ICE after 4 s, keeping
@@ -1693,6 +1719,12 @@ function hasTurn(servers: RTCIceServer[]): boolean {
 
 function savedRoomSounds(): boolean {
   try { return localStorage.getItem("streamroom:room-sounds") !== "off"; } catch { return true; }
+}
+
+/** How our screen's picture goes to one friend: paused when they aren't watching it. */
+function screenVideoOptions(presetId: PresetId, watched: boolean): SendOptions {
+  const preset = PRESETS[presetId];
+  return { maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate, degradation: preset.degradation, active: watched };
 }
 
 interface Volumes { voice: number; share: number }

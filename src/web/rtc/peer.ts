@@ -11,6 +11,8 @@ export interface SendOptions {
   maxBitrate: number;
   maxFramerate?: number;
   degradation?: DegradationPreference;
+  /** False pauses sending without renegotiating: nothing goes out until it's true again. Default true. */
+  active?: boolean;
 }
 
 export interface PeerEvents {
@@ -224,7 +226,7 @@ export class PeerLink {
 
   /** Start sending a track. Triggers renegotiation. */
   addTrack(track: MediaStreamTrack, stream: MediaStream, options: SendOptions): RTCRtpTransceiver {
-    const encoding: RTCRtpEncodingParameters = { maxBitrate: options.maxBitrate, priority: "high", networkPriority: "high" };
+    const encoding: RTCRtpEncodingParameters = { active: options.active ?? true, maxBitrate: options.maxBitrate, priority: "high", networkPriority: "high" };
     if (options.maxFramerate !== undefined) encoding.maxFramerate = options.maxFramerate;
     const transceiver = this.pc.addTransceiver(track, { direction: "sendonly", streams: [stream], sendEncodings: [encoding] });
     if (track.kind === "video") setVideoCodecPreferences(transceiver);
@@ -234,7 +236,7 @@ export class PeerLink {
     return transceiver;
   }
 
-  /** Change how a track is sent (a new share preset) without renegotiating. */
+  /** Change how a track is sent (a new share preset, paused or not) without renegotiating. */
   setSendOptions(transceiver: RTCRtpTransceiver, options: SendOptions): void {
     for (const entry of this.outgoing) if (entry.transceiver === transceiver) entry.options = options;
     void this.applySendParameters();
@@ -253,7 +255,7 @@ export class PeerLink {
 
   private sendParams: Promise<void> = Promise.resolve();
   /**
-   * Make sure bitrate, framerate and degradation preference stick (some browsers reset them on
+   * Make sure active, bitrate, framerate and degradation preference stick (some browsers reset them on
    * negotiation). One update at a time per link: overlapping getParameters/setParameters on a
    * sender reject, which would leave the old bitrate in place. Each run reads the options fresh.
    */
@@ -270,7 +272,12 @@ export class PeerLink {
       const params = sender.getParameters() as RTCRtpSendParameters & { degradationPreference?: DegradationPreference };
       if (!params.encodings || params.encodings.length === 0) continue;
       let changed = false;
+      const active = options.active ?? true;
       for (const enc of params.encodings) {
+        if (enc.active !== active) {
+          enc.active = active;
+          changed = true;
+        }
         if (enc.maxBitrate !== options.maxBitrate) {
           enc.maxBitrate = options.maxBitrate;
           changed = true;

@@ -239,6 +239,9 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const postSnapshot = (file: File) => {
     if (call.shareFiles([file]).length === 0) setToast("Snapshot posted to chat");
   };
+  // A friend sends their screen's picture only while it's on your stage, popped out and fullscreen included.
+  const watching = stage && stage.id !== "self" ? (view.members.find((m) => m.id === stage.id)?.state.share?.streamId ?? null) : null;
+  useEffect(() => call.setWatching(watching), [call, watching]);
   // A lamp only marks a share you haven't looked at, so it goes out on stage and when the share ends.
   useEffect(() => {
     setUnseen((now) => {
