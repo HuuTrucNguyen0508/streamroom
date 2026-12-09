@@ -461,7 +461,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
       <main class="floor">
         {stage ? (
-          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={shownNotice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} onSnapshot={postSnapshot} draw={call.draw} glass={call.glass} view={view} />
+          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={shownNotice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} onSnapshot={postSnapshot} onError={setError} draw={call.draw} glass={call.glass} view={view} />
         ) : (
           <div class="empty-stage">
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
@@ -691,6 +691,7 @@ interface StageProps {
   onShareVolume: (id: MemberId, volume: number) => void;
   /** A still of the share with everyone's marks, to post in the chat. */
   onSnapshot: (file: File) => void;
+  onError: (message: string) => void;
   draw: Draw;
   glass: Glass;
   view: CallView;
@@ -698,10 +699,33 @@ interface StageProps {
 
 const canPopOut = typeof document !== "undefined" && document.pictureInPictureEnabled === true;
 
-function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, onSnapshot, draw, glass, view }: StageProps) {
+/** Stay within Chromium's transient activation window for picture-in-picture. */
+const FIRST_FRAME_TIMEOUT_MS = 3000;
+
+async function waitForVideoFrame(video: HTMLVideoElement, stream: MediaStream): Promise<boolean> {
+  const ready = () => video.srcObject === stream && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+    && video.videoWidth > 0 && video.videoHeight > 0;
+  if (ready()) return true;
+  return new Promise<boolean>((resolve) => {
+    const finish = (ok: boolean) => {
+      clearTimeout(timer);
+      video.removeEventListener("loadeddata", check);
+      video.removeEventListener("playing", check);
+      resolve(ok);
+    };
+    const check = () => { if (ready()) finish(true); };
+    const timer = setTimeout(() => finish(ready()), FIRST_FRAME_TIMEOUT_MS);
+    video.addEventListener("loadeddata", check);
+    video.addEventListener("playing", check);
+  });
+}
+
+function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, onSnapshot, onError, draw, glass, view }: StageProps) {
   // Fullscreen takes the whole stage, so the screen tabs and the room's notes come along.
   const stageRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const stageStream = useRef(share.stream);
+  stageStream.current = share.stream;
   const [drawing, setDrawing] = useState(false);
   const [poppedOut, setPoppedOut] = useState(false);
   const [full, setFull] = useState(false);
@@ -727,11 +751,28 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     document.addEventListener("fullscreenchange", sync);
     return () => document.removeEventListener("fullscreenchange", sync);
   }, []);
-  const popOut = () => {
+  const waitForStageFrame = async (video: HTMLVideoElement, stream: MediaStream) => {
+    const ready = await waitForVideoFrame(video, stream);
+    // The video element is reused across shares. Drop the action if the viewer switched again.
+    if (videoRef.current !== video || stageStream.current !== stream) return false;
+    if (!ready) onError("The screen hasn't loaded yet. Try again when you see it.");
+    return ready;
+  };
+  const popOut = async () => {
     const video = videoRef.current;
-    if (!video) return;
-    if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => undefined);
-    else { onPick(share.id); void video.requestPictureInPicture().catch(() => undefined); }
+    const stream = share.stream;
+    if (!video || !stream) return;
+    if (document.pictureInPictureElement === video) {
+      void document.exitPictureInPicture().catch(() => undefined);
+      return;
+    }
+    onPick(share.id);
+    if (!await waitForStageFrame(video, stream)) return;
+    try {
+      await video.requestPictureInPicture();
+    } catch {
+      onError("Couldn't pop out the screen. Try again.");
+    }
   };
   const fullscreen = () => {
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
@@ -765,17 +806,17 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
   const snapping = useRef(false);
   const snapshot = async () => {
     const video = videoRef.current;
-    // The video element is reused across screens: right after a switch it can still show the last one.
-    if (snapping.current || !video || !owner || video.srcObject !== share.stream || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth === 0 || video.videoHeight === 0) return;
+    const stream = share.stream;
+    if (snapping.current || !video || !stream || !owner) return;
     snapping.current = true;
     try {
-      await capture(video, owner);
+      onPick(share.id);
+      if (await waitForStageFrame(video, stream)) await capture(video, owner);
     } finally {
       snapping.current = false;
     }
   };
   const capture = async (video: HTMLVideoElement, owner: MemberId) => {
-    onPick(share.id);
     const shrink = Math.min(1, SNAPSHOT_MAX_SIDE / video.videoWidth, SNAPSHOT_MAX_SIDE / video.videoHeight);
     const w = Math.round(video.videoWidth * shrink);
     const h = Math.round(video.videoHeight * shrink);
@@ -839,7 +880,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
             <ShareVolume key={share.id} name={share.name} volume={share.volume} levels={unmuteLevels.current} id={share.id} onVolume={(v) => onShareVolume(share.id as MemberId, v)} />
           )}
           {canPopOut && share.stream && (
-            <button class="btn btn-ghost btn-sm" aria-pressed={poppedOut} data-testid="pop-out" onClick={popOut} aria-label={poppedOut ? "Put the screen back" : "Pop out into a floating window"} title={poppedOut ? "Put back" : "Pop out"}>
+            <button class="btn btn-ghost btn-sm" aria-pressed={poppedOut} data-testid="pop-out" onClick={() => void popOut()} aria-label={poppedOut ? "Put the screen back" : "Pop out into a floating window"} title={poppedOut ? "Put back" : "Pop out"}>
               <PopOutIcon width={16} height={16} />
             </button>
           )}

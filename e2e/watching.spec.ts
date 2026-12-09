@@ -2,6 +2,7 @@
 // read RTCPeerConnection.getStats() inside each page through window.__streamroom.
 
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import type { Call } from "../src/web/rtc/call.ts";
 import type { PeerStats, StreamStats } from "../src/web/rtc/stats.ts";
 
 interface Friend {
@@ -110,11 +111,33 @@ test("a sharer sends its picture only to friends with that share on their stage"
   if (find(await stats(ben), "Cy", outScreenAudio)) await expectGrowing("Ben sends Cy his screen's sound", sentBytes(ben, "Cy", outScreenAudio));
   else console.log("fake capture has no screen audio: skipped the sound check");
 
+  // Hold the watch update so both controls are pressed before Ben can send the first frame.
+  await cy.page.evaluate(() => {
+    const call = (window as Window & { __streamroom?: Call }).__streamroom;
+    if (!call) throw new Error("Call is missing");
+    const setWatching = call.setWatching.bind(call);
+    let pending: string | null | undefined;
+    call.setWatching = (streamId) => { pending = streamId; };
+    window.addEventListener("release-watch", () => {
+      call.setWatching = setWatching;
+      if (pending !== undefined) setWatching(pending);
+    }, { once: true });
+  });
   await cy.page.getByRole("tab", { name: "Ben's screen" }).click();
+  const benFrames = async () => find(await stats(cy), "Ben", (s) => s.direction === "in" && s.kind === "video")?.framesDecoded ?? 0;
+  const framesAfterSwitch = await benFrames();
+  const video = cy.page.getByTestId("stage").locator("video");
+  await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.readyState)).toBeLessThan(2);
+  await cy.page.getByTestId("snapshot").click();
+  await cy.page.getByTestId("pop-out").click();
+  await cy.page.evaluate(() => window.dispatchEvent(new Event("release-watch")));
+  await expect.poll(benFrames).toBeGreaterThan(framesAfterSwitch);
+  await expect(cy.page.locator(".toast")).toHaveText("Snapshot posted to chat");
+  await expect(cy.page.getByTestId("pop-out")).toHaveAttribute("aria-pressed", "true");
+  await cy.page.getByTestId("pop-out").click();
   await expectGrowing("Ben sends Cy his picture", sentBytes(ben, "Cy", outScreen));
   await expectGrowing("Ben encodes his picture for Cy", sentFrames(ben, "Cy"));
   await expectFlat("Ada encodes no picture for Cy", sentFrames(ada, "Cy"));
-  await expect.poll(async () => find(await stats(cy), "Ben", (s) => s.direction === "in" && s.kind === "video")?.framesDecoded ?? 0).toBeGreaterThan(0);
 
   for (const f of [ada, ben, cy]) await f.context.close();
 });
