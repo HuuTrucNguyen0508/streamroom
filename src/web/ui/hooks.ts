@@ -65,3 +65,32 @@ export function useSidePanelFit(panelRef: RefObject<HTMLElement | null>): boolea
   }, []);
   return mobile;
 }
+
+/**
+ * Keep the screen on for the whole call: a phone that dims and locks mid-call cuts friends' sound and
+ * freezes the share. The browser drops the lock whenever the tab is hidden, so it's taken again on return.
+ * Refusals (battery saver, an unsupported browser) leave the screen to its usual timeout.
+ */
+export function useWakeLock(): void {
+  useEffect(() => {
+    if (!("wakeLock" in navigator)) return;
+    let lock: WakeLockSentinel | null = null;
+    let asking = false;
+    let alive = true;
+    const take = () => {
+      if (asking || document.visibilityState !== "visible" || (lock && !lock.released)) return;
+      asking = true;
+      navigator.wakeLock.request("screen").then((l) => {
+        if (alive) lock = l;
+        else void l.release().catch(() => undefined);
+      }, () => undefined).finally(() => { asking = false; });
+    };
+    take();
+    document.addEventListener("visibilitychange", take);
+    return () => {
+      alive = false;
+      document.removeEventListener("visibilitychange", take);
+      void lock?.release().catch(() => undefined);
+    };
+  }, []);
+}

@@ -8,7 +8,8 @@ import { PRESETS } from "../rtc/presets.ts";
 import { BoardPanel } from "./BoardPanel.tsx";
 import { ChatPanel, type Staged } from "./ChatPanel.tsx";
 import { DrawLayer, paintMarks } from "./DrawLayer.tsx";
-import { initials, useLevel } from "./hooks.ts";
+import { canShareScreen, shareLink, usesShareSheet } from "./device.ts";
+import { initials, useLevel, useWakeLock } from "./hooks.ts";
 import { downloading, latestNotice, leaveNote, strainNote } from "./notes.ts";
 import {
   CameraIcon,
@@ -363,8 +364,12 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       setError(failure);
     });
 
+  const shareSheet = usesShareSheet();
+  const screenCapture = canShareScreen();
+  useWakeLock();
   const copyInvite = async () => {
     const url = `${location.origin}/r/${view.roomId}`;
+    if (shareSheet && (await shareLink(url)) !== "failed") return;
     try {
       await navigator.clipboard.writeText(url);
       setToast("Invite link copied");
@@ -429,7 +434,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
             </span>
           )}
           <button class="btn btn-ghost" onClick={() => void copyInvite()}>
-            <LinkIcon /> <span class="label">Copy invite link</span>
+            <LinkIcon /> <span class="label">{shareSheet ? "Share invite link" : "Copy invite link"}</span>
           </button>
           {view.isHost && (
             <button class="btn btn-ghost" aria-pressed={view.locked} data-testid="lock" onClick={() => call.setLocked(!view.locked)}>
@@ -445,6 +450,14 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
       {view.phase !== "in-call" && (
         <div class="banner" role="status">
           {view.phase === "reconnecting" ? "Connection lost. Reconnecting to the room." : "Connecting to the room."}
+        </div>
+      )}
+      {view.phase === "in-call" && view.audioBlocked && (
+        <div class="banner" role="status" data-testid="audio-blocked">
+          Your browser is keeping the call silent.
+          <button class="btn btn-sm" onClick={() => call.hearCall()}>
+            Play sound
+          </button>
         </div>
       )}
       {shownNotice && (!boardOpen || shownNotice.text !== view.board.notice) && (
@@ -464,10 +477,10 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
             <p class="empty-body">
               {view.members.length === 0
-                ? room.permanent
-                  ? "Copy the invite link and send it to your friends. This is a kept room, so the link works until the host deletes it."
-                  : "Copy the invite link and send it to your friends. The invite stays open for 1 hour after everyone leaves."
-                : "Share a screen and it lands here for everyone."}
+                ? `${shareSheet ? "Share the invite link with your friends." : "Copy the invite link and send it to your friends."} ${room.permanent
+                  ? "This is a kept room, so the link works until the host deletes it."
+                  : "The invite stays open for 1 hour after everyone leaves."}`
+                : screenCapture ? "Share a screen and it lands here for everyone." : "When a friend shares a screen, it lands here."}
             </p>
           </div>
         )}
@@ -558,7 +571,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           </button>
         </div>
 
-        <div class="dock-group">
+        {(view.self.share || screenCapture) && <div class="dock-group">
           {view.self.share ? (
             <>
               <button class="btn btn-dock is-live" data-testid="stop-share" onClick={() => call.stopShare()}>
@@ -580,7 +593,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
                 )}
               </div>
             </>
-          ) : (
+          ) : screenCapture && (
             <div class="menu-anchor">
               <button class="btn btn-dock" aria-expanded={menu === "share"} data-testid="share" onClick={() => setMenu(menu === "share" ? null : "share")}>
                 <ScreenIcon />
@@ -597,7 +610,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               )}
             </div>
           )}
-        </div>
+        </div>}
 
         <div class="dock-group">
           <button
@@ -666,6 +679,9 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   );
 }
 
+/** Safari on iPhone has no element fullscreen, only this one for a video. */
+type AppleVideo = HTMLVideoElement & { webkitEnterFullscreen?: () => void };
+
 /** Phones have no M key, and in fullscreen the Unmute button is out of sight. */
 const mutedHint = (fullscreen = false) =>
   typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches
@@ -731,8 +747,12 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     else { onPick(share.id); void video.requestPictureInPicture().catch(() => undefined); }
   };
   const fullscreen = () => {
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
-    else { onPick(share.id); void stageRef.current?.requestFullscreen?.().catch(() => undefined); }
+    if (document.fullscreenElement) { void document.exitFullscreen().catch(() => undefined); return; }
+    onPick(share.id);
+    const stageEl = stageRef.current;
+    if (stageEl && typeof stageEl.requestFullscreen === "function") { void stageEl.requestFullscreen().catch(() => undefined); return; }
+    // iPhone Safari can only put a video fullscreen, in its own player: the picture without marks or notes.
+    (videoRef.current as AppleVideo | null)?.webkitEnterFullscreen?.();
   };
   // Only a notice that comes up during fullscreen shows on the picture, and only for a while: an old one
   // left undismissed would otherwise cover the share with no way to close it.

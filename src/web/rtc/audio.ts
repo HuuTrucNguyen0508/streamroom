@@ -18,9 +18,32 @@ export class AudioEngine {
   private readonly routable = new WeakSet<HTMLAudioElement>();
   /** Deafened: every player is muted, keeping its volume for later. */
   private deafened = false;
+  /** Players the browser wouldn't start without a tap (phones, or a tab opened in the background). */
+  private readonly blocked = new Set<HTMLAudioElement>();
+
+  /** `onBlocked` hears when the call goes silent for want of a tap, and when it plays again. */
+  constructor(private readonly onBlocked: () => void = () => undefined) {}
+
+  /** Some friends can't be heard until the user taps something (see unblock). */
+  get isBlocked(): boolean {
+    return this.blocked.size > 0;
+  }
 
   resume(): void {
     if (this.ctx.state === "suspended") void this.ctx.resume().catch(() => undefined);
+  }
+
+  /** Must run in a user gesture: starts every player the browser held back, and the room tones. */
+  unblock(): void {
+    this.resume();
+    for (const el of this.blocked) void el.play().catch(() => undefined);
+  }
+
+  private setBlocked(el: HTMLAudioElement, blocked: boolean): void {
+    if (blocked === this.blocked.has(el)) return;
+    if (blocked) this.blocked.add(el);
+    else this.blocked.delete(el);
+    this.onBlocked();
   }
 
   meter(stream: MediaStream): Meter {
@@ -66,10 +89,13 @@ export class AudioEngine {
     el.volume = volume;
     el.muted = this.deafened;
     this.players.set(key, el);
+    el.addEventListener("playing", () => this.setBlocked(el, false));
     // Route the player only once it plays. A sink set on an element before its stream loads is
     // reported as applied while the call plays on the system default (FxSound), and setting the
     // same id again does nothing, so a friend who rejoined was heard through the default output.
-    void el.play().catch(() => undefined).then(async () => {
+    void el.play().catch((err: unknown) => {
+      if (err instanceof DOMException && err.name === "NotAllowedError" && this.players.get(key) === el) this.setBlocked(el, true);
+    }).then(async () => {
       this.routable.add(el);
       if (this.players.get(key) === el && this.sinkId) await applySink(el, this.sinkId);
     }).catch(() => undefined); // Gone device: system default.
@@ -104,6 +130,7 @@ export class AudioEngine {
       el.pause();
       el.srcObject = null;
       this.players.delete(key);
+      this.setBlocked(el, false);
     }
   }
 
