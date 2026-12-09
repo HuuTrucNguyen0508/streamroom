@@ -93,6 +93,13 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      # Starts the release exe, speaks the tab's protocol to it, and clicks through its overlay with
+      # SendInput (glass/examples/smoke.rs). Fails with the step that went wrong; bounded to 60 s.
+      - name: Smoke test
+        timeout-minutes: 5
+        run: |
+          cargo build --release --locked --example smoke
+          .\target\release\examples\smoke.exe
       - uses: actions/upload-artifact@v4
         with:
           name: streamroom-glass-windows
