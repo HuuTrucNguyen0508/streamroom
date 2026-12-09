@@ -549,6 +549,7 @@ version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "libc",
+ "polling",
  "serde_json",
  "smithay-client-toolkit",
  "tiny-skia",

@@ -3,15 +3,14 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use calloop::generic::Generic;
-use calloop::ping::{Ping, PingSource, make_ping};
-use calloop::{EventLoop, Interest, Mode, PostAction};
-use smithay_client_toolkit::reexports::calloop;
+use polling::{Events, PollMode, Poller};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -36,44 +35,70 @@ enum Out {
     Replaced,
 }
 
-#[derive(Default)]
-struct Ready {
-    readable: bool,
-    outgoing: bool,
+/// Wakes a socket's thread out of its blocking read when there is something to send. `pending` is
+/// the truth: a wait that reports the socket readable can swallow the poller's notification.
+struct Wake {
+    poller: Poller,
+    pending: AtomicBool,
+}
+
+impl Wake {
+    fn ring(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        let _ = self.poller.notify();
+    }
 }
 
 /// One WebSocket owns reads and writes, including tungstenite's automatic pong and close replies.
 /// A pending send interrupts its next socket read with WouldBlock, preserving any partial frame.
 struct Socket {
     stream: TcpStream,
-    poll: Option<EventLoop<'static, Ready>>,
-    ready: Ready,
+    wake: Option<Arc<Wake>>,
+    events: Events,
+    readable: bool,
 }
 
 impl Socket {
-    fn watch(&mut self, wake: PingSource) -> calloop::Result<()> {
-        let poll: EventLoop<Ready> = EventLoop::try_new()?;
-        let socket = Generic::new(self.stream.try_clone()?, Interest::READ, Mode::Level);
-        poll.handle().insert_source(socket, |_, _, ready| {
-            ready.readable = true;
-            Ok(PostAction::Continue)
-        })?;
-        poll.handle().insert_source(wake, |(), _, ready| ready.outgoing = true)?;
-        self.poll = Some(poll);
-        Ok(())
+    fn new(stream: TcpStream) -> Self {
+        Socket { stream, wake: None, events: Events::with_capacity(NonZeroUsize::MIN), readable: false }
+    }
+
+    fn watch(&mut self) -> io::Result<Arc<Wake>> {
+        let poller = Poller::new()?;
+        // SAFETY: `unwatch` deletes the stream from the poller before the stream drops.
+        unsafe { poller.add_with_mode(&self.stream, polling::Event::readable(0), PollMode::Level)? };
+        let wake = Arc::new(Wake { poller, pending: AtomicBool::new(false) });
+        self.wake = Some(wake.clone());
+        Ok(wake)
+    }
+
+    fn unwatch(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            let _ = wake.poller.delete(&self.stream);
+        }
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.unwatch();
     }
 }
 
 impl Read for Socket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if let Some(poll) = &mut self.poll {
-            while !self.ready.readable && !self.ready.outgoing {
-                poll.dispatch(None, &mut self.ready)?;
+        if let Some(wake) = &self.wake {
+            loop {
+                if wake.pending.swap(false, Ordering::SeqCst) {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                if std::mem::take(&mut self.readable) {
+                    break;
+                }
+                self.events.clear();
+                wake.poller.wait(&mut self.events, None)?;
+                self.readable = !self.events.is_empty();
             }
-            if std::mem::take(&mut self.ready.outgoing) {
-                return Err(ErrorKind::WouldBlock.into());
-            }
-            self.ready.readable = false;
         }
         self.stream.read(buffer)
     }
@@ -92,13 +117,13 @@ impl Write for Socket {
 struct Current {
     id: u64,
     out: Sender<Out>,
-    wake: Ping,
+    wake: Arc<Wake>,
 }
 
 impl Current {
     fn send(&self, out: Out) {
         if self.out.send(out).is_ok() {
-            self.wake.ping();
+            self.wake.ring();
         }
     }
 }
@@ -171,14 +196,12 @@ fn serve(
             Err(refusal)
         }
     };
-    let socket = Socket { stream, poll: None, ready: Ready::default() };
-    let Ok(mut ws) = tungstenite::accept_hdr_with_config(socket, check, Some(websocket_config())) else { return };
-    let (out, outgoing) = mpsc::channel();
-    let Ok((wake, source)) = make_ping() else { return };
-    let socket = ws.get_mut();
-    if socket.watch(source).is_err() {
+    let Ok(mut ws) = tungstenite::accept_hdr_with_config(Socket::new(stream), check, Some(websocket_config())) else {
         return;
-    }
+    };
+    let (out, outgoing) = mpsc::channel();
+    let socket = ws.get_mut();
+    let Ok(wake) = socket.watch() else { return };
     // Bounds the close handshake and any write to a tab that stops reading.
     let _ = socket.stream.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = socket.stream.set_write_timeout(Some(Duration::from_secs(1)));
@@ -246,7 +269,7 @@ fn run(id: u64, ws: &mut WebSocket<Socket>, outgoing: &Receiver<Out>, emit: &imp
 }
 
 fn close(ws: &mut WebSocket<Socket>, code: u16, reason: &str) {
-    ws.get_mut().poll = None;
+    ws.get_mut().unwatch();
     let _ = ws.close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_owned().into() }));
     // Let the close frame go out before the socket drops.
     for _ in 0..20 {
@@ -340,6 +363,21 @@ mod tests {
         }
         delays.sort_unstable();
         assert!(delays[1] < Duration::from_millis(10), "queue-to-receive timings: {delays:?}");
+    }
+
+    #[test]
+    fn a_queued_send_interrupts_a_read_even_with_data_waiting_and_the_data_stays() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tab = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut socket = Socket::new(listener.accept().unwrap().0);
+        let wake = socket.watch().unwrap();
+        tab.write_all(b"frame").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        wake.ring();
+        let mut buffer = [0; 16];
+        assert_eq!(socket.read(&mut buffer).unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(socket.read(&mut buffer).unwrap(), 5);
+        assert_eq!(&buffer[..5], b"frame");
     }
 
     #[test]
