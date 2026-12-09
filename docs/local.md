@@ -57,7 +57,7 @@ tailscale serve --bg 8080
 ## Limits of the local setup
 
 - Without a TURN server, calls only connect when the browsers can reach each other directly: on the same machine, the same network, or the same tailnet. For friends on other networks, run the [Docker setup](../README.md#docker), which includes coturn.
-- Invite links, rooms and chat live in memory, so they disappear when you stop the server. Kept rooms are the exception: the server saves them to `data/rooms.json` in the project folder (set `ROOMS_FILE` to use another path), so their links still work after a restart.
+- Invite links, rooms and chat live in memory, so they disappear when you stop the server. Kept rooms are the exception: the server saves them to `data/rooms.json` in the project folder (set `ROOMS_FILE` to use another path), so their links still work after a restart. Their boards are saved to `data/boards/` (set `BOARDS_DIR` to use another folder) when the room empties, and deleted 7 days after the last visit.
 - After you pull new code, run `pnpm build` again before `pnpm start`, because the server serves the built files in `dist/web`.
 
 To change the code with live reload, see [Develop and test](../README.md#develop-and-test).
