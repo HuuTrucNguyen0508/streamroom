@@ -510,22 +510,46 @@ describe("Glass", () => {
     expect(timers).toHaveLength(0);
   });
 
-  it("never sends a pointer held from before newer ink, or from a friend who has gone", () => {
-    const { draw, toBob, last, live, bobDraws, timers } = setup();
-    const gen = live();
-    const socket = last();
-    socket.bufferedAmount = GLASS_BUFFER + 1;
-    toBob.receive({ t: "leave", s: me });
-    bobDraws(1, [[0.1, 0.1]], false);
-    socket.bufferedAmount = 0;
-    timers.splice(0).forEach((t) => t.fn());
-    expect(socket.sent).toEqual([mark(gen, bob, "Bob", { t: "down", g: 1, x: 0.1, y: 0.1 })]);
-    socket.bufferedAmount = GLASS_BUFFER + 1;
-    toBob.receive({ t: "move", s: me, x: 0.2, y: 0.3 });
-    draw.linkClosed(bob);
-    socket.bufferedAmount = 0;
-    timers.splice(0).forEach((t) => t.fn());
-    expect(socket.sent.slice(1).map((m) => m.t === "mark" ? (m.m as { t: string }).t : m.t)).toEqual(["up", "forget"]);
+  describe("a friend's pointer held behind a backlog", () => {
+    const kinds = (sent: Record<string, unknown>[]) => sent.map((m) => (m.t === "mark" ? (m.m as { t: string }).t : m.t));
+
+    it("is dropped by their newer down or line, which move the pointer", () => {
+      const { toBob, last, live, bobDraws, timers } = setup();
+      live();
+      const socket = last();
+      toBob.receive({ t: "move", s: me, x: 0.5, y: 0.5 });
+      socket.bufferedAmount = GLASS_BUFFER + 1;
+      toBob.receive({ t: "leave", s: me });
+      bobDraws(1, [[0.1, 0.1], [0.2, 0.2]], false);
+      socket.bufferedAmount = 0;
+      timers.splice(0).forEach((t) => t.fn());
+      expect(kinds(socket.sent)).toEqual(["move", "down", "line"]);
+    });
+
+    it("survives their up, which leaves the pointer alone", () => {
+      const { toBob, last, live, bobDraws, timers } = setup();
+      live();
+      const socket = last();
+      bobDraws(1, [[0.1, 0.1]], false);
+      socket.bufferedAmount = GLASS_BUFFER + 1;
+      toBob.receive({ t: "leave", s: me });
+      toBob.receive({ t: "up", s: me, v: STREAM, g: 1 });
+      socket.bufferedAmount = 0;
+      timers.splice(0).forEach((t) => t.fn());
+      expect(kinds(socket.sent)).toEqual(["down", "up", "leave"]);
+    });
+
+    it("is dropped when they go", () => {
+      const { draw, toBob, last, live, timers } = setup();
+      live();
+      const socket = last();
+      socket.bufferedAmount = GLASS_BUFFER + 1;
+      toBob.receive({ t: "move", s: me, x: 0.2, y: 0.3 });
+      draw.linkClosed(bob);
+      socket.bufferedAmount = 0;
+      timers.splice(0).forEach((t) => t.fn());
+      expect(kinds(socket.sent)).toEqual(["forget"]);
+    });
   });
 
   it("forgets held pointers when the connection starts over", () => {

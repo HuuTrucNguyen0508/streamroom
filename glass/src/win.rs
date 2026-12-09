@@ -305,13 +305,15 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
     // SAFETY: a message loop; `msg` and `wake` outlive each call.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
+        let mut ticked = Instant::now();
         loop {
             let waited = (!PENDING.load(Ordering::SeqCst))
                 .then(|| MsgWaitForMultipleObjectsEx(1, &wake, WAKE_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE));
             let woken = waited == Some(WAIT_OBJECT_0);
-            // Idle for WAKE_MS: a deadline is due whether or not its timer could be set (a hotkey that
-            // won't let go must still be retried, and given up on, with nothing else happening).
-            if waited == Some(WAIT_TIMEOUT) {
+            // At least every WAKE_MS, idle or busy: a deadline is due whether or not its timer could be
+            // set (a hotkey that won't let go must still be retried, and given up on).
+            if waited == Some(WAIT_TIMEOUT) || ticked.elapsed() >= Duration::from_millis(WAKE_MS.into()) {
+                ticked = Instant::now();
                 deliver(Note::Timer);
             }
             if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
