@@ -646,9 +646,8 @@ export class Call {
       case "member-state": {
         const r = this.remotes.get(msg.id);
         if (r) {
-          const watched = this.watchesMyShare(r);
           r.info = { ...r.info, state: msg.state };
-          if (this.watchesMyShare(r) !== watched) this.updateScreenVideo(r);
+          this.updateScreenVideo(r);
           if (msg.state.share) r.shareStreams.add(msg.state.share.streamId);
           // The share's stream id can arrive after its audio track.
           this.applyVolumes(r);
@@ -868,6 +867,7 @@ export class Call {
     clearTimeout(this.goneTimers.get(info.id));
     this.goneTimers.delete(info.id);
     remote.info = info;
+    this.updateScreenVideo(remote);
     remote.away = false;
     remote.lostAt = null;
     if (info.state.share) remote.shareStreams.add(info.state.share.streamId);

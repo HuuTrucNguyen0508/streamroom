@@ -1221,9 +1221,11 @@ describe("share audio and strain", () => {
       const link = {
         remoteId: id,
         state: "connected",
+        alive: true,
         options,
         addTrack(track: unknown, _stream: unknown, o: Options) { const t = transceiver(track); options.set(t, o); return t; },
         setSendOptions(t: Transceiver, o: Options) { options.set(t, o); },
+        resendOffer() {},
         removeTrack() {},
         close() {},
       };
@@ -1252,6 +1254,31 @@ describe("share audio and strain", () => {
       await call.setSharePreset("saver");
       expect(lee.video()).toBe(false);
       expect(old.video()).toBe(true);
+      call.leave();
+    });
+
+    it.each(["member-joined", "joined"] as const)("resumes the picture on an existing link after %s", async (message) => {
+      vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+      const call = setup();
+      const leeId = "lee00001" as MemberId;
+      const lee = watcher(call, leeId, null);
+      const { stream } = await shareWith(call);
+      expect(lee.video()).toBe(false);
+      const state = { muted: false, hasMic: false, share: null, watching: stream.id };
+      const friend = { id: leeId, name: "Lee", state };
+      if (message === "member-joined") {
+        signal.events!.message({ t: "member-left", id: leeId });
+        signal.events!.message({ t: "member-joined", member: friend });
+      } else {
+        signal.events!.drop();
+        signal.events!.message({
+          t: "joined", you: member, resume: "token", chat: [], board: "AAA=", boardEpoch: "epoch",
+          boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [friend] },
+        });
+      }
+      expect(lee.video()).toBe(true);
+      signal.events!.message({ t: "member-state", id: leeId, state });
+      expect(lee.video()).toBe(true);
       call.leave();
     });
 
