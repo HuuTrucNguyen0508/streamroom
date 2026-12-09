@@ -201,6 +201,8 @@ interface Departed {
   wasHost: boolean;
   /** True after an unclean drop: open-vote ballots stay until the resume grace expires. */
   away: boolean;
+  /** The host removed them: the token turns away the reconnect an older client makes anyway. */
+  removed: boolean;
   voter: string | null;
   buckets: Buckets;
   roomId: RoomId;
@@ -218,7 +220,7 @@ export interface RoomsOptions {
   makeId?: (bytes: number) => string;
 }
 
-export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError | "slow_down"; effects: Effect[] };
+export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError | "slow_down" | "removed"; effects: Effect[] };
 
 export class Rooms {
   private readonly rooms = new Map<RoomId, Room>();
@@ -283,6 +285,8 @@ export class Rooms {
     if (this.byConn.has(conn)) effects.push(...this.leaveMember(conn));
 
     let room = this.rooms.get(roomId);
+    const barred = resume === null ? undefined : this.departed.get(resume);
+    if (barred?.removed && barred.roomId === roomId && barred.instance === room?.instance) return { ok: false, error: "removed", effects };
     let inheritHost = false;
     let mayPassLock = false;
     let buckets: Buckets | undefined;
@@ -422,7 +426,7 @@ export class Rooms {
     const claimed = [...this.departed.values()].some((d) => d.wasHost && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
     const record: Departed = {
       tokens, id: member.id, instance: room.instance, wasHost: wasHost && !deliberate && !claimed,
-      away: !deliberate, voter: member.voter, buckets: member.buckets, roomId: room.id, expiresAt: now + this.resumeGraceMs,
+      away: !deliberate, removed: false, voter: member.voter, buckets: member.buckets, roomId: room.id, expiresAt: now + this.resumeGraceMs,
     };
     for (const token of tokens) this.departed.set(token, record);
 
@@ -456,6 +460,39 @@ export class Rooms {
     if (room.locked === locked) return [];
     room.locked = locked;
     return this.broadcastRoom(room);
+  }
+
+  /**
+   * The host takes someone out: a Leave on their behalf, so no resume grace and no seat left behind.
+   * Someone already away is dropped from the grace too. Their token can't bring them back.
+   */
+  remove(conn: ConnId, id: MemberId): Effect[] {
+    const entry = this.byConn.get(conn);
+    if (!entry) return [notJoined(conn)];
+    const { room, member } = entry;
+    if (room.hostId !== member.id) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "Only the host can remove someone." } }];
+    }
+    if (id === member.id) return [];
+    const now = this.now();
+    const target = room.members.find((m) => m.id === id);
+    if (target) {
+      const effects: Effect[] = [
+        { kind: "send", to: target.conn, msg: { t: "removed" } },
+        ...this.leaveMember(target.conn, true),
+        { kind: "close", to: target.conn, reason: "removed" },
+      ];
+      this.departed.get(target.resume)!.removed = true;
+      return effects;
+    }
+    const away = [...this.departed.values()].find((d) => d.away && d.id === id && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
+    if (!away) return [];
+    away.away = false;
+    away.wasHost = false;
+    away.removed = true;
+    const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id, gone: true } }));
+    if (away.voter !== null) effects.push(...this.withdrawOpenBallots(room, [away.voter], now));
+    return effects;
   }
 
   updateState(conn: ConnId, state: MemberState): Effect[] {

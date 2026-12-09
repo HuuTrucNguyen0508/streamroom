@@ -40,7 +40,7 @@ import { Board, type BoardContent } from "./board.ts";
 import { voterKey } from "../../shared/votes.ts";
 
 /** "gone": the room no longer exists (expired, deleted by its host, or lost in a server restart). */
-export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone";
+export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone" | "removed";
 
 export interface RemoteView {
   id: MemberId;
@@ -717,6 +717,11 @@ export class Call {
         }
         return;
       }
+      case "removed":
+        // The host took us out: no reconnect, and no resume token for a reload to claim a seat with.
+        this.leave();
+        this.setPhase("removed");
+        return;
       case "pong":
         return;
     }
@@ -1529,6 +1534,11 @@ export class Call {
 
   setLocked(locked: boolean): void {
     this.sig.send({ t: "lock", locked });
+  }
+
+  /** Host only: take a friend out of the room. They can come back with the link unless it's locked. */
+  remove(id: MemberId): void {
+    this.sig.send({ t: "remove", id });
   }
 
   /** A friend's voice. Remembered by name, so it survives reconnects and the next call. */

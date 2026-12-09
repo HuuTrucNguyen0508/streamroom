@@ -75,6 +75,8 @@ export class Signaling {
     this.stopped = true;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.pingTimer) clearInterval(this.pingTimer);
+    // Nothing more is read: a "removed" can be followed by an error meant for older clients.
+    if (this.ws) this.ws.onmessage = this.ws.onclose = null;
     this.ws?.close(1000, "bye");
     this.ws = null;
   }

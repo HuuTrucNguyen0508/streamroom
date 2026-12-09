@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import type { Draw } from "../rtc/draw.ts";
@@ -64,7 +64,7 @@ function sharesOf(view: CallView): Share[] {
 export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const [stageId, setStageId] = useState<Share["id"] | null>(null);
   const [showStats, setShowStats] = useState(false);
-  const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | "leave" | null>(null);
+  const [menu, setMenu] = useState<"share" | "share-quality" | "mic" | "leave" | { remove: MemberId } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setErrorText] = useState<string | null>(null);
   // Counts errors raised, so the same one raised again still shows on a fullscreen share.
@@ -280,6 +280,11 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
     else if (menuBefore.current === "leave" && (document.activeElement === document.body || document.activeElement === null)) leaveRef.current?.focus();
     menuBefore.current = menu;
   }, [menu]);
+  const removing = typeof menu === "object" && menu !== null ? menu.remove : null;
+  // The friend left, or we stopped being host, while the check was open: nothing left to confirm.
+  useEffect(() => {
+    if (removing !== null && (!view.isHost || !view.members.some((m) => m.id === removing))) setMenu(null);
+  }, [removing, view.isHost, view.members]);
   // Coming back to the tab with the chat open counts as reading it.
   useEffect(() => {
     if (!chatOpen) return;
@@ -495,6 +500,17 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
               level={() => call.levelOf(m.id)}
               volume={m.volume}
               onVolume={(v) => call.setVolume(m.id, v)}
+              remove={view.isHost ? {
+                open: removing === m.id,
+                locked: view.locked,
+                onAsk: () => setMenu(removing === m.id ? null : { remove: m.id }),
+                onCancel: () => setMenu(null),
+                onConfirm: () => {
+                  call.remove(m.id);
+                  setMenu(null);
+                  setToast(`${m.name} was removed.`);
+                },
+              } : undefined}
             />
           ))}
         </ul>
@@ -932,11 +948,24 @@ interface SeatProps {
   level: () => number;
   volume?: number;
   onVolume?: (v: number) => void;
+  /** The host's way to take this friend out, behind a check. */
+  remove?: { open: boolean; locked: boolean; onAsk: () => void; onCancel: () => void; onConfirm: () => void };
 }
 
-function Seat({ name, you, host, muted, deafened, sharing, connection, away = false, level, volume, onVolume }: SeatProps) {
+function Seat({ name, you, host, muted, deafened, sharing, connection, away = false, level, volume, onVolume, remove }: SeatProps) {
   const ref = useLevel<HTMLLIElement>(level);
   const pending = away || (connection !== undefined && connection !== "connected");
+  const askRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
+  const open = remove?.open === true;
+  useEffect(() => {
+    if (open) cancelRef.current?.focus();
+    // Closing the check (Cancel, Escape) puts focus back on Remove rather than losing it.
+    else if (wasOpen.current && (document.activeElement === document.body || document.activeElement === null)) askRef.current?.focus();
+    wasOpen.current = open;
+  }, [open]);
+  const checkId = `remove-check-${useId()}`;
   return (
     <li class={`seat${muted ? " is-muted" : ""}${pending ? " is-pending" : ""}`} ref={ref} data-testid="seat">
       <div class="seat-face" aria-hidden="true">
@@ -963,7 +992,23 @@ function Seat({ name, you, host, muted, deafened, sharing, connection, away = fa
             <input type="range" min={0} max={100} step={1} value={Math.round(volume * 100)} onInput={(e) => onVolume(Number(e.currentTarget.value) / 100)} />
           </label>
         )}
+        {remove && (
+          <button ref={askRef} class="btn btn-ghost btn-sm seat-remove" data-testid="seat-remove" aria-haspopup="dialog" aria-expanded={open} onClick={remove.onAsk}>
+            Remove<span class="sr-only"> {name}</span>
+          </button>
+        )}
       </div>
+      {remove && open && (
+        <div class="menu leave-confirm seat-confirm" role="dialog" aria-labelledby={checkId} data-testid="remove-confirm">
+          <p id={checkId} class="leave-confirm-text">
+            {remove.locked ? `Remove ${name}? The room is locked, so the link won't let them back in.` : `Remove ${name}? They can come back with the link unless you lock the room.`}
+          </p>
+          <div class="leave-confirm-actions">
+            <button ref={cancelRef} class="btn btn-ghost" data-testid="remove-cancel" onClick={remove.onCancel}>Cancel</button>
+            <button class="btn btn-leave" data-testid="remove-confirm-button" onClick={remove.onConfirm}>Remove</button>
+          </div>
+        </div>
+      )}
     </li>
   );
 }

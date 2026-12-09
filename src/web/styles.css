@@ -959,6 +959,7 @@ select.input {
 .seat {
   --level: 0;
   --face: 112px;
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1045,6 +1046,23 @@ select.input {
 .seat-meta {
   font-size: 0.8125rem;
   color: var(--dust);
+}
+
+/* Quiet until wanted: the check that follows carries the weight. */
+.seat-remove {
+  justify-self: center;
+  min-height: 26px;
+  margin-top: 0.1rem;
+  font-size: 0.8125rem;
+}
+
+.has-stage .seat-remove {
+  justify-self: start;
+}
+
+.seat-remove:hover:not(:disabled),
+.seat-remove[aria-expanded="true"] {
+  color: var(--flare);
 }
 
 .seat-volume input {
@@ -1422,6 +1440,15 @@ select.input {
   color: var(--flare);
 }
 
+/* A seat's check opens over the seat itself, not off to one side like Leave's. */
+.menu.seat-confirm {
+  left: 50%;
+  right: auto;
+  translate: -50% 0;
+  width: min(300px, calc(100vw - 2rem));
+  text-align: left;
+}
+
 /* --------------------------------------------------------------- narrow */
 
 @media (max-width: 860px) {
@@ -1489,6 +1516,21 @@ select.input {
 
   .has-stage .seat-volume input {
     width: 100%;
+  }
+}
+
+/* Seats sit near the screen's edges here, so the check centres on the screen instead of its seat. */
+@media (max-width: 720px) {
+  .menu.seat-confirm {
+    position: fixed;
+    top: 50%;
+    bottom: auto;
+    left: 1rem;
+    right: 1rem;
+    translate: 0 -50%;
+    width: auto;
+    max-width: 320px;
+    margin-inline: auto;
   }
 }
 
