@@ -3,19 +3,27 @@
 //! the bar window holds "Start drawing" while Glass asks. Esc and Win+Alt+P are global hotkeys,
 //! registered only while they mean something. Both windows are left out of screen capture, so the
 //! share's viewers see the marks once, in their own layer.
+//!
+//! Input fails closed: the windows take more only once the pixels that show it are up, and when a
+//! native call fails the overlay comes down, handing the mouse, Esc and Win+Alt+P back to the desktop
+//! before the tab hears the pen is off, and only then that nothing is placed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, Pixmap};
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WPARAM};
+use windows_sys::Win32::Foundation::{
+    FALSE, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SetLastError, TRUE, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HBITMAP, HDC,
@@ -29,7 +37,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
@@ -37,17 +46,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
-    GetMessageW, GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GetMessageW, GetQueueStatus, GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, QS_INPUT,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, USER_TIMER_MINIMUM, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::app::{App, Pen, Pointer, Target};
+use crate::board::Mark;
 use crate::monitor::Output;
 use crate::overlay::{self, Capture, Cursor};
 use crate::protocol::Inbound;
@@ -60,13 +70,24 @@ const CLASS: &str = "StreamroomGlass";
 const WM_SERVER: u32 = WM_APP + 1;
 /// In Win32_UI_Controls, which Glass otherwise doesn't need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The left button is down, in a mouse message's wParam.
+const MK_LBUTTON: usize = 0x0001;
+const ERROR_HOTKEY_NOT_REGISTERED: i32 = 1419;
 const HOTKEY_ESC: i32 = 1;
 const HOTKEY_TOGGLE: i32 = 2;
+/// The next frame, or something the app has due.
 const TIMER: usize = 1;
+/// Server events left from a turn that stopped early, picked up once input has gone first.
+const TIMER_SERVER: usize = 2;
+/// Server events waiting for the window thread, at most. A flood fills it and then holds up the tab's
+/// socket, so the tab's own send-buffer limits apply, instead of growing Glass's memory.
+const INBOX: usize = 256;
+/// Server events handled in one turn of the message loop.
+const BATCH: usize = 64;
 
 /// The hidden window that owns the loop, for the console's Ctrl+C handler and the server's threads.
 static HIDDEN: AtomicUsize = AtomicUsize::new(0);
-/// A WM_SERVER is already on its way.
+/// A wake-up for the server events is on its way: a WM_SERVER, or TIMER_SERVER.
 static POSTED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -90,18 +111,83 @@ enum Note {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mouse {
-    Move(i32, i32),
+    /// With whether the left button is still down.
+    Move(i32, i32, bool),
     Down(i32, i32),
     Up(i32, i32),
     Leave,
     CaptureLost,
 }
 
+/// Glass's console lines go out from a thread of their own: a console slow to take them, or a full
+/// stderr pipe, must never hold up the thread that hands input back to the desktop. Past a backlog,
+/// lines are dropped.
+macro_rules! log {
+    ($($arg:tt)*) => { log_line(Line::Text(format!($($arg)*))) };
+}
+
+enum Line {
+    Text(String),
+    Flush(SyncSender<()>),
+}
+
+fn log_line(line: Line) {
+    static LOG: OnceLock<Option<SyncSender<Line>>> = OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Line>(64);
+        let writer = move || {
+            for line in rx {
+                match line {
+                    Line::Text(text) => {
+                        let _ = writeln!(io::stderr(), "{text}");
+                    }
+                    Line::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        };
+        thread::Builder::new().name("log".into()).spawn(writer).ok()?;
+        Some(tx)
+    });
+    if let Some(log) = log {
+        let _ = log.try_send(line);
+    }
+}
+
+/// Gives the lines logged so far a moment to go out before the process ends.
+fn flush_log() {
+    let (done, wait) = mpsc::sync_channel(1);
+    log_line(Line::Flush(done));
+    let _ = wait.recv_timeout(Duration::from_secs(1));
+}
+
+/// Makes the native step `step` fail on purpose, for checking failure paths by hand: the
+/// `fault-injection` build reads a comma-separated list of steps from GLASS_FAULT. Release builds
+/// leave the feature off, and then nothing fails on purpose.
+#[cfg(feature = "fault-injection")]
+fn fault(step: &str) -> bool {
+    std::env::var("GLASS_FAULT").is_ok_and(|f| f.split(',').any(|s| s.trim() == step))
+}
+
+#[cfg(not(feature = "fault-injection"))]
+fn fault(_: &str) -> bool {
+    false
+}
+
 pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) -> Result<(), String> {
     // SAFETY: plain Win32 calls on this thread; every pointer passed lives through the call.
-    let (instance, hidden, hook) = unsafe {
-        // Before any window: positions and sizes in device pixels on every monitor.
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let (instance, hidden, hook, hook_failed) = unsafe {
+        // Before any window: positions and sizes in device pixels on every monitor. Without that,
+        // Windows would scale the overlay and the clicks it takes, and they'd miss each other.
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let why = io::Error::last_os_error();
+            if AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                == 0
+            {
+                return Err(format!("Can't work in each monitor's own pixels (per-monitor DPI awareness): {why}"));
+            }
+        }
         quiet_console();
         let instance = GetModuleHandleW(null());
         let class = wide(CLASS);
@@ -136,25 +222,40 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         }
         HIDDEN.store(hidden as usize, Ordering::SeqCst);
         SetConsoleCtrlHandler(Some(on_console_close), TRUE);
-        let hook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            null_mut(),
-            Some(on_foreground),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        (instance, hidden, hook)
+        let hook = if fault("hook") {
+            null_mut()
+        } else {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(on_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        let hook_failed = hook.is_null().then(io::Error::last_os_error);
+        (instance, hidden, hook, hook_failed)
     };
 
-    let (tx, events) = mpsc::channel();
+    let (tx, events) = mpsc::sync_channel(INBOX);
     let outbox = server::start(server::Config { origins }, listener, move |e| {
-        let _ = tx.send(e);
-        if !POSTED.swap(true, Ordering::SeqCst) {
-            // SAFETY: posting to a window handle is safe even if the window is gone.
-            unsafe { PostMessageW(HIDDEN.load(Ordering::SeqCst) as HWND, WM_SERVER, 0, 0) };
+        // A friend's pointer move is overtaken by the next one, so it's what a flood lets go of.
+        // Anything else waits for room, and the tab's socket with it.
+        let movement = matches!(&e, Event::Message(_, Inbound::Mark { mark: Mark::Move { .. }, .. }));
+        match tx.try_send(e) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) if movement => return,
+            Err(TrySendError::Full(e)) => {
+                wake_window();
+                if tx.send(e).is_err() {
+                    return;
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => return,
         }
+        wake_window();
     });
     let mut glass = Glass {
         app: App::new(wanted.map(|w| overlay::monitor_name(&w))),
@@ -168,15 +269,26 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         overlay: None,
         hotkeys: Hotkeys::default(),
         timer: None,
+        server_timer: false,
         dirty: false,
         last_paint: None,
         started: Instant::now(),
         pointer: Mouse::Leave,
         pressed: None,
         tracking: None,
+        retry: None,
+        failures: 0,
+        pen: hook_failed.is_none(),
     };
-    // The mouse and keyboard Windows gives every program.
-    glass.app.set_seat(true, true, 0.0);
+    match hook_failed {
+        // The mouse and keyboard Windows gives every program.
+        None => glass.app.set_seat(true, true, 0.0),
+        // Esc is everyone's while the pen is on; without hearing that another program came to the
+        // front, Glass couldn't give it back.
+        Some(why) => log!(
+            "The pen is off for this run: Glass can't tell when another program comes to the front ({why}). Marks still show."
+        ),
+    }
     GLASS.with(|g| *g.borrow_mut() = Some(glass));
     deliver(Note::Displays);
 
@@ -191,14 +303,29 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
     // Takes the windows down and lets go of the hotkeys.
     let glass = GLASS.with(|g| g.borrow_mut().take());
     drop(glass);
-    // SAFETY: handles this function made.
+    // SAFETY: handles this function made. Ctrl+C now ends the process the default way.
     unsafe {
+        SetConsoleCtrlHandler(Some(on_console_close), FALSE);
+        HIDDEN.store(0, Ordering::SeqCst);
         if !hook.is_null() {
             UnhookWinEvent(hook);
         }
         DestroyWindow(hidden);
     }
+    flush_log();
     Ok(())
+}
+
+/// Tells the window thread server events are waiting, unless a wake-up is already on its way.
+fn wake_window() {
+    if !POSTED.swap(true, Ordering::SeqCst) {
+        let hidden = HIDDEN.load(Ordering::SeqCst) as HWND;
+        // SAFETY: posting to a window handle is safe even if the window is gone.
+        if hidden.is_null() || fault("post") || unsafe { PostMessageW(hidden, WM_SERVER, 0, 0) } == 0 {
+            // Nothing is on its way, so the next event tries again.
+            POSTED.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Hands `note` to Glass, now or, when Glass is busy further up this thread's stack, as soon as it
@@ -229,9 +356,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_SERVER => Note::Server,
         WM_HOTKEY => Note::Hotkey(wp as i32),
         WM_TIMER if wp == TIMER => Note::Timer,
+        WM_TIMER if wp == TIMER_SERVER => Note::Server,
         WM_DISPLAYCHANGE | WM_DPICHANGED => Note::Displays,
         WM_CLOSE => Note::Quit,
-        WM_MOUSEMOVE => Note::Mouse(hwnd, Mouse::Move(at().0, at().1)),
+        WM_MOUSEMOVE => Note::Mouse(hwnd, Mouse::Move(at().0, at().1, wp & MK_LBUTTON != 0)),
         WM_LBUTTONDOWN => Note::Mouse(hwnd, Mouse::Down(at().0, at().1)),
         WM_LBUTTONUP => Note::Mouse(hwnd, Mouse::Up(at().0, at().1)),
         WM_MOUSELEAVE => Note::Mouse(hwnd, Mouse::Leave),
@@ -246,11 +374,13 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
     deliver(Note::Foreground);
 }
 
-/// Ctrl+C, or the console closing: take the overlay down on the loop's thread.
+/// Ctrl+C, or the console closing: take the overlay down on the loop's thread. Once the loop is gone,
+/// or the message can't be posted, the default handler ends the process, and Windows takes the
+/// windows and hotkeys with it.
 unsafe extern "system" fn on_console_close(_: u32) -> windows_sys::core::BOOL {
+    let hidden = HIDDEN.load(Ordering::SeqCst) as HWND;
     // SAFETY: posting to a window handle is safe even if the window is gone.
-    unsafe { PostMessageW(HIDDEN.load(Ordering::SeqCst) as HWND, WM_CLOSE, 0, 0) };
-    TRUE
+    if hidden.is_null() || unsafe { PostMessageW(hidden, WM_CLOSE, 0, 0) } == 0 { FALSE } else { TRUE }
 }
 
 /// A click in the console would otherwise start a selection that blocks Glass's next log line.
@@ -276,6 +406,12 @@ fn set_cursor(c: Cursor) {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+/// Input is waiting in this thread's queue.
+fn input_waiting() -> bool {
+    // SAFETY: a plain call; the high word is what the queue holds now.
+    unsafe { GetQueueStatus(QS_INPUT) >> 16 != 0 }
 }
 
 /// A monitor, in device pixels on the virtual desktop.
@@ -305,9 +441,9 @@ fn monitors() -> Vec<Monitor> {
             }
             let device = &info.szDevice;
             let device = String::from_utf16_lossy(&device[..device.iter().position(|&c| c == 0).unwrap_or(32)]);
-            let (mut dpi, mut dpi_y) = (96, 96);
-            // SAFETY: out pointers to locals.
-            unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) };
+            let (mut dpi, mut dpi_y) = (0, 0);
+            // SAFETY: out pointers to locals. The placed overlay asks its own window instead.
+            let ok = unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) } == 0;
             let r = info.monitorInfo.rcMonitor;
             Some(Monitor {
                 output: Output {
@@ -316,10 +452,17 @@ fn monitors() -> Vec<Monitor> {
                     height: r.bottom - r.top,
                 },
                 origin: (r.left, r.top),
-                scale: dpi.max(1) as f32 / 96.0,
+                scale: if ok && dpi > 0 { dpi as f32 / 96.0 } else { 1.0 },
             })
         })
         .collect()
+}
+
+/// The scale of the monitor `hwnd` is on, as Windows tells a per-monitor-aware window.
+fn window_scale(hwnd: HWND) -> Option<f32> {
+    // SAFETY: a window this process owns.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    (dpi > 0).then(|| dpi as f32 / 96.0)
 }
 
 /// A layered window and the bitmap its pixels go up from.
@@ -337,8 +480,11 @@ struct Dib {
 }
 
 impl Layered {
-    fn new(instance: HINSTANCE, ex_style: u32) -> Option<Self> {
+    /// A hidden window at `at` on the virtual desktop, `size` big: on the monitor it's for from the
+    /// start, so Windows gives it that monitor's DPI.
+    fn new(instance: HINSTANCE, ex_style: u32, at: (i32, i32), size: (u32, u32)) -> Result<Self, String> {
         let class = wide(CLASS);
+        let (w, h) = (i32::try_from(size.0).unwrap_or(1), i32::try_from(size.1).unwrap_or(1));
         // SAFETY: a window of the class `run` registered; the strings live through the call.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -346,10 +492,10 @@ impl Layered {
                 class.as_ptr(),
                 class.as_ptr(),
                 WS_POPUP,
-                0,
-                0,
-                0,
-                0,
+                at.0,
+                at.1,
+                w,
+                h,
                 null_mut(),
                 null_mut(),
                 instance,
@@ -357,17 +503,16 @@ impl Layered {
             )
         };
         if hwnd.is_null() {
-            eprintln!("Can't make the overlay's window: {}", io::Error::last_os_error());
-            return None;
+            return Err(format!("can't make the overlay's window: {}", io::Error::last_os_error()));
         }
         // SAFETY: a window this process owns.
         if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } == 0 {
-            eprintln!(
+            log!(
                 "Can't keep the overlay out of the share ({}), so viewers may see marks twice.",
                 io::Error::last_os_error()
             );
         }
-        Some(Layered { hwnd, dib: None })
+        Ok(Layered { hwnd, dib: None })
     }
 
     /// Puts `pixmap` on the screen with its top-left corner at `at`, in device pixels.
@@ -390,6 +535,9 @@ impl Layered {
         let pos = POINT { x: at.0, y: at.1 };
         let extent = SIZE { cx: size.0 as i32, cy: size.1 as i32 };
         let origin = POINT { x: 0, y: 0 };
+        if alpha_floor > 0 && fault("upload-pen") {
+            return Err("can't update the overlay: fault injected".into());
+        }
         // SAFETY: all pointers are to locals; the DIB is selected into `dib.dc`.
         let ok =
             unsafe { UpdateLayeredWindow(self.hwnd, null_mut(), &pos, &extent, dib.dc, &origin, 0, &blend, ULW_ALPHA) };
@@ -399,15 +547,26 @@ impl Layered {
 
 impl Drop for Layered {
     fn drop(&mut self) {
-        // SAFETY: a window this process made and nothing else destroys.
-        unsafe { DestroyWindow(self.hwnd) };
+        // SAFETY: a window this process made and nothing else destroys. Hidden first, so it takes no
+        // input even if destroying it failed.
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+            if DestroyWindow(self.hwnd) == 0 {
+                log!("Can't close an overlay window: {}", io::Error::last_os_error());
+            }
+        }
     }
 }
 
 impl Dib {
     /// A top-down 32-bit DIB section, selected into its own memory DC.
     fn new((w, h): (u32, u32)) -> Option<Self> {
-        // SAFETY: GDI calls with a BITMAPINFO on the stack; failures are checked.
+        let (Ok(width), Ok(height)) = (i32::try_from(w), i32::try_from(h)) else { return None };
+        if width == 0 || height == 0 {
+            return None;
+        }
+        // SAFETY: GDI calls with a BITMAPINFO on the stack; failures are checked, and what was made
+        // before one is freed.
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             if dc.is_null() {
@@ -415,19 +574,28 @@ impl Dib {
             }
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = w as i32;
+            info.bmiHeader.biWidth = width;
             // Negative: rows from the top, like tiny-skia's.
-            info.bmiHeader.biHeight = -(h as i32);
+            info.bmiHeader.biHeight = -height;
             info.bmiHeader.biPlanes = 1;
             info.bmiHeader.biBitCount = 32;
             info.bmiHeader.biCompression = BI_RGB;
             let mut bits = null_mut();
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
                 DeleteDC(dc);
                 return None;
             }
             let old = SelectObject(dc, bitmap);
+            // HGDI_ERROR is -1.
+            if old.is_null() || old as isize == -1 {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return None;
+            }
             Some(Dib { dc, bitmap, old, bits: bits.cast(), size: (w, h) })
         }
     }
@@ -454,7 +622,7 @@ struct Overlay {
     bar: Layered,
     pixmap: Option<Pixmap>,
     bar_pixmap: Option<Pixmap>,
-    /// The ink window is on the screen.
+    /// The ink window is on the screen: its first frame went up.
     shown: bool,
     /// What the windows take now.
     applied: Capture,
@@ -465,44 +633,50 @@ impl Overlay {
         overlay::logical(self.size.0 as i32, self.size.1 as i32, self.scale)
     }
 
-    /// Makes the windows take what `to` says. Widening must wait until `to`'s pixels are up.
-    fn apply(&mut self, to: Capture) {
+    /// Makes the windows take what `to` says. Widening must wait until `to`'s pixels are up. On an
+    /// error the windows may take anything, so the overlay must come down.
+    fn apply(&mut self, to: Capture) -> Result<(), String> {
         let (was_all, all) = (self.applied == Capture::All, to == Capture::All);
         // SAFETY: windows this overlay owns.
         unsafe {
             if was_all != all {
+                if all && fault("apply-all") {
+                    return Err("can't let the overlay take clicks: fault injected".into());
+                }
                 let ex = GetWindowLongPtrW(self.ink.hwnd, GWL_EXSTYLE);
+                if ex == 0 {
+                    return Err(format!("can't read the overlay's style: {}", io::Error::last_os_error()));
+                }
                 let transparent = WS_EX_TRANSPARENT as isize;
-                SetWindowLongPtrW(self.ink.hwnd, GWL_EXSTYLE, if all { ex & !transparent } else { ex | transparent });
-                SetWindowPos(
-                    self.ink.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
+                let style = if all { ex & !transparent } else { ex | transparent };
+                // The previous style comes back, and only the last error tells a failure from a zero.
+                SetLastError(0);
+                if SetWindowLongPtrW(self.ink.hwnd, GWL_EXSTYLE, style) == 0 && GetLastError() != 0 {
+                    return Err(format!("can't change where the overlay takes clicks: {}", io::Error::last_os_error()));
+                }
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+                if SetWindowPos(self.ink.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) == 0 {
+                    return Err(format!("can't apply where the overlay takes clicks: {}", io::Error::last_os_error()));
+                }
             }
             match to {
                 // After the ink window's z-order changes, or the ink window takes the bar's clicks.
                 Capture::Bar(_) => {
-                    SetWindowPos(
-                        self.bar.hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                    if SetWindowPos(self.bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) == 0 {
+                        return Err(format!("can't show the toolbar: {}", io::Error::last_os_error()));
+                    }
                 }
                 _ => {
                     ShowWindow(self.bar.hwnd, SW_HIDE);
+                    if IsWindowVisible(self.bar.hwnd) != 0 {
+                        return Err("can't hide the toolbar".into());
+                    }
                 }
             }
         }
         self.applied = to;
+        Ok(())
     }
 }
 
@@ -510,6 +684,8 @@ impl Overlay {
 struct Hotkeys {
     esc: bool,
     toggle: Toggle,
+    /// Letting go of one failed; said so once.
+    stuck: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -535,6 +711,8 @@ struct Glass {
     hotkeys: Hotkeys,
     /// When the timer fires, if it's set.
     timer: Option<f64>,
+    /// TIMER_SERVER is set.
+    server_timer: bool,
     dirty: bool,
     last_paint: Option<f64>,
     started: Instant,
@@ -544,6 +722,12 @@ struct Glass {
     pressed: Option<HWND>,
     /// The window asked to report WM_MOUSELEAVE.
     tracking: Option<HWND>,
+    /// After the overlay's windows failed: when they may be made again.
+    retry: Option<f64>,
+    /// Failures since the overlay last put up a frame.
+    failures: u32,
+    /// The pen can be offered: Glass hears when another program comes to the front.
+    pen: bool,
 }
 
 impl Glass {
@@ -554,28 +738,7 @@ impl Glass {
     fn note(&mut self, note: Note) {
         let now = self.now();
         match note {
-            Note::Server => {
-                POSTED.store(false, Ordering::SeqCst);
-                let mut marks = false;
-                while let Ok(event) = self.events.try_recv() {
-                    // Marks only change the picture; everything else may change where it goes.
-                    let marks_only = matches!(
-                        &event,
-                        Event::Message(_, Inbound::Mark { .. } | Inbound::Forget { .. } | Inbound::Wipe { .. })
-                    );
-                    if self.app.handle(event, self.now()) {
-                        self.dirty = true;
-                    }
-                    if marks_only {
-                        marks = true;
-                    } else {
-                        self.sync();
-                    }
-                }
-                if marks {
-                    self.update();
-                }
-            }
+            Note::Server => self.drain(),
             Note::Hotkey(HOTKEY_ESC) => {
                 self.app.escape(now);
                 self.dirty = true;
@@ -586,33 +749,39 @@ impl Glass {
                 self.dirty = true;
                 self.update();
                 // Esc is armed at once here, so "waiting for keyboard focus" is already over.
-                let answer = if matches!(self.app.pen, Pen::On { .. }) { "pen on" } else { answer };
-                eprintln!("Win+Alt+P: {answer}");
+                let answer = match self.app.pen {
+                    _ if !self.pen => "the pen is off for this run",
+                    Pen::On { .. } => "pen on",
+                    Pen::Focusing { .. } => answer,
+                    _ if answer == "waiting for keyboard focus" => "pen off",
+                    _ => answer,
+                };
+                log!("Win+Alt+P: {answer}");
             }
             Note::Hotkey(_) => {}
             Note::Timer => {
                 // SAFETY: the timer `wake_at` set on the hidden window.
                 unsafe { KillTimer(self.hidden, TIMER) };
                 self.timer = None;
-                self.update();
+                if self.retry.is_some_and(|t| now >= t) {
+                    self.sync();
+                } else {
+                    self.update();
+                }
             }
-            Note::Displays => {
-                self.monitors = monitors();
-                self.sync();
-            }
+            Note::Displays => self.sync(),
             Note::Foreground => {
                 // Esc is everyone's while the pen is on; another program in front needs it back.
                 if overlay::wants_escape(self.app.input()) {
-                    eprintln!("Another window came to the front, so the pen is off.");
                     self.app.escape(now);
                     self.dirty = true;
                     self.update();
+                    log!("Another window came to the front, so the pen is off.");
                 }
             }
             Note::Quit => {
                 self.drop_overlay();
                 self.send_outgoing();
-                self.arm_hotkeys(now);
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
             }
@@ -620,53 +789,154 @@ impl Glass {
         }
     }
 
-    /// Makes the overlay match what the app wants, sends any status that is due, then updates.
+    /// Handles up to BATCH server events. The rest, or all of them while input is waiting, wait for a
+    /// timer, which Windows delivers only once input has gone first: a flood from the tab can't hold
+    /// up Esc, a click on Done, or the foreground change.
+    fn drain(&mut self) {
+        if self.server_timer {
+            // SAFETY: the timer `later` set on the hidden window.
+            unsafe { KillTimer(self.hidden, TIMER_SERVER) };
+            self.server_timer = false;
+        }
+        let (mut handled, mut placement) = (0, false);
+        let more = loop {
+            if handled == BATCH || (handled > 0 && input_waiting()) {
+                break true;
+            }
+            let event = match self.events.try_recv() {
+                Ok(event) => event,
+                Err(_) => {
+                    POSTED.store(false, Ordering::SeqCst);
+                    // One sent just before the store found a wake-up on its way, and posted none.
+                    match self.events.try_recv() {
+                        Ok(event) => {
+                            POSTED.store(true, Ordering::SeqCst);
+                            event
+                        }
+                        Err(_) => break false,
+                    }
+                }
+            };
+            placement |= self.receive(event);
+            handled += 1;
+        };
+        if more {
+            self.later();
+        }
+        if placement {
+            self.sync();
+        } else if handled > 0 {
+            self.update();
+        }
+    }
+
+    /// Picks up the server events after the input that's waiting. POSTED stays set: this is the
+    /// wake-up on its way.
+    fn later(&mut self) {
+        // SAFETY: a timer on, or a message to, the hidden window, which outlives them.
+        unsafe {
+            if SetTimer(self.hidden, TIMER_SERVER, USER_TIMER_MINIMUM, None) != 0 {
+                self.server_timer = true;
+            } else if PostMessageW(self.hidden, WM_SERVER, 0, 0) == 0 {
+                POSTED.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Hands one server event to the app. Returns whether it can change where the share is drawn
+    /// and what the tab is told about that.
+    fn receive(&mut self, event: Event) -> bool {
+        let placement = matches!(
+            &event,
+            Event::Connected(_)
+                | Event::Disconnected(_)
+                | Event::Message(_, Inbound::Share { .. } | Inbound::Synced { .. } | Inbound::Stop { .. })
+        );
+        if self.app.handle(event, self.now()) {
+            self.dirty = true;
+        }
+        placement
+    }
+
+    /// Makes the overlay match what the app wants and the monitors as they are now, tells the tab,
+    /// then updates.
     fn sync(&mut self) {
-        let outputs: Vec<Output> = self.monitors.iter().map(|m| m.output.clone()).collect();
+        self.monitors = monitors();
+        let outputs = self.outputs();
         let names: Vec<String> = outputs.iter().map(|o| format!("{} {}×{}", o.name, o.width, o.height)).collect();
         let names = names.join(", ");
         if names != self.printed {
-            eprintln!("Monitors: {names}");
+            log!("Monitors: {names}");
             self.printed = names;
         }
         let want = match self.app.target(&outputs) {
             Target::On(o) => Some(o.name.clone()),
             Target::Nowhere | Target::Unplaced(_) => None,
         };
+        let now = self.now();
+        if self.retry.is_some_and(|t| now >= t) {
+            self.retry = None;
+        }
         if self.overlay.as_ref().map(|o| &o.name) != want.as_ref() {
             self.drop_overlay();
-            if let Some(m) = self.monitors.iter().find(|m| Some(&m.output.name) == want.as_ref()) {
-                self.overlay = self.create_overlay(m);
-                if self.overlay.is_some() {
-                    eprintln!("Drawing on {}", m.output.name);
+            if let Some(name) = want
+                && self.retry.is_none()
+                && let Some(m) = self.monitors.iter().find(|m| m.output.name == name)
+            {
+                match self.create_overlay(m) {
+                    Ok(o) => {
+                        self.overlay = Some(o);
+                        log!("Drawing on {name}");
+                    }
+                    Err(e) => self.failed(&e),
                 }
             }
         }
-        // The same monitor, moved, resized or rescaled: the next frame goes up in its new place.
-        if let Some(o) = self.overlay.as_mut()
-            && let Some(m) = self.monitors.iter().find(|m| m.output.name == o.name)
-        {
-            let size = (m.output.width.max(1) as u32, m.output.height.max(1) as u32);
-            if (o.origin, o.size, o.scale) != (m.origin, size, m.scale) {
-                (o.origin, o.size, o.scale) = (m.origin, size, m.scale);
-                self.dirty = true;
-            }
-        }
-        let now = self.now();
-        self.app.set_overlay(self.overlay.is_some(), now);
-        self.send_status(&outputs);
+        self.regeometry();
+        self.publish();
         self.update();
     }
 
-    fn send_status(&mut self, outputs: &[Output]) {
+    /// The same monitor, moved, resized or rescaled. Clicks mustn't be read in the new layout while
+    /// the old one is still on the screen, so a press ends and the windows take nothing until the
+    /// next frame is up in the new place.
+    fn regeometry(&mut self) {
+        let Some(o) = &self.overlay else { return };
+        let Some(m) = self.monitors.iter().find(|m| m.output.name == o.name) else { return };
+        let size = (m.output.width.max(1) as u32, m.output.height.max(1) as u32);
+        let geometry = (m.origin, size, window_scale(o.ink.hwnd).unwrap_or(m.scale));
+        if (o.origin, o.size, o.scale) == geometry {
+            return;
+        }
+        self.end_press();
+        let Some(o) = self.overlay.as_mut() else { return };
+        match o.apply(Capture::None) {
+            Ok(()) => {
+                (o.origin, o.size, o.scale) = geometry;
+                self.dirty = true;
+            }
+            Err(e) => self.failed(&e),
+        }
+    }
+
+    fn outputs(&self) -> Vec<Output> {
+        self.monitors.iter().map(|m| m.output.clone()).collect()
+    }
+
+    /// Tells the tab where things stand: a pen that went off first, then where the share is drawn.
+    /// It's drawn once the overlay's first frame is up.
+    fn publish(&mut self) {
+        let placed = self.overlay.as_ref().is_some_and(|o| o.shown);
+        self.app.set_overlay(placed, self.now());
         // The tab accepts pen changes only while it considers the overlay ready.
         self.send_outgoing();
-        let placed = self.overlay.as_ref().map(|o| o.name.as_str());
-        if let Some((conn, text)) = self.app.status(outputs, placed) {
+        let outputs = self.outputs();
+        let placed = self.overlay.as_ref().filter(|o| o.shown).map(|o| o.name.as_str());
+        if let Some((conn, text)) = self.app.status(&outputs, placed) {
             if text.contains("\"why\":\"ambiguous\"") {
-                eprintln!("More than one monitor matches the share. Start again with --output and the one you share.");
+                log!("More than one monitor matches the share. Start again with --output and the one you share.");
             } else if text.contains("\"why\":\"no-match\"") {
-                eprintln!(
+                log!(
                     "The share matches none of the monitors, so nothing is drawn. Share a whole monitor, and check the name given to --output."
                 );
             }
@@ -675,15 +945,16 @@ impl Glass {
     }
 
     /// Windows that take nothing until the pen says otherwise.
-    fn create_overlay(&self, m: &Monitor) -> Option<Overlay> {
+    fn create_overlay(&self, m: &Monitor) -> Result<Overlay, String> {
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let ink = Layered::new(self.instance, ex | WS_EX_TRANSPARENT)?;
-        let bar = Layered::new(self.instance, ex)?;
-        Some(Overlay {
+        let size = (m.output.width.max(1) as u32, m.output.height.max(1) as u32);
+        let ink = Layered::new(self.instance, ex | WS_EX_TRANSPARENT, m.origin, size)?;
+        let bar = Layered::new(self.instance, ex, m.origin, (1, 1))?;
+        Ok(Overlay {
             name: m.output.name.clone(),
             origin: m.origin,
-            size: (m.output.width.max(1) as u32, m.output.height.max(1) as u32),
-            scale: m.scale,
+            size,
+            scale: window_scale(ink.hwnd).unwrap_or(m.scale),
             ink,
             bar,
             pixmap: None,
@@ -693,16 +964,33 @@ impl Glass {
         })
     }
 
+    /// Takes the overlay down and gives the desktop its input back: the windows, and the mouse
+    /// capture with them, then Esc and Win+Alt+P. What the tab hears comes after, from `publish`.
     fn drop_overlay(&mut self) {
-        // Destroying the windows lets go of the mouse capture.
+        let now = self.now();
+        if self.pressed.take().is_some() {
+            // SAFETY: releases this thread's capture; WM_CAPTURECHANGED waits in NOTES.
+            unsafe { ReleaseCapture() };
+        }
         self.overlay = None;
         self.renderer.clear_ink_cache();
-        self.pressed = None;
         self.tracking = None;
         self.pointer = Mouse::Leave;
         self.last_paint = None;
         CURSOR.set(None);
-        self.app.set_overlay(false, self.now());
+        self.app.set_overlay(false, now);
+        self.arm_hotkeys(now);
+    }
+
+    /// The overlay's windows failed: they come down at once, and are made again after a wait that
+    /// grows with each failure in a row.
+    fn failed(&mut self, why: &str) {
+        self.drop_overlay();
+        self.failures = self.failures.saturating_add(1);
+        let wait = overlay::retry_after(self.failures);
+        self.retry = Some(self.now() + wait);
+        self.publish();
+        log!("The overlay is taken down: {why}. Trying again in {} s.", wait / 1000.0);
     }
 
     fn update(&mut self) {
@@ -713,8 +1001,10 @@ impl Glass {
         let wanted = self.wanted(bar.as_ref());
         if let Some(o) = self.overlay.as_mut() {
             let narrowed = o.applied.before_frame(wanted);
-            if narrowed != o.applied {
-                o.apply(narrowed);
+            if narrowed != o.applied
+                && let Err(e) = o.apply(narrowed)
+            {
+                self.failed(&e);
             }
         }
         self.release_lost_capture();
@@ -722,9 +1012,20 @@ impl Glass {
             g.overlay.as_ref().is_some_and(|o| g.dirty || g.app.board.animating() || o.applied != wanted || !o.shown)
         };
         if repaint(self) && now >= overlay::frame_due(self.last_paint) {
-            self.draw(now, bar.as_ref(), wanted);
+            match self.draw(now, bar.as_ref(), wanted) {
+                Ok(true) => {
+                    self.failures = 0;
+                    self.publish();
+                    self.arm_hotkeys(now);
+                }
+                Ok(false) => {}
+                Err(e) => self.failed(&e),
+            }
         }
-        let due = overlay::wake(self.app.next_wake(), repaint(self), self.last_paint);
+        let due = [overlay::wake(self.app.next_wake(), repaint(self), self.last_paint), self.retry]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min);
         self.wake_at(due, now);
         self.send_outgoing();
         self.update_cursor();
@@ -734,19 +1035,18 @@ impl Glass {
     fn arm_hotkeys(&mut self, now: f64) {
         let esc = overlay::wants_escape(self.app.input());
         if esc != self.hotkeys.esc {
-            // SAFETY: hotkeys on the hidden window, which outlives them.
             if !esc {
-                unsafe { UnregisterHotKey(self.hidden, HOTKEY_ESC) };
-                self.hotkeys.esc = false;
+                if self.unregister(HOTKEY_ESC, "Esc") {
+                    self.hotkeys.esc = false;
+                }
+            // SAFETY: a hotkey on the hidden window, which outlives it.
             } else if unsafe { RegisterHotKey(self.hidden, HOTKEY_ESC, MOD_NOREPEAT, VK_ESCAPE as u32) } != 0 {
                 self.hotkeys.esc = true;
             } else {
-                eprintln!(
-                    "Another program holds Esc ({}), so the pen stays off: there would be no key to stop it.",
-                    io::Error::last_os_error()
-                );
+                let why = io::Error::last_os_error();
                 self.app.escape(now);
                 self.dirty = true;
+                log!("Another program holds Esc ({why}), so the pen stays off: there would be no key to stop it.");
             }
         }
         // Esc is the pen's way out; with it armed, the pen can go on.
@@ -762,21 +1062,35 @@ impl Glass {
                 if unsafe { RegisterHotKey(self.hidden, HOTKEY_TOGGLE, keys, u32::from(b'P')) } != 0 {
                     self.hotkeys.toggle = Toggle::On;
                 } else {
-                    eprintln!(
-                        "Win+Alt+P won't put the pen on: another program has it ({}).",
-                        io::Error::last_os_error()
-                    );
+                    log!("Win+Alt+P won't put the pen on: another program has it ({}).", io::Error::last_os_error());
                     self.hotkeys.toggle = Toggle::Taken;
                 }
             }
             (false, Toggle::On) => {
-                // SAFETY: as above.
-                unsafe { UnregisterHotKey(self.hidden, HOTKEY_TOGGLE) };
-                self.hotkeys.toggle = Toggle::Off;
+                if self.unregister(HOTKEY_TOGGLE, "Win+Alt+P") {
+                    self.hotkeys.toggle = Toggle::Off;
+                }
             }
             (false, Toggle::Taken) => self.hotkeys.toggle = Toggle::Off,
             _ => {}
         }
+    }
+
+    /// Lets go of a hotkey. A failure keeps it counted as held, so the next update tries again.
+    fn unregister(&mut self, id: i32, name: &str) -> bool {
+        // SAFETY: a hotkey on the hidden window, which outlives it.
+        if unsafe { UnregisterHotKey(self.hidden, id) } != 0 {
+            return true;
+        }
+        let why = io::Error::last_os_error();
+        if why.raw_os_error() == Some(ERROR_HOTKEY_NOT_REGISTERED) {
+            return true;
+        }
+        if !self.hotkeys.stuck {
+            self.hotkeys.stuck = true;
+            log!("Can't let go of {name}: {why}");
+        }
+        false
     }
 
     fn send_outgoing(&mut self) {
@@ -805,44 +1119,61 @@ impl Glass {
             Capture::None => false,
         });
         if !takes {
-            self.pressed = None;
-            // SAFETY: releases this thread's capture; WM_CAPTURECHANGED waits in NOTES.
-            unsafe { ReleaseCapture() };
+            self.end_press();
         }
     }
 
-    fn draw(&mut self, now: f64, bar: Option<&Toolbar>, wanted: Capture) {
+    /// Ends a press Glass can no longer follow: a stroke ends where it last was, and a button press is
+    /// cancelled, so a later click can't complete it.
+    fn end_press(&mut self) {
+        if self.pressed.take().is_none() {
+            return;
+        }
+        // SAFETY: releases this thread's capture; WM_CAPTURECHANGED waits in NOTES.
+        unsafe { ReleaseCapture() };
+        let bar = self.toolbar();
+        let size = self.overlay.as_ref().map_or((1.0, 1.0), |o| o.logical_size());
+        if self.app.pointer(Pointer::Leave, bar.as_ref(), size, self.now()) {
+            self.dirty = true;
+        }
+        self.pointer = Mouse::Leave;
+    }
+
+    /// Puts up the next frame, then lets the windows take what it shows. Returns whether it was the
+    /// overlay's first. On an error nothing has widened, but the overlay must come down.
+    fn draw(&mut self, now: f64, bar: Option<&Toolbar>, wanted: Capture) -> Result<bool, String> {
         let view = self.app.toolbar();
         let marks = self.app.visible(now);
         let provisional = self.app.provisional();
-        let Some(o) = self.overlay.as_mut() else { return };
+        let Some(o) = self.overlay.as_mut() else { return Ok(false) };
         let (pw, ph) = o.size;
         if o.pixmap.as_ref().is_none_or(|p| (p.width(), p.height()) != (pw, ph)) {
+            o.pixmap = None;
             o.pixmap = Pixmap::new(pw, ph);
         }
-        let Some(pixmap) = o.pixmap.as_mut() else { return };
+        let pixmap = o.pixmap.as_mut().ok_or_else(|| format!("no memory for a {pw}×{ph} picture"))?;
         let previews: Vec<_> = provisional.iter().map(|(points, color)| (points.as_slice(), *color)).collect();
         // While the pen is on, the toolbar is part of the ink window, which takes every click.
         let in_ink = if wanted == Capture::All { bar.zip(view) } else { None };
         let scene = Scene { marks: &marks, provisional: &previews, toolbar: in_ink };
         let ink_pending = self.renderer.paint(pixmap, &scene, o.scale);
         let floor = u8::from(wanted == Capture::All);
-        let mut result = o.ink.upload(pixmap, floor, o.origin);
-        if let (Ok(()), Capture::Bar(frame), Some((b, v))) = (&result, wanted, bar.zip(view)) {
-            if o.bar_pixmap.as_ref().is_none_or(|p| (p.width(), p.height()) != (frame.w, frame.h)) {
-                o.bar_pixmap = Pixmap::new(frame.w.max(1), frame.h.max(1));
+        o.ink.upload(pixmap, floor, o.origin)?;
+        if let Capture::Bar(frame) = wanted {
+            // The bar window never shows, or takes clicks, without its own pixels.
+            let (b, v) = bar.zip(view).ok_or("no toolbar to put in its window")?;
+            let (w, h) = (frame.w.max(1), frame.h.max(1));
+            if o.bar_pixmap.as_ref().is_none_or(|p| (p.width(), p.height()) != (w, h)) {
+                o.bar_pixmap = None;
+                o.bar_pixmap = Pixmap::new(w, h).filter(|_| !fault("pixmap-bar"));
             }
-            if let Some(px) = o.bar_pixmap.as_mut() {
-                px.fill(Color::TRANSPARENT);
-                self.renderer.paint_toolbar(px, &frame.local(b, o.scale), &v, o.scale);
-                result = o.bar.upload(px, 0, (o.origin.0 + frame.x, o.origin.1 + frame.y));
-            }
+            let px = o.bar_pixmap.as_mut().ok_or_else(|| format!("no memory for a {w}×{h} toolbar"))?;
+            px.fill(Color::TRANSPARENT);
+            self.renderer.paint_toolbar(px, &frame.local(b, o.scale), &v, o.scale);
+            o.bar.upload(px, 0, (o.origin.0 + frame.x, o.origin.1 + frame.y))?;
         }
-        if let Err(e) = result {
-            // Without its pixels up, the windows mustn't take more than they already do.
-            return self.input_failed(&e);
-        }
-        if !o.shown {
+        let first = !o.shown;
+        if first {
             // SAFETY: a window this overlay owns.
             unsafe { ShowWindow(o.ink.hwnd, SW_SHOWNOACTIVATE) };
             o.shown = true;
@@ -850,7 +1181,7 @@ impl Glass {
         let capture_started = wanted == Capture::All && o.applied != Capture::All;
         let consent_shown = matches!(wanted, Capture::Bar(_)) && o.applied != wanted;
         if wanted != o.applied {
-            o.apply(wanted);
+            o.apply(wanted)?;
         }
         self.dirty = ink_pending;
         self.last_paint = Some(now);
@@ -861,17 +1192,11 @@ impl Glass {
             self.app.pen_capture_committed();
             self.send_outgoing();
         }
-    }
-
-    fn input_failed(&mut self, why: &str) {
-        eprintln!("The overlay is taken down: {why}");
-        self.drop_overlay();
-        let outputs: Vec<Output> = self.monitors.iter().map(|m| m.output.clone()).collect();
-        self.send_status(&outputs);
+        Ok(first)
     }
 
     fn wake_at(&mut self, due: Option<f64>, now: f64) {
-        let due = due.filter(|&t| t > now);
+        let due = overlay::timer_due(due, now);
         if due == self.timer {
             return;
         }
@@ -879,7 +1204,10 @@ impl Glass {
         // SAFETY: a timer on the hidden window, which outlives it.
         unsafe {
             if let Some(t) = due {
-                SetTimer(self.hidden, TIMER, ((t - now).ceil() as u32).max(1), None);
+                if SetTimer(self.hidden, TIMER, ((t - now).ceil() as u32).max(1), None) == 0 {
+                    // Nothing will fire; the next event tries again.
+                    self.timer = None;
+                }
             } else {
                 KillTimer(self.hidden, TIMER);
             }
@@ -887,6 +1215,20 @@ impl Glass {
     }
 
     fn mouse(&mut self, hwnd: HWND, mouse: Mouse) {
+        if self.overlay.is_none() {
+            return;
+        }
+        // A release Windows never delivered: it happened off Glass's windows, or the capture didn't
+        // hold while Glass is in the background. The press ends before anything else happens.
+        let lost = match mouse {
+            Mouse::Move(_, _, held) => self.pressed == Some(hwnd) && !held,
+            Mouse::Down(..) => self.pressed.is_some(),
+            Mouse::Leave | Mouse::CaptureLost => self.pressed == Some(hwnd),
+            Mouse::Up(..) => false,
+        };
+        if lost {
+            self.end_press();
+        }
         let Some(o) = &self.overlay else { return };
         let bar = self.toolbar();
         let wanted = self.wanted(bar.as_ref());
@@ -901,8 +1243,8 @@ impl Glass {
         let size = o.logical_size();
         let pressed = self.pressed == Some(hwnd);
         let events: Vec<Pointer> = match mouse {
-            Mouse::Move(x, y) => {
-                if self.tracking != Some(hwnd) {
+            Mouse::Move(x, y, _) => {
+                if applied && self.tracking != Some(hwnd) {
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -934,18 +1276,13 @@ impl Glass {
                 None if pressed => vec![Pointer::Release],
                 _ => Vec::new(),
             },
-            // While the button is down the capture keeps the pointer; a window that no longer takes
-            // clicks (the bar, hidden once the pen is on) has nothing to say about it.
+            // A window that no longer takes clicks (the bar, hidden once the pen is on) has nothing
+            // to say about the pointer; a press that was on has already ended.
             Mouse::Leave => {
                 if self.tracking == Some(hwnd) {
                     self.tracking = None;
                 }
-                if applied && self.pressed.is_none() { vec![Pointer::Leave] } else { Vec::new() }
-            }
-            // Something else took the mouse mid-press: the press ends here, as if it left.
-            Mouse::CaptureLost if pressed => {
-                self.pressed = None;
-                vec![Pointer::Leave]
+                if applied && !lost && self.pressed.is_none() { vec![Pointer::Leave] } else { Vec::new() }
             }
             Mouse::CaptureLost => Vec::new(),
         };
@@ -971,7 +1308,7 @@ impl Glass {
     /// A crosshair to draw with, a hand over the buttons.
     fn update_cursor(&mut self) {
         let want = match (&self.overlay, self.pointer) {
-            (Some(o), Mouse::Move(x, y) | Mouse::Down(x, y) | Mouse::Up(x, y)) => {
+            (Some(o), Mouse::Move(x, y, _) | Mouse::Down(x, y) | Mouse::Up(x, y)) => {
                 let (x, y) = match o.applied {
                     Capture::Bar(frame) => frame.to_overlay(x, y, o.scale),
                     _ => overlay::logical(x, y, o.scale),
@@ -992,11 +1329,12 @@ impl Glass {
 
 impl Drop for Glass {
     fn drop(&mut self) {
-        // SAFETY: hotkeys and the timer on the hidden window, which outlives Glass.
+        // SAFETY: hotkeys and timers on the hidden window, which outlives Glass.
         unsafe {
             UnregisterHotKey(self.hidden, HOTKEY_ESC);
             UnregisterHotKey(self.hidden, HOTKEY_TOGGLE);
             KillTimer(self.hidden, TIMER);
+            KillTimer(self.hidden, TIMER_SERVER);
         }
     }
 }

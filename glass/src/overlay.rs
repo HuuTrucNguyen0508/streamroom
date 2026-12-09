@@ -9,6 +9,10 @@ use crate::toolbar::{Rect, Toolbar, View};
 pub const FRAME_MS: f64 = 16.0;
 /// How far the toolbar's shadow reaches past its pill, in logical pixels.
 const SHADOW: f32 = 6.0;
+/// After the overlay's windows fail, the first wait before they are made again; each failure in a
+/// row doubles it, up to RETRY_MAX_MS.
+const RETRY_MS: f64 = 1_000.0;
+const RETRY_MAX_MS: f64 = 30_000.0;
 
 /// What the overlay's windows take from the mouse.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -100,6 +104,17 @@ pub fn wake(next_wake: Option<f64>, repaint: bool, last_paint: Option<f64>) -> O
 /// When the next frame may go up.
 pub fn frame_due(last_paint: Option<f64>) -> f64 {
     last_paint.map_or(f64::MIN, |t| t + FRAME_MS)
+}
+
+/// How long to wait before making the overlay again after `failures` failures in a row.
+pub fn retry_after(failures: u32) -> f64 {
+    (RETRY_MS * 2f64.powi(failures.saturating_sub(1).min(16) as i32)).min(RETRY_MAX_MS)
+}
+
+/// When to wake for something due at `due`: a deadline already past still gets a timer, the
+/// shortest one, so nothing that's due is left waiting for an unrelated event.
+pub fn timer_due(due: Option<f64>, now: f64) -> Option<f64> {
+    due.map(|t| t.max(now + 1.0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +227,18 @@ mod tests {
         assert_eq!(wake(Some(500.0), true, Some(100.0)), Some(116.0));
         assert_eq!(wake(Some(105.0), true, Some(100.0)), Some(105.0));
         assert_eq!(wake(None, true, Some(100.0)), Some(116.0));
+    }
+
+    #[test]
+    fn failed_windows_are_made_again_ever_more_slowly_and_due_work_is_never_dropped() {
+        assert_eq!(retry_after(1), 1_000.0);
+        assert_eq!(retry_after(2), 2_000.0);
+        assert_eq!(retry_after(5), 16_000.0);
+        assert_eq!(retry_after(6), RETRY_MAX_MS);
+        assert_eq!(retry_after(u32::MAX), RETRY_MAX_MS);
+        assert_eq!(timer_due(None, 50.0), None);
+        assert_eq!(timer_due(Some(80.0), 50.0), Some(80.0));
+        assert_eq!(timer_due(Some(10.0), 50.0), Some(51.0), "past due still wakes");
     }
 
     #[test]

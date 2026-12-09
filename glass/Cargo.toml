@@ -7,6 +7,11 @@ license = "MIT"
 description = "Draws Streamroom pointers and ink on the sharer's real desktop, and lets them draw there"
 publish = false
 
+[features]
+# Makes native steps fail on purpose (GLASS_FAULT=upload-pen,apply-all,pixmap-bar,hook,post) to check
+# the failure paths by hand on Windows. Never on in release or CI builds.
+fault-injection = []
+
 [dependencies]
 tiny-skia = "0.12"
 ab_glyph = "0.2"
