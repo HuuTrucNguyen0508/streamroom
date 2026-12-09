@@ -23,7 +23,7 @@ const STORAGE_KEY = "streamroom:glass";
 export const MAX_GLASS_FRAME = 8192;
 /** How far a share's shape may drift before the app is asked to place it again (matches glass/src/monitor.rs). */
 const ASPECT_TOLERANCE = 0.015;
-/** A snapshot goes out while less than this is unsent, and pointer moves are dropped behind it. */
+/** A snapshot goes out while less than this is unsent, and pointer moves and leaves wait behind it. */
 export const GLASS_BUFFER = 256 * 1024;
 /** Changes waiting behind a snapshot past this size start the snapshot over. */
 export const GLASS_QUEUE_LIMIT = 1024 * 1024;
@@ -99,6 +99,9 @@ export class Glass {
   /** The app's stroke in progress: its own gesture number, and ours for it (null when refused). */
   private stroke: { g: number; gesture: Gesture | null } | null = null;
   private pen = false;
+  /** Friends' pointer frames held back by a backlog: only each one's newest goes out once it clears. */
+  private readonly heldPointers = new Map<MemberId, object>();
+  private pointerTimer: unknown = null;
   private surface = "";
   private sharing = false;
   private current: GlassState;
@@ -285,6 +288,9 @@ export class Glass {
   private idle(finalize = true): void {
     if (this.sync.k === "snapshotting" && this.sync.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(this.sync.timer as number);
     const open = finalize ? this.stroke?.gesture ?? null : null;
+    this.heldPointers.clear();
+    if (this.pointerTimer !== null) (this.deps.clearTimeout ?? clearTimeout)(this.pointerTimer as number);
+    this.pointerTimer = null;
     this.sync = { k: "idle" };
     this.stroke = null;
     this.pen = false;
@@ -312,7 +318,8 @@ export class Glass {
         const msg: PointerMessage = event.msg;
         if (msg.s !== share.me) return;
         const m = msg.t === "leave" ? { t: "leave" } : { t: msg.t, x: msg.x, y: msg.y };
-        return this.out(this.markFrame(share.gen, event.author, m), msg.t === "move" || (msg.t === "leave" && this.sync.k !== "synced"));
+        const frame = this.markFrame(share.gen, event.author, m);
+        return msg.t === "ping" ? this.out(frame) : this.pointer(event.author, frame);
       }
       case "forget":
         return this.out({ t: "forget", gen: share.gen, a: event.member });
@@ -329,19 +336,53 @@ export class Glass {
   }
 
   /** A change for the app: behind the snapshot while one is going out, straight through once synced. */
-  private out(msg: object, droppable = false): void {
+  private out(msg: object): void {
     const sync = this.sync;
     if (sync.k === "idle") return;
     if (sync.k === "synced") {
-      this.sendNow(msg, droppable);
+      this.sendNow(msg);
       return;
     }
-    if (droppable) return;
     const data = JSON.stringify(msg);
     sync.queue.push(data);
     sync.bytes += data.length;
     // The app is too slow to catch up this way: take a fresh picture instead.
     if (sync.bytes > GLASS_QUEUE_LIMIT) this.resync();
+  }
+
+  /**
+   * A friend's pointer moved or left. Only where it is now matters, so behind a backlog it waits, its
+   * newest replacing the one before, instead of adding to the backlog; ink and control never wait
+   * for it. While a snapshot goes out it's dropped: the app idles the pointer out.
+   */
+  private pointer(author: MemberId, frame: object): void {
+    if (this.sync.k !== "synced") return;
+    this.heldPointers.delete(author);
+    const socket = this.socket;
+    if (socket && socket.bufferedAmount <= GLASS_BUFFER) {
+      this.sendNow(frame);
+      return;
+    }
+    this.heldPointers.set(author, frame);
+    this.flushPointersLater();
+  }
+
+  private flushPointersLater(): void {
+    if (this.pointerTimer !== null) return;
+    this.pointerTimer = (this.deps.setTimeout ?? setTimeout)(() => {
+      this.pointerTimer = null;
+      this.flushPointers();
+    }, PUMP_MS);
+  }
+
+  private flushPointers(): void {
+    for (const [author, frame] of this.heldPointers) {
+      const socket = this.socket;
+      if (this.sync.k !== "synced" || !socket) return this.heldPointers.clear();
+      if (socket.bufferedAmount > GLASS_BUFFER) return this.flushPointersLater();
+      this.heldPointers.delete(author);
+      this.sendNow(frame);
+    }
   }
 
   /** The app's pen drew or erased: it's our own ink on our own share, so it goes where the pen's would. */
@@ -507,7 +548,7 @@ export class Glass {
     }
   }
 
-  private sendNow(msg: object, droppable = false): boolean {
+  private sendNow(msg: object): boolean {
     const socket = this.socket;
     if (!socket || !this.ready || socket.readyState !== 1) return false;
     if (socket.bufferedAmount > HARD_BUFFER_LIMIT) {
@@ -516,7 +557,6 @@ export class Glass {
       this.lost(null);
       return false;
     }
-    if (droppable && socket.bufferedAmount > GLASS_BUFFER) return false;
     try {
       socket.send(JSON.stringify(msg));
       return true;

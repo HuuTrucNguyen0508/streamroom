@@ -483,6 +483,43 @@ describe("Glass", () => {
     expect(socket.closed).toBe(true);
   });
 
+  it("holds friends' pointers behind a backlog, sending only each one's newest, while ink goes straight through", () => {
+    const { toBob, last, live, bobDraws, timers } = setup();
+    const gen = live();
+    const socket = last();
+    socket.bufferedAmount = GLASS_BUFFER + 1;
+    // A friend alternating move and leave as fast as they like adds nothing to the backlog.
+    for (let i = 0; i < 10_000; i++) {
+      toBob.receive({ t: "move", s: me, x: 0.2, y: 0.3 });
+      toBob.receive({ t: "leave", s: me });
+    }
+    toBob.receive({ t: "move", s: me, x: 0.4, y: 0.5 });
+    bobDraws(1, [[0.1, 0.1]], false);
+    expect(socket.sent).toEqual([mark(gen, bob, "Bob", { t: "down", g: 1, x: 0.1, y: 0.1 })]);
+    expect(socket.closed).toBe(false);
+    // Still backed up: it waits again.
+    timers.shift()!.fn();
+    expect(socket.sent).toHaveLength(1);
+    socket.bufferedAmount = 0;
+    timers.shift()!.fn();
+    expect(socket.sent.slice(1)).toEqual([mark(gen, bob, "Bob", { t: "move", x: 0.4, y: 0.5 })]);
+    // Once clear, pointers go straight out again.
+    toBob.receive({ t: "leave", s: me });
+    expect(socket.sent.at(-1)).toEqual(mark(gen, bob, "Bob", { t: "leave" }));
+    expect(timers).toHaveLength(0);
+  });
+
+  it("forgets held pointers when the connection starts over", () => {
+    const { glass, toBob, last, live, timers, sockets } = setup();
+    live();
+    last().bufferedAmount = GLASS_BUFFER + 1;
+    toBob.receive({ t: "move", s: me, x: 0.2, y: 0.3 });
+    last().drop();
+    timers.find((t) => t.ms === 50)?.fn();
+    expect(sockets[0]!.sent.filter((m) => m.t === "mark")).toHaveLength(0);
+    expect((glass as unknown as { heldPointers: Map<string, unknown> }).heldPointers.size).toBe(0);
+  });
+
   it("builds the command to start the app and omits invalid monitor names", () => {
     expect(glassCommand("https://streamroom.example")).toBe("streamroom-glass --origin https://streamroom.example");
     expect(glassCommand("http://localhost:5173", "DP-1")).toBe("streamroom-glass --origin http://localhost:5173 --output DP-1");
