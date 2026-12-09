@@ -8,8 +8,8 @@ description = "Draws Streamroom pointers and ink on the sharer's real desktop, a
 publish = false
 
 [features]
-# Makes native steps fail on purpose (GLASS_FAULT=upload-pen,apply-all,pixmap-bar,hook,post) to check
-# the failure paths by hand on Windows. Never on in release or CI builds.
+# Makes native steps fail on purpose, to check the failure paths by hand on Windows:
+# GLASS_FAULT=upload-pen,apply-all,pixmap-bar,hook,post,lose-release. Never on in release or CI builds.
 fault-injection = []
 
 [dependencies]

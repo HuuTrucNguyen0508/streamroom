@@ -89,6 +89,8 @@ const BATCH: usize = 64;
 static HIDDEN: AtomicUsize = AtomicUsize::new(0);
 /// A wake-up for the server events is on its way: a WM_SERVER, or TIMER_SERVER.
 static POSTED: AtomicBool = AtomicBool::new(false);
+/// The `lose-release` fault has dropped its release.
+static LOST_RELEASE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static GLASS: RefCell<Option<Glass>> = const { RefCell::new(None) };
@@ -361,6 +363,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_CLOSE => Note::Quit,
         WM_MOUSEMOVE => Note::Mouse(hwnd, Mouse::Move(at().0, at().1, wp & MK_LBUTTON != 0)),
         WM_LBUTTONDOWN => Note::Mouse(hwnd, Mouse::Down(at().0, at().1)),
+        // The first release goes missing, as one off Glass's windows on another monitor can.
+        WM_LBUTTONUP if fault("lose-release") && !LOST_RELEASE.swap(true, Ordering::SeqCst) => return 0,
         WM_LBUTTONUP => Note::Mouse(hwnd, Mouse::Up(at().0, at().1)),
         WM_MOUSELEAVE => Note::Mouse(hwnd, Mouse::Leave),
         WM_CAPTURECHANGED => Note::Mouse(hwnd, Mouse::CaptureLost),
@@ -418,7 +422,17 @@ fn input_waiting() -> bool {
 struct Monitor {
     output: Output,
     origin: (i32, i32),
-    scale: f32,
+    /// Unless Windows wouldn't say.
+    scale: Option<f32>,
+}
+
+impl Monitor {
+    /// The scale for an overlay window on this monitor. The monitor's own comes first: Windows 11
+    /// sends Glass's layered tool windows no WM_DPICHANGED when a monitor's scale changes, and their
+    /// GetDpiForWindow keeps the old value, while GetDpiForMonitor has the new one.
+    fn scale_for(&self, hwnd: HWND) -> f32 {
+        self.scale.or_else(|| window_scale(hwnd)).unwrap_or(1.0)
+    }
 }
 
 fn monitors() -> Vec<Monitor> {
@@ -442,7 +456,7 @@ fn monitors() -> Vec<Monitor> {
             let device = &info.szDevice;
             let device = String::from_utf16_lossy(&device[..device.iter().position(|&c| c == 0).unwrap_or(32)]);
             let (mut dpi, mut dpi_y) = (0, 0);
-            // SAFETY: out pointers to locals. The placed overlay asks its own window instead.
+            // SAFETY: out pointers to locals.
             let ok = unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) } == 0;
             let r = info.monitorInfo.rcMonitor;
             Some(Monitor {
@@ -452,13 +466,13 @@ fn monitors() -> Vec<Monitor> {
                     height: r.bottom - r.top,
                 },
                 origin: (r.left, r.top),
-                scale: if ok && dpi > 0 { dpi as f32 / 96.0 } else { 1.0 },
+                scale: (ok && dpi > 0).then(|| dpi as f32 / 96.0),
             })
         })
         .collect()
 }
 
-/// The scale of the monitor `hwnd` is on, as Windows tells a per-monitor-aware window.
+/// The scale of the monitor `hwnd` is on, as Windows last told the window.
 fn window_scale(hwnd: HWND) -> Option<f32> {
     // SAFETY: a window this process owns.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -904,7 +918,7 @@ impl Glass {
         let Some(o) = &self.overlay else { return };
         let Some(m) = self.monitors.iter().find(|m| m.output.name == o.name) else { return };
         let size = (m.output.width.max(1) as u32, m.output.height.max(1) as u32);
-        let geometry = (m.origin, size, window_scale(o.ink.hwnd).unwrap_or(m.scale));
+        let geometry = (m.origin, size, m.scale_for(o.ink.hwnd));
         if (o.origin, o.size, o.scale) == geometry {
             return;
         }
@@ -954,7 +968,7 @@ impl Glass {
             name: m.output.name.clone(),
             origin: m.origin,
             size,
-            scale: window_scale(ink.hwnd).unwrap_or(m.scale),
+            scale: m.scale_for(ink.hwnd),
             ink,
             bar,
             pixmap: None,
