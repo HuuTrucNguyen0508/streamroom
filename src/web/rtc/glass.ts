@@ -311,6 +311,8 @@ export class Glass {
         // Only a snapshot carries points, and the tab is the only snapshot source.
         if (m.t === "pts") return;
         if (m.t === "wipe") return this.out({ t: "wipe", gen: share.gen });
+        // Ink moves the friend's pointer in the app too: a pointer held from before it is stale.
+        this.heldPointers.delete(event.a);
         const frame = this.markFrame(share.gen, event.a, m);
         return this.out(event.glassG === undefined ? frame : { ...frame, glassG: event.glassG });
       }
@@ -322,6 +324,7 @@ export class Glass {
         return msg.t === "ping" ? this.out(frame) : this.pointer(event.author, frame);
       }
       case "forget":
+        this.heldPointers.delete(event.member);
         return this.out({ t: "forget", gen: share.gen, a: event.member });
       case "clear":
         // Draw closes when we leave the call; the share stopping follows through update().
