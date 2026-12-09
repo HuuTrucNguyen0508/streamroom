@@ -22,6 +22,8 @@ async function phone(browser: Browser): Promise<BrowserContext> {
     });
     // iPhone Safari: no element fullscreen, only a video's own.
     Object.defineProperty(Element.prototype, "requestFullscreen", { value: undefined, configurable: true });
+    Object.defineProperty(Element.prototype, "webkitRequestFullscreen", { value: undefined, configurable: true });
+    Object.defineProperty(HTMLVideoElement.prototype, "webkitSupportsFullscreen", { configurable: true, get() { return true; } });
     Object.defineProperty(HTMLVideoElement.prototype, "webkitEnterFullscreen", { configurable: true, value() { seen.videoFullscreen++; } });
     // Hold friends' sound back until the test says a tap happened, as a phone does after a while in the background.
     const held = (el: HTMLMediaElement) => el instanceof HTMLAudioElement && (window as unknown as { __holdAudio: boolean }).__holdAudio;
@@ -31,7 +33,10 @@ async function phone(browser: Browser): Promise<BrowserContext> {
       set(this: HTMLMediaElement, on: boolean) { if (!held(this)) autoplay.set!.call(this, on); },
     });
     const play = HTMLMediaElement.prototype.play;
+    const players = new Set<HTMLAudioElement>();
+    Object.assign(window, { __players: players });
     HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+      if (this instanceof HTMLAudioElement) players.add(this);
       if (this instanceof HTMLAudioElement && (window as unknown as { __holdAudio: boolean }).__holdAudio) {
         return Promise.reject(new DOMException("Tap first", "NotAllowedError"));
       }
@@ -78,6 +83,24 @@ test("a phone watches, shares the invite, keeps the screen on, and taps to hear 
     await ada.screenshot({ path: "test-results/phone-audio-blocked.png" });
     await ada.evaluate(() => { (window as unknown as { __holdAudio: boolean }).__holdAudio = false; });
     await silent.getByRole("button", { name: "Play sound" }).tap();
+    await expect(silent).toHaveCount(0);
+
+    // Back from the background, the phone has paused the call without telling anyone. Coming back to
+    // the tab starts it again, and a refusal brings the note back.
+    const interrupt = () => ada.evaluate(() => {
+      const w = window as unknown as { __holdAudio: boolean; __players: Set<HTMLAudioElement> };
+      w.__holdAudio = true;
+      for (const el of w.__players) el.pause();
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await interrupt();
+    await expect(silent).toBeVisible();
+    // Deafened, there's nothing to hear, so no note; coming back from deafen is the tap that starts it.
+    await ada.getByTestId("deafen").tap();
+    await expect(silent).toHaveCount(0);
+    await ada.evaluate(() => { (window as unknown as { __holdAudio: boolean }).__holdAudio = false; });
+    await ada.getByTestId("deafen").tap();
+    await expect.poll(() => ada.evaluate(() => [...(window as unknown as { __players: Set<HTMLAudioElement> }).__players].some((el) => el.srcObject && !el.paused))).toBe(true);
     await expect(silent).toHaveCount(0);
 
     await ben.getByTestId("share").click();

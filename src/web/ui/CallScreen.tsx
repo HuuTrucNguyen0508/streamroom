@@ -409,7 +409,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         <div role="status">{toast}</div>
         {/* Keyed, so the same friend pinging again is read out again. */}
         <div role="status" data-testid="ping-announcer">{pingSaid && <span key={pingSaid.n}>{pingSaid.text}</span>}</div>
-        <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!document.fullscreenElement) : null}</div>
+        <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!fullscreenElement()) : null}</div>
         <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, view.self.share.preset) : null}</div>
         {/* Keyed by the raise, so the same problem raised again is new content and is read out again. */}
         <div role="alert" data-testid="problem-announcer">{announced.current.text && <span key={announced.current.raises}>{announced.current.text}</span>}</div>
@@ -452,7 +452,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
           {view.phase === "reconnecting" ? "Connection lost. Reconnecting to the room." : "Connecting to the room."}
         </div>
       )}
-      {view.phase === "in-call" && view.audioBlocked && (
+      {view.phase === "in-call" && view.audioBlocked && !view.self.deafened && (
         <div class="banner" role="status" data-testid="audio-blocked">
           Your browser is keeping the call silent.
           <button class="btn btn-sm" onClick={() => call.hearCall()}>
@@ -680,7 +680,19 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 }
 
 /** Safari on iPhone has no element fullscreen, only this one for a video. */
-type AppleVideo = HTMLVideoElement & { webkitEnterFullscreen?: () => void };
+type AppleVideo = HTMLVideoElement & { webkitEnterFullscreen?: () => void; webkitSupportsFullscreen?: boolean };
+/** Older iPads: element fullscreen behind a prefix. */
+type AppleElement = HTMLElement & { webkitRequestFullscreen?: () => void };
+type AppleDocument = Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void };
+
+function fullscreenElement(): Element | null {
+  return document.fullscreenElement ?? (document as AppleDocument).webkitFullscreenElement ?? null;
+}
+
+function exitFullscreen(): void {
+  if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+  else (document as AppleDocument).webkitExitFullscreen?.();
+}
 
 /** Phones have no M key, and in fullscreen the Unmute button is out of sight. */
 const mutedHint = (fullscreen = false) =>
@@ -736,9 +748,13 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     };
   }, [share.stream !== null]);
   useEffect(() => {
-    const sync = () => setFull(document.fullscreenElement === stageRef.current);
+    const sync = () => setFull(fullscreenElement() === stageRef.current);
     document.addEventListener("fullscreenchange", sync);
-    return () => document.removeEventListener("fullscreenchange", sync);
+    document.addEventListener("webkitfullscreenchange", sync);
+    return () => {
+      document.removeEventListener("fullscreenchange", sync);
+      document.removeEventListener("webkitfullscreenchange", sync);
+    };
   }, []);
   const popOut = () => {
     const video = videoRef.current;
@@ -747,12 +763,16 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     else { onPick(share.id); void video.requestPictureInPicture().catch(() => undefined); }
   };
   const fullscreen = () => {
-    if (document.fullscreenElement) { void document.exitFullscreen().catch(() => undefined); return; }
+    if (fullscreenElement()) { exitFullscreen(); return; }
     onPick(share.id);
-    const stageEl = stageRef.current;
-    if (stageEl && typeof stageEl.requestFullscreen === "function") { void stageEl.requestFullscreen().catch(() => undefined); return; }
+    const stageEl = stageRef.current as AppleElement | null;
+    if (stageEl?.requestFullscreen) { void stageEl.requestFullscreen().catch(() => undefined); return; }
+    // Older iPads have only the prefixed call, which still keeps the marks and notes.
+    if (stageEl?.webkitRequestFullscreen) { stageEl.webkitRequestFullscreen(); return; }
     // iPhone Safari can only put a video fullscreen, in its own player: the picture without marks or notes.
-    (videoRef.current as AppleVideo | null)?.webkitEnterFullscreen?.();
+    // It throws until the video has a picture to show.
+    const video = videoRef.current as AppleVideo | null;
+    if (video?.webkitSupportsFullscreen) try { video.webkitEnterFullscreen?.(); } catch { /* Not ready yet. */ }
   };
   // Only a notice that comes up during fullscreen shows on the picture, and only for a while: an old one
   // left undismissed would otherwise cover the share with no way to close it.

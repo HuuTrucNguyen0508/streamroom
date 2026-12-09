@@ -22,7 +22,19 @@ export class AudioEngine {
   private readonly blocked = new Set<HTMLAudioElement>();
 
   /** `onBlocked` hears when the call goes silent for want of a tap, and when it plays again. */
-  constructor(private readonly onBlocked: () => void = () => undefined) {}
+  constructor(private readonly onBlocked: () => void = () => undefined) {
+    document.addEventListener("visibilitychange", this.revive);
+  }
+
+  /**
+   * A phone can pause the call's players while it's in the background, without any play() to reject.
+   * Coming back to the tab starts them again; one the browser refuses waits for a tap (see unblock).
+   */
+  private readonly revive = () => {
+    if (document.visibilityState !== "visible") return;
+    this.resume();
+    for (const [key, el] of this.players) if (el.paused) this.start(key, el);
+  };
 
   /** Some friends can't be heard until the user taps something (see unblock). */
   get isBlocked(): boolean {
@@ -36,7 +48,29 @@ export class AudioEngine {
   /** Must run in a user gesture: starts every player the browser held back, and the room tones. */
   unblock(): void {
     this.resume();
-    for (const el of this.blocked) void el.play().catch(() => undefined);
+    for (const [key, el] of this.players) if (this.blocked.has(el) || el.paused) this.start(key, el);
+  }
+
+  /**
+   * Start a player. Route it only once it plays: a sink set on an element before its stream loads is
+   * reported as applied while the call plays on the system default (FxSound), and setting the same id
+   * again does nothing, so a friend who rejoined was heard through the default output.
+   */
+  private start(key: string, el: HTMLAudioElement): void {
+    void el.play().then(() => this.started(key, el), (err: unknown) => {
+      if (this.players.get(key) !== el) return;
+      if (err instanceof DOMException && err.name === "NotAllowedError") this.setBlocked(el, true);
+      else this.started(key, el); // Interrupted by a newer load, not refused: it plays by itself.
+    });
+  }
+
+  /** play() resolves without a new "playing" event when the player was already going, so both end here. */
+  private started(key: string, el: HTMLAudioElement): void {
+    if (this.players.get(key) !== el) return;
+    this.setBlocked(el, false);
+    if (this.routable.has(el)) return;
+    this.routable.add(el);
+    if (this.sinkId) void applySink(el, this.sinkId).catch(() => undefined); // Gone device: system default.
   }
 
   private setBlocked(el: HTMLAudioElement, blocked: boolean): void {
@@ -89,16 +123,8 @@ export class AudioEngine {
     el.volume = volume;
     el.muted = this.deafened;
     this.players.set(key, el);
-    el.addEventListener("playing", () => this.setBlocked(el, false));
-    // Route the player only once it plays. A sink set on an element before its stream loads is
-    // reported as applied while the call plays on the system default (FxSound), and setting the
-    // same id again does nothing, so a friend who rejoined was heard through the default output.
-    void el.play().catch((err: unknown) => {
-      if (err instanceof DOMException && err.name === "NotAllowedError" && this.players.get(key) === el) this.setBlocked(el, true);
-    }).then(async () => {
-      this.routable.add(el);
-      if (this.players.get(key) === el && this.sinkId) await applySink(el, this.sinkId);
-    }).catch(() => undefined); // Gone device: system default.
+    el.addEventListener("playing", () => this.started(key, el));
+    this.start(key, el);
   }
 
   /** Play the call on this output device ("" = system default). Rejects if the device can't be used. */
@@ -118,6 +144,8 @@ export class AudioEngine {
   setDeafened(deafened: boolean): void {
     this.deafened = deafened;
     for (const el of this.players.values()) el.muted = deafened;
+    // Undeafening is a tap or a key press: the moment to start anything the browser held back meanwhile.
+    if (!deafened) this.unblock();
   }
 
   setVolume(keyPrefix: string, volume: number): void {
@@ -135,6 +163,7 @@ export class AudioEngine {
   }
 
   close(): void {
+    document.removeEventListener("visibilitychange", this.revive);
     this.stop("");
     void this.ctx.close().catch(() => undefined);
   }

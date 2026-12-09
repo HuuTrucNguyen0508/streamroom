@@ -76,14 +76,21 @@ export function useWakeLock(): void {
     if (!("wakeLock" in navigator)) return;
     let lock: WakeLockSentinel | null = null;
     let asking = false;
+    /** The tab came back while a request was out: if that one fails, ask again for this return. */
+    let again = false;
     let alive = true;
     const take = () => {
-      if (asking || document.visibilityState !== "visible" || (lock && !lock.released)) return;
+      if (document.visibilityState !== "visible" || (lock && !lock.released)) return;
+      if (asking) { again = true; return; }
       asking = true;
+      again = false;
       navigator.wakeLock.request("screen").then((l) => {
         if (alive) lock = l;
         else void l.release().catch(() => undefined);
-      }, () => undefined).finally(() => { asking = false; });
+      }, () => undefined).finally(() => {
+        asking = false;
+        if (alive && again) take();
+      });
     };
     take();
     document.addEventListener("visibilitychange", take);
