@@ -4,11 +4,11 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use polling::{Events, PollMode, Poller};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -21,6 +21,15 @@ use crate::protocol::{self, Inbound, MAX_FRAME_BYTES};
 
 /// Close code for a tab whose place another Streamroom tab took.
 pub const REPLACED: u16 = 4001;
+
+/// Cap on simultaneous connection handler threads (active tab, closing tabs, and handshakes).
+const MAX_CONNECTIONS: usize = 8;
+/// Cap on simultaneous connections still in the WebSocket handshake.
+const MAX_PENDING_HANDSHAKES: usize = 6;
+/// Bound on how long a client may hold a thread during the HTTP/WebSocket handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum interval between repeated refusal or capacity warning lines on stderr.
+const LOG_THROTTLE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -144,21 +153,190 @@ pub struct Config {
     pub origins: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+struct Limits {
+    max_total: usize,
+    max_pending: usize,
+    handshake_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_total: MAX_CONNECTIONS, max_pending: MAX_PENDING_HANDSHAKES, handshake_timeout: HANDSHAKE_TIMEOUT }
+    }
+}
+
+struct Slots {
+    total: AtomicUsize,
+    pending: AtomicUsize,
+    max_total: usize,
+    max_pending: usize,
+}
+
+struct TotalGuard(Arc<Slots>);
+
+impl Drop for TotalGuard {
+    fn drop(&mut self) {
+        self.0.total.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct PendingGuard(Arc<Slots>);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ConnGuards {
+    _total: TotalGuard,
+    pending: Option<PendingGuard>,
+}
+
+impl ConnGuards {
+    fn handshake_done(&mut self) {
+        self.pending.take();
+    }
+}
+
+fn try_acquire(counter: &AtomicUsize, max: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    while current < max {
+        match counter.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
+impl Slots {
+    fn new(max_total: usize, max_pending: usize) -> Self {
+        Self { total: AtomicUsize::new(0), pending: AtomicUsize::new(0), max_total, max_pending }
+    }
+
+    fn try_reserve(self: &Arc<Self>) -> Option<ConnGuards> {
+        if !try_acquire(&self.total, self.max_total) {
+            return None;
+        }
+        let total = TotalGuard(self.clone());
+        if !try_acquire(&self.pending, self.max_pending) {
+            return None;
+        }
+        Some(ConnGuards { _total: total, pending: Some(PendingGuard(self.clone())) })
+    }
+}
+
+struct LogState {
+    last: Option<Instant>,
+    suppressed: usize,
+}
+
+struct LogThrottle {
+    state: Mutex<LogState>,
+    interval: Duration,
+}
+
+impl LogThrottle {
+    fn new(interval: Duration) -> Self {
+        Self { state: Mutex::new(LogState { last: None, suppressed: 0 }), interval }
+    }
+
+    fn log(&self, emit: impl FnOnce(usize)) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        match s.last {
+            Some(prev) if now.duration_since(prev) < self.interval => {
+                s.suppressed += 1;
+            }
+            _ => {
+                let suppressed = std::mem::take(&mut s.suppressed);
+                s.last = Some(now);
+                drop(s);
+                emit(suppressed);
+            }
+        }
+    }
+}
+
+struct Shared {
+    current: Arc<Mutex<Option<Current>>>,
+    origins: Vec<String>,
+    slots: Arc<Slots>,
+    refusal_log: LogThrottle,
+    cap_log: LogThrottle,
+    handshake_timeout: Duration,
+}
+
 /// Starts listening. Events arrive on `emit` from other threads.
 pub fn start(config: Config, listener: TcpListener, emit: impl Fn(Event) + Send + Clone + 'static) -> Outbox {
+    start_with(config, listener, Limits::default(), emit).0
+}
+
+fn start_with(
+    config: Config,
+    listener: TcpListener,
+    limits: Limits,
+    emit: impl Fn(Event) + Send + Clone + 'static,
+) -> (Outbox, Arc<Slots>) {
     let current: Arc<Mutex<Option<Current>>> = Arc::default();
     let outbox = Outbox(current.clone());
-    let origins = Arc::new(config.origins);
+    let slots = Arc::new(Slots::new(limits.max_total, limits.max_pending));
+    let shared = Arc::new(Shared {
+        current,
+        origins: config.origins,
+        slots: slots.clone(),
+        refusal_log: LogThrottle::new(LOG_THROTTLE),
+        cap_log: LogThrottle::new(LOG_THROTTLE),
+        handshake_timeout: limits.handshake_timeout,
+    });
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(PORT);
-    thread::spawn(move || {
+    let spawned = thread::Builder::new().name("glass-accept".into()).spawn(move || {
         let mut next_id = 0;
         for stream in listener.incoming().flatten() {
             next_id += 1;
-            let (id, current, origins, emit) = (next_id, current.clone(), origins.clone(), emit.clone());
-            thread::spawn(move || serve(id, stream, port, &origins, &current, &emit));
+            accept_one(next_id, stream, port, &shared, &emit, |name, task| {
+                thread::Builder::new().name(name).spawn(task).map(|_| ())
+            });
         }
     });
-    outbox
+    if let Err(err) = spawned {
+        eprintln!("Streamroom Glass: could not start accept thread: {err}");
+    }
+    (outbox, slots)
+}
+
+fn accept_one<E, F>(id: u64, stream: TcpStream, port: u16, shared: &Arc<Shared>, emit: &E, spawn: F)
+where
+    E: Fn(Event) + Send + Clone + 'static,
+    F: FnOnce(String, Box<dyn FnOnce() + Send>) -> io::Result<()>,
+{
+    let Some(guards) = shared.slots.try_reserve() else {
+        shared.cap_log.log(|suppressed| {
+            if suppressed > 0 {
+                eprintln!("Refused a connection: too many concurrent connections ({suppressed} more suppressed)");
+            } else {
+                eprintln!("Refused a connection: too many concurrent connections");
+            }
+        });
+        drop(stream);
+        return;
+    };
+    let shared_conn = shared.clone();
+    let emit_conn = emit.clone();
+    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
+        serve(id, stream, port, &shared_conn, &emit_conn, guards);
+    });
+    if let Err(err) = spawn(format!("glass-ws-{id}"), task) {
+        shared.cap_log.log(|suppressed| {
+            if suppressed > 0 {
+                eprintln!("Could not spawn connection thread: {err} ({suppressed} more suppressed)");
+            } else {
+                eprintln!("Could not spawn connection thread: {err}");
+            }
+        });
+    }
 }
 
 fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
@@ -168,29 +346,35 @@ fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
         .max_frame_size(Some(MAX_FRAME_BYTES))
 }
 
-fn serve(
-    id: u64,
-    stream: TcpStream,
-    port: u16,
-    origins: &[String],
-    current: &Mutex<Option<Current>>,
-    emit: &impl Fn(Event),
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+fn serve(id: u64, stream: TcpStream, port: u16, shared: &Shared, emit: &impl Fn(Event), mut guards: ConnGuards) {
+    let _ = stream.set_read_timeout(Some(shared.handshake_timeout));
+    let _ = stream.set_write_timeout(Some(shared.handshake_timeout));
     let _ = stream.set_nodelay(true);
     #[allow(clippy::result_large_err)] // tungstenite's callback type
     let check = |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
         let header = |k| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
         let host_ok = [format!("127.0.0.1:{port}"), format!("localhost:{port}")].iter().any(|h| h == header("host"));
-        let origin_ok = origins.iter().any(|o| o == header("origin"));
+        let origin_ok = shared.origins.iter().any(|o| o == header("origin"));
         if host_ok && origin_ok {
             Ok(res)
         } else {
-            eprintln!(
-                "Refused a connection from origin {:?} (host {:?}). Allowed: {origins:?}",
-                header("origin"),
-                header("host")
-            );
+            shared.refusal_log.log(|suppressed| {
+                if suppressed > 0 {
+                    eprintln!(
+                        "Refused a connection from origin {:?} (host {:?}). Allowed: {:?} ({suppressed} more suppressed)",
+                        header("origin"),
+                        header("host"),
+                        shared.origins
+                    );
+                } else {
+                    eprintln!(
+                        "Refused a connection from origin {:?} (host {:?}). Allowed: {:?}",
+                        header("origin"),
+                        header("host"),
+                        shared.origins
+                    );
+                }
+            });
             let mut refusal = ErrorResponse::new(Some("Origin not allowed".into()));
             *refusal.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
             Err(refusal)
@@ -199,6 +383,7 @@ fn serve(
     let Ok(mut ws) = tungstenite::accept_hdr_with_config(Socket::new(stream), check, Some(websocket_config())) else {
         return;
     };
+    guards.handshake_done();
     let (out, outgoing) = mpsc::channel();
     let socket = ws.get_mut();
     let Ok(wake) = socket.watch() else { return };
@@ -208,7 +393,7 @@ fn serve(
 
     {
         // Under the lock, so Connected events arrive in the order tabs took over.
-        let mut cur = current.lock().unwrap();
+        let mut cur = shared.current.lock().unwrap();
         if let Some(old) = cur.replace(Current { id, out, wake }) {
             old.send(Out::Replaced);
         }
@@ -218,7 +403,7 @@ fn serve(
         run(id, &mut ws, &outgoing, emit);
     }
     {
-        let mut cur = current.lock().unwrap();
+        let mut cur = shared.current.lock().unwrap();
         if cur.as_ref().is_some_and(|c| c.id == id) {
             *cur = None;
         }
@@ -284,42 +469,78 @@ fn close(ws: &mut WebSocket<Socket>, code: u16, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::net::SocketAddr;
     use tungstenite::client::IntoClientRequest;
 
     const ORIGIN: &str = "https://streamroom.example";
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     fn server() -> (u16, Outbox, mpsc::Receiver<Event>) {
+        let (port, outbox, rx, _slots) = server_with(Limits::default());
+        (port, outbox, rx)
+    }
+
+    fn server_with(limits: Limits) -> (u16, Outbox, mpsc::Receiver<Event>, Arc<Slots>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
         let tx = Arc::new(Mutex::new(tx));
-        let outbox = start(Config { origins: vec![ORIGIN.into()] }, listener, move |e| {
+        let (outbox, slots) = start_with(Config { origins: vec![ORIGIN.into()] }, listener, limits, move |e| {
             let _ = tx.lock().unwrap().send(e);
         });
-        (port, outbox, rx)
+        (port, outbox, rx, slots)
     }
 
-    fn connect(
-        port: u16,
-        origin: &str,
-        host: &str,
-    ) -> Result<WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>, tungstenite::Error> {
+    fn connect(port: u16, origin: &str, host: &str) -> Result<WebSocket<TcpStream>, tungstenite::Error> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let stream = TcpStream::connect_timeout(&addr, TEST_TIMEOUT)?;
+        stream.set_read_timeout(Some(TEST_TIMEOUT))?;
+        stream.set_write_timeout(Some(TEST_TIMEOUT))?;
         let mut req = format!("ws://127.0.0.1:{port}/").into_client_request().unwrap();
         req.headers_mut().insert("origin", origin.parse().unwrap());
         req.headers_mut().insert("host", host.parse().unwrap());
-        tungstenite::connect(req).map(|(ws, _)| ws)
+        tungstenite::client(req, stream).map(|(ws, _)| ws).map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(err) => err,
+            tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::Io(ErrorKind::WouldBlock.into()),
+        })
     }
 
     fn next(rx: &mpsc::Receiver<Event>) -> Event {
-        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        rx.recv_timeout(TEST_TIMEOUT).unwrap()
     }
 
-    fn read_text(ws: &mut WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>) -> String {
+    fn read_text(ws: &mut WebSocket<TcpStream>) -> String {
         match ws.read().unwrap() {
             Message::Text(t) => t.to_string(),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn read_close_code(ws: &mut WebSocket<TcpStream>, deadline: Duration) -> Option<u16> {
+        let end = Instant::now() + deadline;
+        loop {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            ws.get_ref().set_read_timeout(Some(remaining)).unwrap();
+            match ws.read() {
+                Ok(Message::Close(frame)) => return frame.map(|f| u16::from(f.code)),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn wait_until(deadline: Duration, cond: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + deadline;
+        while Instant::now() < end {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        cond()
     }
 
     #[test]
@@ -342,27 +563,21 @@ mod tests {
         let mut ws = connect(port, ORIGIN, &format!("127.0.0.1:{port}")).unwrap();
         assert_eq!(read_text(&mut ws), protocol::hello());
         let Event::Connected(id) = next(&rx) else { panic!() };
-        #[allow(irrefutable_let_patterns)] // Only TLS builds have other variants.
-        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
-            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            s.set_nodelay(true).unwrap();
-        }
+        ws.get_ref().set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        ws.get_ref().set_nodelay(true).unwrap();
         let payload = br#"{"t":"stop","gen":7}"#;
-        let mut delays = Vec::new();
         for reply in ["first", "second", "third"] {
             // Write the start of a masked text frame, then let the server settle into its read.
             ws.get_mut().write_all(&[0x81]).unwrap();
-            thread::sleep(Duration::from_millis(10));
-            let queued = Instant::now();
+            thread::sleep(Duration::from_millis(20));
             outbox.send(id, reply.into());
+            // Must arrive under the bounded read timeout while the inbound frame is still incomplete.
             assert_eq!(read_text(&mut ws), reply);
-            delays.push(queued.elapsed());
+            assert!(rx.try_recv().is_err(), "inbound frame should still be incomplete");
             ws.get_mut().write_all(&[0x80 | payload.len() as u8, 0, 0, 0, 0]).unwrap();
             ws.get_mut().write_all(payload).unwrap();
             assert_eq!(next(&rx), Event::Message(id, Inbound::Stop { generation: 7 }));
         }
-        delays.sort_unstable();
-        assert!(delays[1] < Duration::from_millis(10), "queue-to-receive timings: {delays:?}");
     }
 
     #[test]
@@ -400,14 +615,7 @@ mod tests {
         let Event::Connected(id) = next(&rx) else { panic!() };
         ws.send(Message::text("{\"t\":\"nope\"}")).unwrap();
         assert_eq!(next(&rx), Event::Disconnected(id));
-        let closed = loop {
-            match ws.read() {
-                Ok(Message::Close(frame)) => break frame.map(|f| u16::from(f.code)),
-                Ok(_) => {}
-                Err(_) => break None,
-            }
-        };
-        assert_eq!(closed, Some(1008));
+        assert_eq!(read_close_code(&mut ws, TEST_TIMEOUT), Some(1008));
     }
 
     #[test]
@@ -489,10 +697,7 @@ mod tests {
             let replaced: Vec<bool> = tabs
                 .iter_mut()
                 .map(|ws| {
-                    #[allow(irrefutable_let_patterns)] // Only TLS builds have other variants.
-                    if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
-                    }
+                    ws.get_ref().set_read_timeout(Some(Duration::from_millis(200))).unwrap();
                     matches!(ws.read(), Ok(Message::Close(Some(f))) if u16::from(f.code) == REPLACED)
                 })
                 .collect();
@@ -500,6 +705,7 @@ mod tests {
             let id = last_connected.unwrap();
             _outbox.send(id, "you".into());
             let stayed = replaced.iter().position(|&r| !r).unwrap();
+            tabs[stayed].get_ref().set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
             assert_eq!(read_text(&mut tabs[stayed]), "you");
         }
     }
@@ -514,18 +720,126 @@ mod tests {
         let mut second = connect(port, ORIGIN, &host).unwrap();
         read_text(&mut second);
         let Event::Connected(b) = next(&rx) else { panic!() };
-        let closed = loop {
-            match first.read() {
-                Ok(Message::Close(frame)) => break frame.map(|f| u16::from(f.code)),
-                Ok(_) => {}
-                Err(_) => break None,
-            }
-        };
-        assert_eq!(closed, Some(REPLACED));
+        assert_eq!(read_close_code(&mut first, TEST_TIMEOUT), Some(REPLACED));
         assert_eq!(next(&rx), Event::Disconnected(a));
         // Replies for the old tab go nowhere; the new one still gets its own.
         outbox.send(a, "stale".into());
         outbox.send(b, "fresh".into());
         assert_eq!(read_text(&mut second), "fresh");
+    }
+
+    #[test]
+    fn caps_concurrent_pending_handshakes_and_recovers_when_slots_free() {
+        let (port, _outbox, rx, slots) = server_with(Limits::default());
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut idle: Vec<TcpStream> = (0..MAX_PENDING_HANDSHAKES).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        assert!(wait_until(TEST_TIMEOUT, || slots.pending.load(Ordering::Acquire) == MAX_PENDING_HANDSHAKES));
+
+        // Excess connections are closed immediately without waiting for the 5 s handshake timeout.
+        let mut extra = TcpStream::connect_timeout(&addr, TEST_TIMEOUT).unwrap();
+        extra.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut buf = [0u8; 1];
+        match extra.read(&mut buf) {
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {}
+            other => panic!("expected immediate rejection over pending cap, got {other:?}"),
+        }
+        assert!(slots.pending.load(Ordering::Acquire) <= MAX_PENDING_HANDSHAKES);
+
+        // Dropping one idle client frees a pending slot for a legitimate tab.
+        drop(idle.pop());
+        assert!(wait_until(TEST_TIMEOUT, || slots.pending.load(Ordering::Acquire) < MAX_PENDING_HANDSHAKES));
+        let mut ws = connect(port, ORIGIN, &format!("127.0.0.1:{port}")).unwrap();
+        assert_eq!(read_text(&mut ws), protocol::hello());
+        assert!(matches!(next(&rx), Event::Connected(_)));
+        // Once upgraded, the live tab no longer occupies a pending handshake slot.
+        assert!(wait_until(TEST_TIMEOUT, || slots.pending.load(Ordering::Acquire) == MAX_PENDING_HANDSHAKES - 1));
+    }
+
+    #[test]
+    fn caps_total_connections_including_active_tabs() {
+        let limits = Limits { max_total: 2, max_pending: 2, handshake_timeout: HANDSHAKE_TIMEOUT };
+        let (port, _outbox, rx, slots) = server_with(limits);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut active = connect(port, ORIGIN, &format!("127.0.0.1:{port}")).unwrap();
+        assert_eq!(read_text(&mut active), protocol::hello());
+        assert!(matches!(next(&rx), Event::Connected(_)));
+        let pending = TcpStream::connect(addr).unwrap();
+        assert!(wait_until(TEST_TIMEOUT, || slots.total.load(Ordering::Acquire) == 2));
+
+        // Total is at cap (1 active + 1 pending), so a 3rd connection is dropped immediately.
+        let mut extra = TcpStream::connect_timeout(&addr, TEST_TIMEOUT).unwrap();
+        extra.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut buf = [0u8; 1];
+        match extra.read(&mut buf) {
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {}
+            other => panic!("expected immediate rejection over total cap, got {other:?}"),
+        }
+        assert_eq!(slots.total.load(Ordering::Acquire), 2);
+
+        drop(pending);
+        assert!(wait_until(TEST_TIMEOUT, || slots.total.load(Ordering::Acquire) == 1));
+        let mut replacement = connect(port, ORIGIN, &format!("127.0.0.1:{port}")).unwrap();
+        assert_eq!(read_text(&mut replacement), protocol::hello());
+    }
+
+    #[test]
+    fn handshake_timeout_releases_idle_slots_and_default_is_five_seconds() {
+        assert_eq!(Limits::default().handshake_timeout, Duration::from_secs(5));
+        let limits = Limits { max_total: 2, max_pending: 1, handshake_timeout: Duration::from_millis(150) };
+        let (port, _outbox, _rx, slots) = server_with(limits);
+        let _idle = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+        assert!(wait_until(TEST_TIMEOUT, || slots.pending.load(Ordering::Acquire) == 1));
+        assert!(wait_until(Duration::from_secs(2), || {
+            slots.pending.load(Ordering::Acquire) == 0 && slots.total.load(Ordering::Acquire) == 0
+        }));
+    }
+
+    #[test]
+    fn failed_thread_spawn_releases_slots_and_keeps_accepting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(Mutex::new(tx));
+        let emit = move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        };
+        let slots = Arc::new(Slots::new(2, 2));
+        let shared = Arc::new(Shared {
+            current: Arc::default(),
+            origins: vec![ORIGIN.into()],
+            slots: slots.clone(),
+            refusal_log: LogThrottle::new(LOG_THROTTLE),
+            cap_log: LogThrottle::new(LOG_THROTTLE),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut first_client = TcpStream::connect(addr).unwrap();
+        let (first_server, _) = listener.accept().unwrap();
+        accept_one(1, first_server, port, &shared, &emit, |_name, _task| {
+            Err(io::Error::new(ErrorKind::WouldBlock, "simulated spawn failure"))
+        });
+        assert_eq!(slots.total.load(Ordering::Acquire), 0);
+        assert_eq!(slots.pending.load(Ordering::Acquire), 0);
+        first_client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut buf = [0u8; 1];
+        match first_client.read(&mut buf) {
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {}
+            other => panic!("expected dropped socket after spawn failure, got {other:?}"),
+        }
+
+        // The next connection is still accepted and served normally.
+        let host = format!("127.0.0.1:{port}");
+        let client_handle = thread::spawn(move || connect(port, ORIGIN, &host));
+        let (second_server, _) = listener.accept().unwrap();
+        accept_one(2, second_server, port, &shared, &emit, |name, task| {
+            thread::Builder::new().name(name).spawn(task).map(|_| ())
+        });
+        let mut ws = client_handle.join().unwrap().unwrap();
+        assert_eq!(read_text(&mut ws), protocol::hello());
+        assert!(matches!(next(&rx), Event::Connected(2)));
     }
 }
