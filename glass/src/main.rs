@@ -2,13 +2,12 @@
 //! the person sharing their screen, and lets them draw there too. Their Streamroom tab and Glass talk
 //! over a loopback WebSocket.
 
-// The Windows backend that drives the shared modules isn't built yet.
-#![cfg_attr(windows, allow(dead_code))]
-
 #[cfg(any(target_os = "linux", windows))]
 mod app;
 mod board;
 mod monitor;
+#[cfg(any(windows, test))]
+mod overlay;
 mod protocol;
 mod render;
 #[cfg(any(target_os = "linux", windows))]
