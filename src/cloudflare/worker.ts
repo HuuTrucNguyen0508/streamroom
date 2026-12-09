@@ -123,6 +123,7 @@ export default {
 
 const BOARD_CHUNK_BYTES = 128 * 1024;
 const MAX_BOARD_CHUNKS = Math.ceil(MAX_BOARD_STATE_BYTES / BOARD_CHUNK_BYTES);
+const BOARD_CHECKPOINT_MS = 30_000;
 const BOARD_META = "board:meta";
 const boardChunk = (i: number) => `board:${i}`;
 type StoredBoardMeta = KeptBoardMeta & { chunks: number };
@@ -133,10 +134,21 @@ export class Room {
   /** One room per object; its seat count lives in storage next to the expiry. */
   private seats = DEFAULT_SEATS;
   private permanent = false;
+  private boardDirty = false;
+  private nextBoardCheckpoint = 0;
   private readonly boards: BoardKeeper = {
     keeps: () => this.permanent,
     restore: () => this.loadBoard(),
-    keep: (_id, board) => this.saveBoard(board),
+    keep: (_id, board) => {
+      try { this.saveBoard(board); } catch (err) {
+        console.error("couldn't save a kept board", err instanceof Error ? err.name : "");
+      }
+    },
+    changed: () => {
+      if (!this.permanent) return;
+      this.boardDirty = true;
+      this.checkpointBoard();
+    },
     clear: () => this.saveBoard(null),
   };
   private readonly rooms = new Rooms({ capacityOf: () => this.seats, boards: this.boards });
@@ -202,11 +214,19 @@ export class Room {
     return board;
   }
 
+  private checkpointBoard(): void {
+    const now = Date.now();
+    if (!this.boardDirty || now < this.nextBoardCheckpoint) return;
+    this.nextBoardCheckpoint = now + BOARD_CHECKPOINT_MS;
+    this.rooms.keepBoards();
+  }
+
   private saveBoard(board: Uint8Array | null): void {
     const { storage } = this.ctx;
     if (!board) {
       this.deleteBoard();
       this.ctx.waitUntil(storage.deleteAlarm());
+      this.boardDirty = false;
       return;
     }
     if (board.byteLength > MAX_BOARD_STATE_BYTES) throw new RangeError("Kept board exceeds its storage limit");
@@ -219,6 +239,7 @@ export class Room {
       storage.kv.put(BOARD_META, meta);
     });
     this.ctx.waitUntil(storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS));
+    this.boardDirty = false;
   }
 
   private deleteBoard(): void {
@@ -252,6 +273,7 @@ export class Room {
     if (url.pathname.startsWith("/delete/") && request.method === "POST") {
       // People already inside keep their call; nobody new can join. Their board isn't kept any more.
       this.permanent = false;
+      this.boardDirty = false;
       await this.ctx.storage.deleteAll();
       await this.ctx.storage.deleteAlarm();
       return new Response(null, { status: 204 });
@@ -307,6 +329,7 @@ export class Room {
       close?.();
     }
     this.apply(this.rooms.sweep());
+    this.checkpointBoard();
   }
 
   private forget(conn: string): void {

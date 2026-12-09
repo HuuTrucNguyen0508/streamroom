@@ -219,6 +219,8 @@ export interface BoardKeeper {
   restore(roomId: RoomId): Uint8Array | null;
   /** The room emptied. Null: the board is blank, so drop whatever is kept. */
   keep(roomId: RoomId, board: Uint8Array | null): void;
+  /** A shared edit committed while the room was occupied. */
+  changed?(roomId: RoomId): void;
   /** The host cleared the board for good. */
   clear(roomId: RoomId): void;
 }
@@ -522,7 +524,7 @@ export class Rooms {
     });
   }
 
-  /** Hand every kept room's board to the keeper now, as if it emptied. For a server about to stop. */
+  /** Hand every occupied kept room's board to the keeper now. */
   keepBoards(): void {
     for (const room of this.rooms.values()) this.keepBoard(room);
   }
@@ -786,6 +788,7 @@ export class Rooms {
         board.compactedBytes = encoded.byteLength;
       } else for (const client of introduced) board.owners.set(client, writer);
       remember({ seq, generation, code: "ok" });
+      this.boards?.changed?.(room.id);
       if (compact) {
         board.staged.clear();
         const generation = ++board.generation;
@@ -880,6 +883,7 @@ export class Rooms {
       if (!delta) return [];
       for (const voter of withdrawn) bumpBallotRev(room.board, voter);
       room.board.encoded = Y.encodeStateAsUpdate(doc);
+      this.boards?.changed?.(room.id);
       const update = toBase64(delta);
       return room.members
         .filter((m) => m.conn !== except)

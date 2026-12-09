@@ -220,15 +220,14 @@ describe("Cloudflare Durable Object board WebSocket", () => {
       doc.destroy();
       ada.client.ws.send(JSON.stringify({ t: "board", seq: 1, generation: 0, update: toBase64(update!) }));
       expect(await nextOf(ada.client, "board-reply")).toEqual({ t: "board-reply", seq: 1, code: "ok" });
-      await ada.client.close();
-      await emptied(running.base, room);
+      await running.worker.dispose();
+
+      // The room was occupied when the Worker stopped. The latest checkpoint survives.
+      running = await start();
       const reopened = await joinAs(ws(running.base), room, "Reopened");
       expect(notesOf(reopened.joined.board)).toBe("kept on Cloudflare");
       await reopened.client.close();
       await emptied(running.base, room);
-      await running.worker.dispose();
-
-      running = await start();
       const ben = await joinAs(ws(running.base), room, "Ben");
       expect(notesOf(ben.joined.board)).toBe("kept on Cloudflare");
       const cat = await joinAs(ws(running.base), room, "Cat");
