@@ -37,11 +37,15 @@ export function BoardPanel({ call, view, roomName, kept, onClose, menuOpen }: {
   const notesBase = useRef<{ text: string; start: number; end: number }>({ text: "", start: 0, end: 0 });
   const pendingNotes = useRef<NotesChange[]>([]);
   const notesClearGeneration = useRef(view.board.clearGeneration);
+  const notesHadFocus = typeof document !== "undefined" && notesRef.current !== null && document.activeElement === notesRef.current;
   useLayoutEffect(() => {
+    const cleared = notesClearGeneration.current !== view.board.clearGeneration;
+    const wasComposing = notesComposing.current;
     notesClearGeneration.current = view.board.clearGeneration;
     notesComposing.current = false;
     pendingNotes.current = [];
-  }, [view.board.clearGeneration]);
+    if (cleared && notesHadFocus) (wasComposing ? closeRef.current : notesRef.current)?.focus();
+  }, [view.board.clearGeneration, notesHadFocus]);
   const composingItem = useRef<{ id: string; text: string; latest: string; start: number; end: number; el: HTMLInputElement } | null>(null);
   const addComposing = useRef(false);
   // What the panel last had to say (a refused edit, a finished export). Keyed, so saying it again reads it out again.
@@ -266,9 +270,17 @@ export function BoardPanel({ call, view, roomName, kept, onClose, menuOpen }: {
   };
 
   // The check opens on its safe answer. Closing it puts focus back on the button that opened it.
+  const wasConfirmingClear = useRef(false);
   useEffect(() => {
-    if (!canClear) setConfirmingClear(false);
-    else if (confirmingClear) keepClearRef.current?.focus();
+    if (!canClear) {
+      setConfirmingClear(false);
+      if (wasConfirmingClear.current && !panelRef.current?.contains(document.activeElement)) {
+        (downloadRef.current ?? addRef.current)?.focus();
+      }
+    } else if (confirmingClear) {
+      keepClearRef.current?.focus();
+    }
+    wasConfirmingClear.current = canClear && confirmingClear;
   }, [canClear, confirmingClear]);
   function closeClear() {
     setConfirmingClear(false);
