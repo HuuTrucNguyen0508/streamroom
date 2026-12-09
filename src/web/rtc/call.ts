@@ -1540,7 +1540,14 @@ export class Call {
 
   /** Host only. Everyone gets the empty board back as a new generation, like a compaction. */
   clearBoard(): void {
-    if (this.boardCanClear) this.sig.send({ t: "board-clear" });
+    if (!this.boardCanClear) return;
+    if (!this.online) {
+      this.notice = "Reconnect to clear the board.";
+      this.boardNoticeSeq = this.noticeSeq;
+      this.emit();
+      return;
+    }
+    this.sig.send({ t: "board-clear" });
   }
 
   /** A friend's voice. Remembered by name, so it survives reconnects and the next call. */
