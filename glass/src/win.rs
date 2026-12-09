@@ -848,11 +848,15 @@ impl Glass {
             o.shown = true;
         }
         let capture_started = wanted == Capture::All && o.applied != Capture::All;
+        let consent_shown = matches!(wanted, Capture::Bar(_)) && o.applied != wanted;
         if wanted != o.applied {
             o.apply(wanted);
         }
         self.dirty = ink_pending;
         self.last_paint = Some(now);
+        if consent_shown {
+            self.app.consent_shown(now);
+        }
         if capture_started {
             self.app.pen_capture_committed();
             self.send_outgoing();

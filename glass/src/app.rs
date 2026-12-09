@@ -16,6 +16,9 @@ pub const MIN_STEP: f32 = 0.0015;
 pub const LINE_EVERY_MS: f64 = 8.0;
 /// "Start drawing" goes away by itself after this long, so it never sits on the screen forever.
 pub const ASK_MS: f64 = 20_000.0;
+/// "Start drawing" ignores presses until it has been on the screen this long, so a click aimed at
+/// whatever was there a moment before can't hand over the pen.
+pub const CONSENT_MS: f64 = 500.0;
 const FOCUS_MS: f64 = 5_000.0;
 const MAX_RELEASED_PREVIEWS: usize = 8;
 
@@ -136,6 +139,8 @@ pub struct App {
     pub pen: Pen,
     /// The connection the sharer allowed with "Start drawing". A new or replacing tab asks again.
     granted: Option<u64>,
+    /// When "Start drawing" last went up on the screen, while asking.
+    consent_shown: Option<f64>,
     /// An overlay is configured on the share's monitor.
     overlay: bool,
     /// The seat has a pointer, and a keyboard.
@@ -162,6 +167,7 @@ impl App {
             wanted,
             pen: Pen::Hidden,
             granted: None,
+            consent_shown: None,
             overlay: false,
             seat: (false, false),
             next_g: 1,
@@ -337,6 +343,7 @@ impl App {
             self.end(now);
         }
         self.pen = next;
+        self.consent_shown = None;
         self.released.clear();
         self.press = Press::None;
         self.hover = None;
@@ -449,6 +456,14 @@ impl App {
         }
     }
 
+    /// The backend put up the frame that shows "Start drawing" and made it take clicks: the grace
+    /// before it counts starts now, and again each time it goes up anew.
+    pub fn consent_shown(&mut self, now: f64) {
+        if matches!(self.pen, Pen::Asking { .. }) {
+            self.consent_shown = Some(now);
+        }
+    }
+
     /// Report activation after the Wayland driver commits the full input region.
     pub fn pen_capture_committed(&mut self) {
         self.tell_pen(true);
@@ -513,6 +528,7 @@ impl App {
             }
             (Pointer::Motion { x, y }, _) => self.hover = hit(x, y),
             (Pointer::Press { x, y }, Press::None) => match hit(x, y) {
+                Some(Button::Start) if self.consent_shown.is_none_or(|t| now - t < CONSENT_MS) => {}
                 Some(b) => self.press = Press::Button(b),
                 None if on_bar(x, y) || view.kind == Kind::Ask => {}
                 None => {
@@ -807,7 +823,8 @@ mod tests {
         let generation = app.share.as_ref().unwrap().generation;
         app.handle(msg(1, Inbound::Pen { generation, on: true }), 0.0);
         if matches!(app.pen, Pen::Asking { .. }) {
-            click(app, Button::Start, 0.0);
+            app.consent_shown(0.0);
+            click(app, Button::Start, CONSENT_MS);
         }
         app.keyboard_focus(true, 0.0);
         assert!(matches!(app.pen, Pen::On { .. }));
@@ -912,8 +929,9 @@ mod tests {
         app.pointer(Pointer::Release, Some(&b), SIZE, 0.0);
         assert!(matches!(app.pen, Pen::Asking { .. }));
         assert!(sent(&mut app).is_empty());
-        click(&mut app, Button::Start, 0.0);
-        app.keyboard_focus(true, 0.0);
+        app.consent_shown(0.0);
+        click(&mut app, Button::Start, CONSENT_MS);
+        app.keyboard_focus(true, CONSENT_MS);
         assert_eq!(app.pen, Pen::On { gesture: None });
         assert_eq!(app.input(), Input::All);
         app.pen_capture_committed();
@@ -932,6 +950,39 @@ mod tests {
         app.handle(msg(2, share(1)), 0.0);
         app.handle(msg(2, Inbound::Synced { generation: 1 }), 0.0);
         app.handle(msg(2, Inbound::Pen { generation: 1, on: true }), 0.0);
+        assert!(matches!(app.pen, Pen::Asking { .. }));
+    }
+
+    #[test]
+    fn start_drawing_counts_only_once_it_has_been_on_the_screen_a_while() {
+        let mut app = ready();
+        app.handle(msg(1, Inbound::Pen { generation: 1, on: true }), 0.0);
+        click(&mut app, Button::Start, 2000.0);
+        assert!(matches!(app.pen, Pen::Asking { .. }), "not on the screen yet");
+        app.consent_shown(2000.0);
+        click(&mut app, Button::Start, 2000.0 + CONSENT_MS - 1.0);
+        assert!(matches!(app.pen, Pen::Asking { .. }), "too soon after it went up");
+        // A press in the grace doesn't count when it's released after it.
+        let b = bar(&app).unwrap();
+        let r = b.buttons.iter().find(|x| x.0 == Button::Start).unwrap().1;
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        app.pointer(Pointer::Press { x, y }, Some(&b), SIZE, 2000.0 + CONSENT_MS - 1.0);
+        app.pointer(Pointer::Release, Some(&b), SIZE, 2000.0 + CONSENT_MS + 50.0);
+        assert!(matches!(app.pen, Pen::Asking { .. }));
+        // Up again (moved, or shown again after a failure): the grace starts over.
+        app.consent_shown(3000.0);
+        click(&mut app, Button::Start, 3000.0 + CONSENT_MS - 1.0);
+        assert!(matches!(app.pen, Pen::Asking { .. }));
+        click(&mut app, Button::Start, 3000.0 + CONSENT_MS);
+        assert!(matches!(app.pen, Pen::Focusing { .. }));
+        // It belongs to the question it was shown for.
+        app.escape(4000.0);
+        app.handle(Event::Connected(2), 4000.0);
+        app.handle(msg(2, share(1)), 4000.0);
+        app.handle(msg(2, Inbound::Synced { generation: 1 }), 4000.0);
+        app.handle(msg(2, Inbound::Pen { generation: 1, on: true }), 4000.0);
+        assert!(matches!(app.pen, Pen::Asking { .. }));
+        click(&mut app, Button::Start, 9000.0);
         assert!(matches!(app.pen, Pen::Asking { .. }));
     }
 
@@ -1007,7 +1058,8 @@ mod tests {
         assert_eq!(app.pen, Pen::Off);
         // Asking only needs the mouse; the answer then waits for a keyboard.
         app.handle(msg(1, Inbound::Pen { generation: 1, on: true }), 0.0);
-        click(&mut app, Button::Start, 0.0);
+        app.consent_shown(0.0);
+        click(&mut app, Button::Start, CONSENT_MS);
         assert_eq!(app.pen, Pen::Off);
         app.set_seat(true, true, 0.0);
         app.handle(msg(1, Inbound::Pen { generation: 1, on: true }), 0.0);

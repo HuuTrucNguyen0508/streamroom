@@ -551,10 +551,14 @@ impl Glass {
             surface.damage_buffer(0, 0, pw as i32, ph as i32);
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             overlay.layer.commit();
+            let consent_shown = matches!(wanted.clicks, Clicks::Toolbar(_)) && overlay.applied.clicks != wanted.clicks;
             let capture_started = wanted.clicks == Clicks::All && overlay.applied.clicks != Clicks::All;
             overlay.applied = wanted;
             overlay.frame_pending = true;
             self.dirty = ink_pending;
+            if consent_shown {
+                self.app.consent_shown(now);
+            }
             if capture_started {
                 let _ = self.conn.flush();
                 self.app.pen_capture_committed();
