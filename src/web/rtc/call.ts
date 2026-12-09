@@ -1371,7 +1371,7 @@ export class Call {
         const s = link ? this.senders.get(link) : undefined;
         const video = s?.screen.find((t) => t !== s.screenAudio && t.sender.track?.kind === "video");
         // A paused sender has no picture to lower. The last requested change can have failed.
-        if (!link || !video || video.sender.getParameters().encodings[0]?.active === false) return;
+        if (!link || !video || video.sender.getParameters().encodings?.[0]?.active === false) return;
         names.set(video, remote.info.name);
         reasons.set(video, undefined);
         // A blip doesn't count either way. A longer outage (the link restarts ICE after 4 s, keeping

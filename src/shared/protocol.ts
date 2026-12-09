@@ -98,8 +98,9 @@ export interface ShareState {
   hasAudio: boolean;
 }
 
+/** The preset a share runs at. Tabs read server messages unparsed, so a quality from a newer release falls back. */
 export function sharePreset(share: ShareState): PresetId {
-  return share.quality ?? share.preset;
+  return PRESET_IDS.find((id) => id === share.quality) ?? LEGACY_PRESET_IDS.find((id) => id === share.preset) ?? "text";
 }
 
 /** What a member tells the room about itself. Media flows peer-to-peer; this is just presence. */

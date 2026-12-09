@@ -87,6 +87,12 @@ describe("parseClientMessage", () => {
     expect(sharePreset(share)).toBe("saver");
   });
 
+  it("reads a share from a newer release, which tabs see unparsed, at a preset this build knows", () => {
+    expect(sharePreset({ ...legacyShare, quality: "ultra" } as unknown as typeof legacyShare)).toBe("text");
+    expect(sharePreset({ ...legacyShare, preset: "max", quality: "ultra" } as unknown as typeof legacyShare)).toBe("max");
+    expect(sharePreset({ ...legacyShare, preset: "hyper" } as unknown as typeof legacyShare)).toBe("text");
+  });
+
   it("drops unknown optional quality values and keeps the share", () => {
     for (const quality of ["ultra", 1, null]) {
       expect(parseShare({ ...legacyShare, quality })).toEqual({ t: "state", state: { ...state, share: legacyShare } });

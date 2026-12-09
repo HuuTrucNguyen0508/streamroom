@@ -699,6 +699,8 @@ interface StageProps {
 
 const canPopOut = typeof document !== "undefined" && document.pictureInPictureEnabled === true;
 
+const FRAME_EVENTS = ["loadeddata", "canplay", "playing", "resize", "emptied", "loadstart"] as const;
+
 /** Stay within Chromium's transient activation window for picture-in-picture. */
 const FIRST_FRAME_TIMEOUT_MS = 3000;
 
@@ -709,14 +711,17 @@ async function waitForVideoFrame(video: HTMLVideoElement, stream: MediaStream): 
   return new Promise<boolean>((resolve) => {
     const finish = (ok: boolean) => {
       clearTimeout(timer);
-      video.removeEventListener("loadeddata", check);
-      video.removeEventListener("playing", check);
+      for (const type of FRAME_EVENTS) video.removeEventListener(type, check);
       resolve(ok);
     };
-    const check = () => { if (ready()) finish(true); };
+    // A share's sound keeps the element playing while its picture is paused, so the first frame can
+    // arrive as a resize alone. Another share taking the element ends the wait at once.
+    const check = () => {
+      if (video.srcObject !== stream) finish(false);
+      else if (ready()) finish(true);
+    };
     const timer = setTimeout(() => finish(ready()), FIRST_FRAME_TIMEOUT_MS);
-    video.addEventListener("loadeddata", check);
-    video.addEventListener("playing", check);
+    for (const type of FRAME_EVENTS) video.addEventListener(type, check);
   });
 }
 
@@ -758,6 +763,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     if (!ready) onError("The screen hasn't loaded yet. Try again when you see it.");
     return ready;
   };
+  const poppingOut = useRef(false);
   const popOut = async () => {
     const video = videoRef.current;
     const stream = share.stream;
@@ -766,12 +772,16 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
       void document.exitPictureInPicture().catch(() => undefined);
       return;
     }
-    onPick(share.id);
-    if (!await waitForStageFrame(video, stream)) return;
+    if (poppingOut.current) return;
+    poppingOut.current = true;
     try {
+      onPick(share.id);
+      if (!await waitForStageFrame(video, stream)) return;
       await video.requestPictureInPicture();
     } catch {
       onError("Couldn't pop out the screen. Try again.");
+    } finally {
+      poppingOut.current = false;
     }
   };
   const fullscreen = () => {
