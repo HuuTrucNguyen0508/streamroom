@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MemberId } from "../src/shared/protocol.ts";
 import { Draw, colorFor, encodeDraw, type DrawMessage } from "../src/web/rtc/draw.ts";
-import { GLASS_BUFFER, GLASS_PORT, GLASS_QUEUE_LIMIT, GLASS_VERSION, Glass, MAX_GLASS_FRAME, glassCommand } from "../src/web/rtc/glass.ts";
+import { GLASS_BUFFER, GLASS_PORT, GLASS_QUEUE_LIMIT, GLASS_VERSION, Glass, MAX_GLASS_FRAME, glassCommand, onWindows } from "../src/web/rtc/glass.ts";
 
 const me = "sharermem1" as MemberId;
 const bob = "bobmember01" as MemberId;
@@ -474,6 +474,23 @@ describe("Glass", () => {
   it("builds the command to start the app", () => {
     expect(glassCommand("https://streamroom.example")).toBe("streamroom-glass --origin https://streamroom.example");
     expect(glassCommand("http://localhost:5173", "DP-1")).toBe("streamroom-glass --origin http://localhost:5173 --output DP-1");
+    expect(glassCommand("https://streamroom.example", undefined, true)).toBe(".\\streamroom-glass.exe --origin https://streamroom.example");
+    expect(glassCommand("https://streamroom.example", "DISPLAY2", true)).toBe(".\\streamroom-glass.exe --origin https://streamroom.example --output DISPLAY2");
+  });
+
+  it("tells Windows from other systems by the most direct hint the browser gives", () => {
+    const edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0";
+    const linux = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+    const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+    expect(onWindows({ userAgentData: { platform: "Windows" }, platform: "Win32", userAgent: edge })).toBe(true);
+    expect(onWindows({ userAgentData: { platform: "Linux" }, platform: "Linux x86_64", userAgent: linux })).toBe(false);
+    expect(onWindows({ userAgentData: { platform: "macOS" }, platform: "MacIntel", userAgent: mac })).toBe(false);
+    // Firefox has no userAgentData; an empty one (some privacy modes) falls through too.
+    expect(onWindows({ platform: "Win32", userAgent: edge })).toBe(true);
+    expect(onWindows({ userAgentData: { platform: "" }, platform: "MacIntel", userAgent: mac })).toBe(false);
+    expect(onWindows({ platform: "", userAgent: edge })).toBe(true);
+    expect(onWindows({ userAgent: linux })).toBe(false);
+    expect(onWindows(undefined)).toBe(false);
   });
 
   it("normalizes lone UTF-16 surrogates in display names before sending frames to Glass", () => {

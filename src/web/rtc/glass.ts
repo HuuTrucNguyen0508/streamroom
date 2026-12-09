@@ -548,7 +548,22 @@ function readEnabled(storage: Pick<Storage, "getItem"> | null): boolean {
   }
 }
 
-/** The command that starts Streamroom Glass for this Streamroom. */
-export function glassCommand(origin: string, output?: string): string {
-  return `streamroom-glass --origin ${origin}${output ? ` --output ${output}` : ""}`;
+/** The command that starts Streamroom Glass for this Streamroom. On Windows it runs the .exe from PowerShell's current folder. */
+export function glassCommand(origin: string, output?: string, windows = false): string {
+  const app = windows ? ".\\streamroom-glass.exe" : "streamroom-glass";
+  return `${app} --origin ${origin}${output ? ` --output ${output}` : ""}`;
+}
+
+/** What a browser says about the system it runs on. */
+export interface PlatformHints {
+  userAgentData?: { platform?: string };
+  platform?: string;
+  userAgent?: string;
+}
+
+/** Whether this browser runs on Windows, from the most direct hint it gives. */
+export function onWindows(nav: PlatformHints | undefined = globalThis.navigator): boolean {
+  const platform = nav?.userAgentData?.platform || nav?.platform;
+  if (platform) return /^win/i.test(platform);
+  return /\bWindows\b/.test(nav?.userAgent ?? "");
 }

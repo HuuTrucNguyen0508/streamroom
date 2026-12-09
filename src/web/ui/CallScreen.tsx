@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import type { Draw, InkStatus } from "../rtc/draw.ts";
-import { glassCommand, type Glass, type GlassState } from "../rtc/glass.ts";
+import { glassCommand, onWindows, type Glass, type GlassState } from "../rtc/glass.ts";
 import { canPickSpeaker, listMics, listSpeakers, replayerName } from "../rtc/media.ts";
 import { PRESETS } from "../rtc/presets.ts";
 import { BoardPanel } from "./BoardPanel.tsx";
@@ -889,7 +889,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
                   data-testid="glass-pen"
                   aria-pressed={glassState.pen}
                   onClick={() => glass.setPen(!glassState.pen)}
-                  title={glassState.pen ? "Put the desktop pen away (or press Done or Esc there)" : "Draw straight on your desktop"}
+                  title={penTitle(glassState.pen, onWindows())}
                 >
                   <PenIcon width={14} height={14} />
                   Pen on desktop
@@ -1311,6 +1311,12 @@ function GlassToggle({ glass }: { glass: Glass }) {
   );
 }
 
+/** The desktop pen's tooltip. On Windows, Glass has its own key for the pen while the marks show. */
+function penTitle(on: boolean, windows: boolean): string {
+  if (windows) return on ? "Put the desktop pen away (or press Done, Esc or Win+Alt+P there)" : "Draw straight on your desktop (or press Win+Alt+P)";
+  return on ? "Put the desktop pen away (or press Done or Esc there)" : "Draw straight on your desktop";
+}
+
 /** What stands between the person and marks on their desktop, and what to do about it. */
 function GlassNote({ glass }: { glass: Glass }) {
   const state = useGlassState(glass);
@@ -1330,7 +1336,7 @@ function GlassNote({ glass }: { glass: Glass }) {
       break;
     case "missing":
       text = "Streamroom couldn't reach Streamroom Glass on this computer. If it isn't running, start it with:";
-      command = glassCommand(location.origin);
+      command = glassCommand(location.origin, undefined, onWindows());
       after = "If it is running, check that it was started with this address, and that this site may connect to apps on this computer (site settings, next to the address bar).";
       break;
     case "outdated":
@@ -1348,7 +1354,7 @@ function GlassNote({ glass }: { glass: Glass }) {
     case "unplaced":
       if (state.why === "ambiguous") {
         text = `More than one monitor has the shape of your share (${state.outputs.join(", ")}). Stop Streamroom Glass with Ctrl+C and start it again with the one you share, for example:`;
-        command = glassCommand(location.origin, state.outputs[0]?.split(" ")[0] ?? "NAME");
+        command = glassCommand(location.origin, state.outputs[0]?.split(" ")[0] ?? "NAME", onWindows());
       } else {
         text = `Streamroom Glass can't tell which monitor this is: your share is ${state.share}, and your monitors are ${state.outputs.join(", ")}. Share a whole monitor, and if you started Streamroom Glass with --output, check the name.`;
       }
