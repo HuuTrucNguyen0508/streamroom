@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::board::{PING_FADE_MS, PING_MS, VisibleMarks};
+use crate::board::{PING_FADE_MS, PING_MS, VisibleMarks, VisibleStroke};
 use crate::toolbar::{self, Button, Toolbar, View};
 
 const EDGE: [u8; 4] = [10, 9, 20, 140]; // rgb(10 9 20 / 0.55)
@@ -59,7 +59,16 @@ struct InkCache {
 #[derive(Default)]
 struct Suffix {
     job: Option<SuffixJob>,
-    shown: Option<(Pixmap, Vec<StrokeKey>)>,
+    shown: Option<Shown>,
+}
+
+/// The last whole picture a suffix job finished, and the strokes under and over the first open one
+/// it was painted from. It stands in while anything is being rebuilt, and is the picture itself
+/// only while both lists still match.
+struct Shown {
+    pixels: Pixmap,
+    prefix: Vec<StrokeKey>,
+    suffix: Vec<StrokeKey>,
 }
 
 struct SuffixJob {
@@ -151,12 +160,10 @@ impl Renderer {
                 self.rebuild = spare.map(|pixels| (pixels, Vec::new()));
             }
             match self.rebuild.as_mut() {
-                // No memory for a second picture: start over in place. The last finished suffix
-                // picture was painted over the old prefix, so it can't stand in once this is done.
+                // No memory for a second picture: start over in place.
                 None => {
                     ink.pixels.fill(Color::TRANSPARENT);
                     ink.strokes.clear();
-                    self.suffix.shown = None;
                 }
                 Some((pixels, keys)) => {
                     for (key, stroke) in &ordered[keys.len()..closed] {
@@ -167,24 +174,17 @@ impl Renderer {
                         }
                     }
                     if keys.len() < closed {
-                        // The old picture, plus what it lacks; what it has too many of stays a moment longer.
-                        pixmap.data_mut().copy_from_slice(ink.pixels.data());
-                        let have: std::collections::HashSet<_> = ink.strokes.iter().copied().collect();
-                        let until = Instant::now() + INK_BUDGET;
-                        for (key, stroke) in ordered.iter().filter(|(key, _)| !have.contains(key)) {
-                            paint_stroke(pixmap, stroke.points, key.color, scale, w, h);
-                            if Instant::now() >= until {
-                                break;
-                            }
-                        }
+                        show_last(pixmap, &self.suffix.shown, ink, &ordered, scale);
                         return true;
                     }
                     std::mem::swap(&mut ink.pixels, pixels);
                     ink.strokes = std::mem::take(keys);
                     self.rebuild = None;
-                    self.suffix.shown = None;
                 }
             }
+        } else {
+            // An undo can put the prefix back the way it was before a rebuild finished.
+            self.rebuild = None;
         }
 
         // The prefix grows by appending; a first paint spreads over frames.
@@ -196,12 +196,8 @@ impl Renderer {
             }
         }
         let suffix = &mut self.suffix;
-        let show_last = |pixmap: &mut Pixmap, shown: &Option<(Pixmap, Vec<StrokeKey>)>, fallback: &Pixmap| {
-            let last = shown.as_ref().map(|(p, _)| p).filter(|p| same_size(p)).unwrap_or(fallback);
-            pixmap.data_mut().copy_from_slice(last.data());
-        };
         if ink.strokes.len() < closed {
-            show_last(pixmap, &suffix.shown, &ink.pixels);
+            show_last(pixmap, &suffix.shown, ink, &ordered, scale);
             return true;
         }
         let wanted: Vec<StrokeKey> = ordered[closed..].iter().map(|(key, _)| *key).collect();
@@ -215,8 +211,10 @@ impl Renderer {
                 pixmap.data_mut().copy_from_slice(ink.pixels.data());
                 return false;
             }
-            if suffix.shown.as_ref().is_some_and(|(p, keys)| same_size(p) && *keys == wanted) {
-                show_last(pixmap, &suffix.shown, &ink.pixels);
+            if let Some(shown) =
+                suffix.shown.as_ref().filter(|s| same_size(&s.pixels) && s.suffix == wanted && s.prefix == ink.strokes)
+            {
+                pixmap.data_mut().copy_from_slice(shown.pixels.data());
                 return false;
             }
             // Straight onto the frame while that fits the budget.
@@ -230,7 +228,7 @@ impl Renderer {
                         next: i + 1,
                         painted: wanted[..=i].to_vec(),
                     });
-                    show_last(pixmap, &suffix.shown, &ink.pixels);
+                    show_last(pixmap, &suffix.shown, ink, &ordered, scale);
                     return true;
                 }
             }
@@ -249,13 +247,13 @@ impl Renderer {
             }
         }
         if closed + job.next < ordered.len() {
-            show_last(pixmap, &suffix.shown, &ink.pixels);
+            show_last(pixmap, &suffix.shown, ink, &ordered, scale);
             return true;
         }
         let job = suffix.job.take().unwrap();
         let behind = job.painted != wanted;
         pixmap.data_mut().copy_from_slice(job.pixels.data());
-        suffix.shown = Some((job.pixels, job.painted));
+        suffix.shown = Some(Shown { pixels: job.pixels, prefix: ink.strokes.clone(), suffix: job.painted });
         behind
     }
 
@@ -509,6 +507,33 @@ fn icon(b: Button) -> Option<Path> {
         }
     }
     pb.finish()
+}
+
+/// While ink is being rebuilt: the last whole picture (a finished suffix job's, else the prefix
+/// cache), plus the strokes it lacks within a frame's budget. What it has too many of, such as an
+/// undone stroke, stays a moment longer instead of surviving ink blinking out.
+fn show_last(
+    pixmap: &mut Pixmap,
+    shown: &Option<Shown>,
+    ink: &InkCache,
+    ordered: &[(StrokeKey, &VisibleStroke<'_>)],
+    scale: f32,
+) {
+    let size = (pixmap.width(), pixmap.height());
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let shown = shown.as_ref().filter(|s| (s.pixels.width(), s.pixels.height()) == size);
+    let (last, have): (&Pixmap, std::collections::HashSet<StrokeKey>) = match shown {
+        Some(s) => (&s.pixels, s.prefix.iter().chain(&s.suffix).copied().collect()),
+        None => (&ink.pixels, ink.strokes.iter().copied().collect()),
+    };
+    pixmap.data_mut().copy_from_slice(last.data());
+    let until = Instant::now() + INK_BUDGET;
+    for (key, stroke) in ordered.iter().filter(|(key, _)| !have.contains(key)) {
+        paint_stroke(pixmap, stroke.points, key.color, scale, w, h);
+        if Instant::now() >= until {
+            break;
+        }
+    }
 }
 
 fn paint_stroke(pixmap: &mut Pixmap, points: &[f32], color: [u8; 3], scale: f32, w: f32, h: f32) {
@@ -845,60 +870,134 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_suffix_picture_never_outlives_the_prefix_or_scale_it_was_painted_on() {
+    fn a_finished_suffix_picture_never_outlives_the_strokes_or_scale_it_was_painted_on() {
         let size = 400;
-        let (red, green, blue) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
-        let frame = |r: &mut Renderer, b: &Board, px: &mut Pixmap, scale| {
-            let marks = b.visible(0.0, None, None);
+        let (red, green, blue, gold, pink) = ([255, 0, 0], [0, 255, 0], [0, 0, 255], [200, 160, 0], [255, 0, 255]);
+        let frame = |r: &mut Renderer, b: &Board, px: &mut Pixmap, hidden, scale| {
+            let marks = b.visible(0.0, None, hidden);
             r.paint(px, &Scene { marks: &marks, provisional: &[], toolbar: None }, scale)
-        };
-        let settle = |r: &mut Renderer, b: &Board, px: &mut Pixmap, scale| {
-            let mut frames = 0;
-            while frame(r, b, px, scale) {
-                frames += 1;
-                assert!(frames < 1000, "never settled");
-            }
         };
         let full = |b: &Board, scale| {
             let mut px = Pixmap::new(size, size).unwrap();
-            settle(&mut Renderer::new(None), b, &mut px, scale);
+            let mut r = Renderer::new(None);
+            while frame(&mut r, b, &mut px, None, scale) {}
             px
         };
+        // Every pixel the finished picture has ink on, every in-between frame has ink on too.
+        let keeps = |frame: &Pixmap, whole: &Pixmap| {
+            frame.pixels().iter().zip(whole.pixels()).all(|(f, w)| w.alpha() == 0 || f.alpha() > 0)
+        };
+        // A new scale moves every stroke, so only the other steps must keep the old picture up.
+        let settle = |r: &mut Renderer, b: &Board, px: &mut Pixmap, hidden: Option<u64>, scale, what: &str| {
+            let whole = full(b, scale);
+            let mut frames = 0;
+            while frame(r, b, px, hidden, scale) {
+                frames += 1;
+                assert!(frames < 1000, "{what}: never settled");
+                assert!(
+                    hidden.is_some() || what == "scale" || keeps(px, &whole),
+                    "{what}: frame {frames} lost surviving ink"
+                );
+            }
+            frames
+        };
+        let wave = |y: f32| (0..200).flat_map(move |i| [i as f32 / 200.0, y + (i as f32 * 0.3).sin() * 0.01]).collect();
         for no_spare in [false, true] {
-            // Alice's closed stroke is the whole prefix; Bob's open stroke starts the suffix, and
-            // Carol's heavy ink after it takes a suffix job over several frames.
+            // Dave's ink and Alice's last stroke are closed under Bob's open stroke; Carol's and Erin's
+            // heavy ink after it takes a suffix job over several frames. The sharer's own desktop
+            // stroke started before Bob's and is still hidden behind its preview.
             let mut board = Board::default();
+            for g in 1..=40 {
+                assert!(board.apply(
+                    "dave0000",
+                    "",
+                    gold,
+                    Mark::Pts { g, new: true, points: wave(0.02 + g as f32 / 500.0) },
+                    0.0
+                ));
+                assert!(board.apply("dave0000", "", gold, Mark::Up { g }, 0.0));
+            }
+            board.apply("dave0000", "", gold, Mark::Leave, 0.0);
             assert!(board.apply("alice000", "", red, Mark::Down { g: 1, x: 0.1, y: 0.3 }, 0.0));
             assert!(board.apply("alice000", "", red, Mark::Line { g: 1, x: 0.9, y: 0.3 }, 0.0));
             assert!(board.apply("alice000", "", red, Mark::Up { g: 1 }, 0.0));
             board.apply("alice000", "", red, Mark::Leave, 0.0);
-            assert!(board.apply("bob00000", "", green, Mark::Down { g: 1, x: 0.5, y: 0.05 }, 0.0));
-            assert!(board.apply("bob00000", "", green, Mark::Line { g: 1, x: 0.5, y: 0.1 }, 0.0));
+            assert!(board.apply(
+                "sharer00",
+                "",
+                pink,
+                Mark::Pts { g: 1, new: true, points: vec![0.3, 0.35, 0.7, 0.35] },
+                0.0
+            ));
+            assert!(board.apply("sharer00", "", pink, Mark::Up { g: 1 }, 0.0));
+            board.apply("sharer00", "", pink, Mark::Leave, 0.0);
+            let mine = board.stroke_serial("sharer00", 1);
+            assert!(board.apply("bob00000", "", green, Mark::Down { g: 1, x: 0.5, y: 0.25 }, 0.0));
+            assert!(board.apply("bob00000", "", green, Mark::Line { g: 1, x: 0.5, y: 0.28 }, 0.0));
             board.apply("bob00000", "", green, Mark::Leave, 0.0);
-            for g in 1..=180 {
-                let y = 0.4 + g as f32 / 400.0;
-                let points = (0..200).flat_map(|i| [i as f32 / 200.0, y + (i as f32 * 0.3).sin() * 0.01]).collect();
-                assert!(board.apply("carol000", "", blue, Mark::Pts { g, new: true, points }, 0.0));
-                assert!(board.apply("carol000", "", blue, Mark::Up { g }, 0.0));
+            for (author, color) in [("carol000", blue), ("erin0000", green)] {
+                for g in 1..=90 {
+                    let y = 0.4 + g as f32 / 200.0 + if author == "erin0000" { 0.002 } else { 0.0 };
+                    assert!(board.apply(author, "", color, Mark::Pts { g, new: true, points: wave(y) }, 0.0));
+                    assert!(board.apply(author, "", color, Mark::Up { g }, 0.0));
+                }
+                board.apply(author, "", color, Mark::Leave, 0.0);
             }
             let mut renderer = Renderer::new(None);
             renderer.no_spare = no_spare;
             let mut pixmap = Pixmap::new(size, size).unwrap();
-            settle(&mut renderer, &board, &mut pixmap, 1.0);
+            settle(&mut renderer, &board, &mut pixmap, mine, 1.0, "first paint");
             assert!(renderer.suffix.shown.is_some(), "the suffix should be heavy enough to need a job");
-            assert_eq!(pixmap, full(&board, 1.0));
 
-            // Alice undoes her stroke: the prefix empties, the suffix is unchanged.
+            // The sharer's stroke comes out from behind its preview: the prefix grows under the
+            // finished suffix picture, which no longer is the picture.
+            settle(&mut renderer, &board, &mut pixmap, None, 1.0, "own stroke");
+            assert_eq!(pixmap, full(&board, 1.0), "own stroke missing (no_spare {no_spare})");
+
+            // Alice undoes her stroke: the prefix is rebuilt, and nobody else's ink blinks meanwhile.
             assert!(board.apply("alice000", "", red, Mark::Undo, 0.0));
             assert!(!board.has_ink("alice000"));
-            settle(&mut renderer, &board, &mut pixmap, 1.0);
+            let frames = settle(&mut renderer, &board, &mut pixmap, None, 1.0, "undo");
+            assert!(frames > 0, "the rebuild should take several frames");
             assert_eq!(pixmap, full(&board, 1.0), "undone prefix ink stayed up (no_spare {no_spare})");
-            assert_eq!(pixmap.pixel(200, 120).unwrap().alpha(), 0);
+            assert_eq!(pixmap.pixel(150, 120).unwrap().alpha(), 0);
+            assert!(renderer.rebuild.is_none(), "the spare picture is let go once the rebuild is done");
 
             // The monitor's scale changes at the same buffer size.
-            settle(&mut renderer, &board, &mut pixmap, 2.0);
+            settle(&mut renderer, &board, &mut pixmap, None, 2.0, "scale");
             assert_eq!(pixmap, full(&board, 2.0), "old scale's picture stayed up (no_spare {no_spare})");
         }
+    }
+
+    #[test]
+    fn a_rebuild_undone_before_it_finishes_lets_its_spare_picture_go() {
+        let size = 400;
+        let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+        let mut board = Board::default();
+        // My desktop stroke starts first and stays behind its preview while a friend's ink piles on.
+        assert!(board.apply("me000000", "", red, Mark::Pts { g: 1, new: true, points: vec![0.1, 0.1, 0.9, 0.9] }, 0.0));
+        assert!(board.apply("me000000", "", red, Mark::Up { g: 1 }, 0.0));
+        board.apply("me000000", "", red, Mark::Leave, 0.0);
+        let mine = board.stroke_serial("me000000", 1);
+        for g in 1..=160 {
+            let points = (0..200).flat_map(|i| [i as f32 / 200.0, g as f32 / 170.0]).collect();
+            assert!(board.apply("friend00", "", blue, Mark::Pts { g, new: true, points }, 0.0));
+            assert!(board.apply("friend00", "", blue, Mark::Up { g }, 0.0));
+        }
+        board.apply("friend00", "", blue, Mark::Leave, 0.0);
+        let frame = |r: &mut Renderer, b: &Board, px: &mut Pixmap, hidden| {
+            let marks = b.visible(0.0, None, hidden);
+            r.paint(px, &Scene { marks: &marks, provisional: &[], toolbar: None }, 1.0)
+        };
+        let mut renderer = Renderer::new(None);
+        let mut pixmap = Pixmap::new(size, size).unwrap();
+        while frame(&mut renderer, &board, &mut pixmap, mine) {}
+        // It comes out from under the friend's ink, starting a rebuild, and I undo it straight away.
+        assert!(frame(&mut renderer, &board, &mut pixmap, None), "the rebuild should take more than a frame");
+        assert!(renderer.rebuild.is_some());
+        assert!(board.apply("me000000", "", red, Mark::Undo, 0.0));
+        assert!(!frame(&mut renderer, &board, &mut pixmap, None));
+        assert!(renderer.rebuild.is_none(), "the spare picture outlived the rebuild it was for");
     }
 
     #[test]
