@@ -1346,6 +1346,32 @@ select.input {
   margin-bottom: 0.5rem;
 }
 
+.stats-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.stats-manual {
+  display: grid;
+  gap: 0.4rem;
+  margin-bottom: 0.75rem;
+}
+
+.stats-manual-hint {
+  font-size: 0.8125rem;
+  color: var(--dust);
+}
+
+.stats-manual-text {
+  width: 100%;
+  min-height: 9rem;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
 .stats-title {
   font-size: 1.0625rem;
   font-weight: 700;
