@@ -181,7 +181,7 @@ describe("Cloudflare Durable Object board WebSocket", () => {
     const joinAs = async (wsUrl: string, room: RoomId, name: string) => {
       const client = await connect(wsUrl);
       openClients.push(client);
-      client.ws.send(JSON.stringify({ t: "join", room, name, resume: null, state, boardVersion: BOARD_PROTOCOL_VERSION }));
+      client.ws.send(JSON.stringify({ t: "join", room, name, resume: null, state, boardVersion: BOARD_PROTOCOL_VERSION, boardClear: true }));
       return { client, joined: await nextOf(client, "joined") };
     };
     const notesOf = (board: string) => {

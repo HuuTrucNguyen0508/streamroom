@@ -39,7 +39,7 @@ function setup(boards?: BoardKeeper, now = { t: 0 }) {
 }
 
 function join(rooms: Rooms, conn: string, room: RoomId = ROOM) {
-  const r = rooms.join(conn, room, conn.toUpperCase(), state, null);
+  const r = rooms.join(conn, room, conn.toUpperCase(), state, null, false, undefined, undefined, BOARD_PROTOCOL_VERSION, true);
   const joined = sent(r.effects, conn).find((m) => m.t === "joined");
   if (!r.ok || joined?.t !== "joined") throw new Error("join failed");
   return joined;
@@ -155,6 +155,29 @@ describe("kept boards in Rooms", () => {
     expect(notesOf(join(rooms, "e").board)).toBe("");
   });
 
+  it("gives a reconnecting older client a new board epoch after a clear", () => {
+    const { keeper } = memoryKeeper();
+    const { rooms } = setup(keeper);
+    join(rooms, "host");
+    const before = sent(rooms.join("old", ROOM, "Old", state, null).effects, "old").find((m) => m.t === "joined")!;
+    expect(rooms.clearBoard("host")).toContainEqual({ kind: "close", to: "old", reason: "board cleared" });
+    rooms.leave("old");
+    const after = sent(rooms.join("again", ROOM, "Old", state, before.resume, true).effects, "again").find((m) => m.t === "joined")!;
+    expect(after.boardEpoch).not.toBe(before.boardEpoch);
+    expect(after.you).toBe(before.you);
+    expect(notesOf(after.board)).toBe("");
+  });
+
+  it("leaves the live board intact if permanent storage refuses to clear it", () => {
+    const { keeper } = memoryKeeper();
+    keeper.clear = () => { throw new Error("storage unavailable"); };
+    const { rooms } = setup(keeper);
+    const host = join(rooms, "host");
+    writeNotes(rooms, "host", host.board, "Keep this");
+    expect(sent(rooms.clearBoard("host"), "host")[0]).toMatchObject({ t: "error", code: "board_clear_failed" });
+    expect(notesOf(join(rooms, "guest").board)).toBe("Keep this");
+  });
+
   it("takes a board-clear message from the wire", () => {
     expect(parseClientMessage(JSON.stringify({ t: "board-clear" }))).toEqual({ t: "board-clear" });
     const { keeper, stored } = memoryKeeper();
@@ -189,7 +212,7 @@ describe("kept boards in Rooms", () => {
     const { rooms } = setup(throwing);
     const a = join(rooms, "a");
     writeNotes(rooms, "a", a.board, "still works");
-    expect(sent(rooms.clearBoard("a"), "a")[0]).toMatchObject({ t: "board-snapshot" });
+    expect(sent(rooms.clearBoard("a"), "a")[0]).toMatchObject({ t: "error", code: "board_clear_failed" });
     expect(() => rooms.leave("a")).not.toThrow();
   });
 

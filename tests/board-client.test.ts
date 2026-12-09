@@ -10,7 +10,10 @@ const state: MemberState = { muted: false, hasMic: true, share: null };
 
 /** Friends with real Boards, talking to a real Rooms server. */
 function room(now = Date.now) {
-  const rooms = new Rooms({ now, maxMembers: 6 });
+  const rooms = new Rooms({
+    now, maxMembers: 6,
+    boards: { keeps: () => true, restore: () => null, keep: () => {}, clear: () => {} },
+  });
   const people = new Map<string, Person>();
   let conns = 0;
   const errors: ServerMessage[] = [];
@@ -44,7 +47,7 @@ function room(now = Date.now) {
 
   const join = (p: Person) => {
     p.conn = `c${++conns}`;
-    const r = rooms.join(p.conn, ROOM, p.name, state, p.resume, p.resume !== null, p.board.writerId);
+    const r = rooms.join(p.conn, ROOM, p.name, state, p.resume, p.resume !== null, p.board.writerId, undefined, BOARD_PROTOCOL_VERSION, true);
     const joined = r.effects.find((e) => e.kind === "send" && e.to === p.conn && e.msg.t === "joined");
     if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("join failed");
     p.resume = joined.msg.resume;
@@ -52,6 +55,7 @@ function room(now = Date.now) {
     p.board.joined(joined.msg.boardEpoch, {
       board: joined.msg.board, generation: joined.msg.boardGeneration, settled: joined.msg.boardSettled,
       splitStaging: joined.msg.boardSplitStaging === true,
+      ...(joined.msg.boardCleared !== undefined ? { cleared: joined.msg.boardCleared } : {}),
       ...(joined.msg.boardBallotRev !== undefined ? { ballotRev: joined.msg.boardBallotRev } : {}),
     });
   };
@@ -83,6 +87,7 @@ function room(now = Date.now) {
       deliver(rooms.leave(p.conn));
     },
     rejoin: join,
+    clear: (p: Person) => deliver(rooms.clearBoard(p.conn)),
     deliverUpdate: (p: Person, update: BoardUpdate) => deliver(rooms.board(p.conn, update)),
   };
 }
@@ -94,6 +99,31 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 describe("Board sync", () => {
+  it("drops pre-clear edits both live and on reconnect", () => {
+    const r = room();
+    const host = r.arrive("Ada");
+    const online = r.arrive("Bo");
+    const offline = r.arrive("Cat");
+    host.board.editNotes("Before clear");
+    settle();
+
+    r.drop(offline);
+    offline.board.addItem("Offline item");
+    online.board.addItem("Queued item");
+    r.clear(host);
+    settle();
+    r.rejoin(offline);
+    settle();
+
+    for (const person of [host, online, offline]) {
+      expect(person.board.content).toEqual({ notes: "", items: [], votes: [] });
+      expect(person.board.unsent).toBe(false);
+    }
+    offline.board.addItem("After clear");
+    settle();
+    expect(texts(host.board)).toEqual(["After clear"]);
+  });
+
   it("batches typing into one update every 100 ms", () => {
     const r = room();
     const ada = r.arrive("Ada");

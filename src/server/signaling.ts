@@ -35,7 +35,7 @@ export class SignalingSession {
     }
     switch (msg.t) {
       case "join": {
-        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume, msg.keep === true, msg.boardWriter, msg.voter, msg.boardVersion ?? 1);
+        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume, msg.keep === true, msg.boardWriter, msg.voter, msg.boardVersion ?? 1, msg.boardClear === true);
         if (result.ok) return result.effects;
         const message = result.error === "full"
           ? "Every seat in this room is taken."
@@ -56,7 +56,7 @@ export class SignalingSession {
 }
 
 export function closeCode(reason: string): number {
-  return reason === "rate limit" ? 1008 : reason === "message too large" ? 1009 : 4000;
+  return reason === "rate limit" ? 1008 : reason === "message too large" ? 1009 : reason === "board cleared" ? 1012 : 4000;
 }
 
 export interface EffectSocket {

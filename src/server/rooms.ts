@@ -88,6 +88,7 @@ interface Member {
   buckets: Buckets;
   boardWriter: string;
   boardVersion: number;
+  boardClear: boolean;
   /** The key this member's ballots are stored under, derived from the secret they joined with. */
   voter: string | null;
 }
@@ -179,6 +180,7 @@ interface Room {
     encoded: Uint8Array;
     compactedBytes: number;
     generation: number;
+    cleared: number;
     receipts: Map<string, BoardSettlement>;
     owners: Map<number, string>;
     staged: Map<string, StagedSplit>;
@@ -286,7 +288,7 @@ export class Rooms {
    * target's per-join session, so ones still on their way to the old presence are dropped.
    * `voterSecret` stays with the browser across tabs and reloads; ballots are keyed by a hash of it.
    */
-  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string, boardVersion = BOARD_PROTOCOL_VERSION): JoinOutcome {
+  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string, boardVersion = BOARD_PROTOCOL_VERSION, boardClear = false): JoinOutcome {
     const expired = this.pruneDeparted();
     const now = this.now();
     let connState = this.connBuckets.get(conn);
@@ -357,7 +359,7 @@ export class Rooms {
       room = {
         id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
-          encoded: kept?.encoded ?? Uint8Array.of(0, 0), compactedBytes: kept?.encoded.byteLength ?? 0, generation: 0,
+          encoded: kept?.encoded ?? Uint8Array.of(0, 0), compactedBytes: kept?.encoded.byteLength ?? 0, generation: 0, cleared: 0,
           // Nobody may write as the restored board's author, like after a compaction.
           receipts: new Map(), owners: kept ? new Map([[kept.client, ""]]) : new Map(), staged: new Map(),
           ballotSeq: 0, voterBallotRev: new Map(), ballotRevEvicted: false,
@@ -385,7 +387,7 @@ export class Rooms {
     const memberBuckets = buckets ?? fullBuckets(now);
     connState.member = memberBuckets;
     const member: Member = {
-      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter, boardVersion,
+      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter, boardVersion, boardClear,
       voter: voterSecret === undefined ? null : voterKey(roomId, voterSecret),
     };
     for (const other of room.members) {
@@ -406,9 +408,11 @@ export class Rooms {
     const rev = ballotRevOf(room.board, member.voter);
     effects.push({ kind: "send", to: conn, msg: {
       t: "joined", you: member.id, resume: member.resume, room: snapshot(room), chat: room.chat.map((c) => c.entry),
-      board: toBase64(room.board.encoded), boardEpoch: room.instance,
+      board: toBase64(room.board.encoded),
+      boardEpoch: !boardClear && room.board.cleared > 0 ? `${room.instance}/${room.board.cleared}` : room.instance,
       boardGeneration: room.board.generation, boardSettled: room.board.receipts.get(boardWriter) ?? null,
       boardSplitStaging: true,
+      ...(this.boards?.keeps(roomId) ? { boardCleared: room.board.cleared } : {}),
       ...(rev !== undefined ? { boardBallotRev: rev } : {}),
     } });
     return { ok: true, memberId: member.id, effects };
@@ -487,23 +491,34 @@ export class Rooms {
     if (room.hostId !== member.id) {
       return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "Only the host can clear the board." } }];
     }
+    if (!this.boards?.keeps(room.id)) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "bad_request", message: "Only kept boards can be cleared." } }];
+    }
+    try {
+      this.boards.clear(room.id);
+    } catch {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "board_clear_failed", message: "Couldn't clear the board. Try again." } }];
+    }
+
     const { board } = room;
     board.encoded = Uint8Array.of(0, 0);
     board.compactedBytes = 0;
-    board.owners = new Map();
+    board.owners.clear();
     board.staged.clear();
-    // A new generation, like a compaction: edits sent against the old board come back stale and rebase.
+    board.receipts.clear();
+    board.voterBallotRev.clear();
+    board.ballotSeq = 0;
+    board.ballotRevEvicted = false;
     const generation = ++board.generation;
-    if (this.boards?.keeps(room.id)) {
-      try { this.boards.clear(room.id); } catch { /* The kept copy expires on its own. */ }
-    }
+    board.cleared = generation;
     const update = toBase64(board.encoded);
     return room.members.map((m): Effect => {
-      const rev = ballotRevOf(board, m.voter);
-      return {
-        kind: "send", to: m.conn,
-        msg: { t: "board-snapshot", board: update, generation, settled: board.receipts.get(m.boardWriter) ?? null, ...(rev !== undefined ? { ballotRev: rev } : {}) },
-      };
+      // Older clients replay unsent edits across generations. Their next join resets the board epoch.
+      if (!m.boardClear) return { kind: "close", to: m.conn, reason: "board cleared" };
+      return { kind: "send", to: m.conn, msg: {
+        t: "board-snapshot", board: update, generation, cleared: generation, settled: null,
+        ...(m.voter !== null ? { ballotRev: 0 } : {}),
+      } };
     });
   }
 
@@ -584,6 +599,7 @@ export class Rooms {
       const rev = ballotRevOf(board, member.voter);
       return {
         board: toBase64(board.encoded), generation: board.generation, settled: receipts.get(writer) ?? null,
+        ...(board.cleared > 0 ? { cleared: board.cleared } : {}),
         ...(rev !== undefined ? { ballotRev: rev } : {}),
       };
     };
@@ -782,6 +798,7 @@ export class Rooms {
               kind: "send", to: m.conn,
               msg: {
                 t: "board-snapshot", board: update, generation, settled: receipts.get(m.boardWriter) ?? null,
+                ...(board.cleared > 0 ? { cleared: board.cleared } : {}),
                 ...(rev !== undefined ? { ballotRev: rev } : {}),
               },
             };
