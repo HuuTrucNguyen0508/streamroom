@@ -142,6 +142,8 @@ export class Room {
     keep: (_id, board) => {
       try { this.saveBoard(board); } catch (err) {
         console.error("couldn't save a kept board", err instanceof Error ? err.name : "");
+      } finally {
+        if (this.rooms.roomCount === 0) this.boardDirty = false;
       }
     },
     changed: () => {
@@ -183,13 +185,14 @@ export class Room {
   }
 
   private loadBoard(): Uint8Array | null {
+    this.boardDirty = false;
     const { storage } = this.ctx;
     const meta = storage.kv.get(BOARD_META);
     if (meta === undefined) return null;
     const now = Date.now();
     const chunks = keptBoardUsable(meta, now) && "chunks" in meta ? meta.chunks : undefined;
     if (typeof chunks !== "number" || !Number.isInteger(chunks) || chunks < 1 || chunks > MAX_BOARD_CHUNKS) {
-      this.deleteBoard();
+      if (this.deleteBoard()) this.scheduleBoardAlarm(null);
       return null;
     }
     const parts: Uint8Array[] = [];
@@ -197,7 +200,7 @@ export class Room {
     for (let i = 0; i < chunks; i++) {
       const part = storage.kv.get(boardChunk(i));
       if (!(part instanceof Uint8Array) || part.byteLength === 0 || part.byteLength > BOARD_CHUNK_BYTES) {
-        this.deleteBoard();
+        if (this.deleteBoard()) this.scheduleBoardAlarm(null);
         return null;
       }
       parts.push(part);
@@ -210,11 +213,15 @@ export class Room {
       at += part.byteLength;
     }
     storage.kv.put(BOARD_META, { ...keptBoardMeta(now), chunks } satisfies StoredBoardMeta);
-    this.ctx.waitUntil(storage.setAlarm(now + KEPT_BOARD_MS));
+    this.scheduleBoardAlarm(now + KEPT_BOARD_MS);
     return board;
   }
 
   private checkpointBoard(): void {
+    if (this.rooms.roomCount === 0) {
+      this.boardDirty = false;
+      return;
+    }
     const now = Date.now();
     if (!this.boardDirty || now < this.nextBoardCheckpoint) return;
     this.nextBoardCheckpoint = now + BOARD_CHECKPOINT_MS;
@@ -224,8 +231,7 @@ export class Room {
   private saveBoard(board: Uint8Array | null): void {
     const { storage } = this.ctx;
     if (!board) {
-      this.deleteBoard();
-      this.ctx.waitUntil(storage.deleteAlarm());
+      if (this.deleteBoard()) this.scheduleBoardAlarm(null);
       this.boardDirty = false;
       return;
     }
@@ -238,15 +244,25 @@ export class Room {
       for (let i = chunks; i < MAX_BOARD_CHUNKS; i++) storage.kv.delete(boardChunk(i));
       storage.kv.put(BOARD_META, meta);
     });
-    this.ctx.waitUntil(storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS));
+    this.scheduleBoardAlarm(meta.visitedAt + KEPT_BOARD_MS);
     this.boardDirty = false;
   }
 
-  private deleteBoard(): void {
+  private deleteBoard(): boolean {
     const { storage } = this.ctx;
+    const keys = [...storage.kv.list({ prefix: "board:" })].map(([key]) => key);
+    if (keys.length === 0) return false;
     storage.transactionSync(() => {
-      for (const [key] of storage.kv.list({ prefix: "board:" })) storage.kv.delete(key);
+      for (const key of keys) storage.kv.delete(key);
     });
+    return true;
+  }
+
+  private scheduleBoardAlarm(at: number | null): void {
+    const { storage } = this.ctx;
+    this.ctx.waitUntil((at === null ? storage.deleteAlarm() : storage.setAlarm(at)).catch((err) => {
+      console.error("couldn't update kept board alarm", err instanceof Error ? err.name : "");
+    }));
   }
 
   private readonly sockets = new Map<string, WebSocket>();

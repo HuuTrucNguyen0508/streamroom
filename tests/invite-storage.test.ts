@@ -7,23 +7,37 @@ import { newRoomId } from "../src/shared/protocol.ts";
 function fixture() {
   const records = new Map<string, unknown>();
   let alarm = 0;
+  let transactions = 0;
+  let alarmDeletes = 0;
+  const pending: Promise<unknown>[] = [];
   // Only storage methods used by these HTTP/alarm paths. No socket APIs are mocked.
-  const ctx = { storage: {
-    kv: {
-      get: (key: string) => records.get(key),
-      delete: (key: string) => records.delete(key),
-      list: ({ prefix }: { prefix: string }) => [...records].filter(([key]) => key.startsWith(prefix)),
+  const ctx = {
+    waitUntil(promise: Promise<unknown>) { pending.push(promise); },
+    storage: {
+      kv: {
+        get: (key: string) => records.get(key),
+        put: (key: string, value: unknown) => { records.set(key, value); },
+        delete: (key: string) => records.delete(key),
+        list: ({ prefix }: { prefix: string }) => [...records].filter(([key]) => key.startsWith(prefix)),
+      },
+      transactionSync: (run: () => void) => { transactions++; return run(); },
+      async get(key: string) { return records.get(key); },
+      async put(key: string, value: unknown) { records.set(key, value); },
+      async setAlarm(value: number) { alarm = value; },
+      async deleteAll() { records.clear(); },
+      async deleteAlarm() { alarmDeletes++; alarm = 0; },
+      async delete(key: string) { return records.delete(key); },
+      async list({ prefix }: { prefix: string }) { return new Map([...records].filter(([k]) => k.startsWith(prefix))); },
     },
-    transactionSync: (run: () => void) => run(),
-    async get(key: string) { return records.get(key); },
-    async put(key: string, value: unknown) { records.set(key, value); },
-    async setAlarm(value: number) { alarm = value; },
-    async deleteAll() { records.clear(); },
-    async deleteAlarm() { alarm = 0; },
-    async delete(key: string) { return records.delete(key); },
-    async list({ prefix }: { prefix: string }) { return new Map([...records].filter(([k]) => k.startsWith(prefix))); },
-  } } as unknown as ConstructorParameters<typeof Room>[0];
-  return { ctx, records, alarm: () => alarm };
+  } as unknown as ConstructorParameters<typeof Room>[0];
+  return {
+    ctx,
+    records,
+    alarm: () => alarm,
+    transactions: () => transactions,
+    alarmDeletes: () => alarmDeletes,
+    flush: async () => { await Promise.all(pending.splice(0)); },
+  };
 }
 afterEach(() => vi.useRealTimers());
 it("DO invite exists before any host joins and survives a new object instance halfway to expiry", async () => {
@@ -92,6 +106,46 @@ it("a kept Board expires from DO storage while its invite stays available", asyn
   await room.alarm();
   expect([...f.records.keys()].sort()).toEqual(["permanent", "seats"]);
   expect((await room.fetch(new Request(`http://localhost/api/rooms/${id}`))).ok).toBe(true);
+});
+
+it("skips empty board deletes and clears dangling alarms on corrupt loads", async () => {
+  vi.useFakeTimers(); vi.setSystemTime(1000);
+  const f = fixture(), id = newRoomId(), room = new Room(f.ctx);
+  await room.fetch(new Request(`http://localhost/create/${id}?permanent=1`, { method: "POST" }));
+  const boards = (room as unknown as { boards: { keep: (roomId: typeof id, board: Uint8Array | null) => void; restore: (roomId: typeof id) => Uint8Array | null } }).boards;
+
+  boards.keep(id, null);
+  await f.flush();
+  expect(f.transactions()).toBe(0);
+  expect(f.alarmDeletes()).toBe(0);
+
+  f.records.set("board:meta", { ...keptBoardMeta(1000), chunks: 2 });
+  f.records.set("board:0", Uint8Array.of(1));
+  await f.ctx.storage.setAlarm(1000 + KEPT_BOARD_MS);
+  expect(boards.restore(id)).toBeNull();
+  await f.flush();
+  expect(f.records.has("board:meta")).toBe(false);
+  expect(f.records.has("board:0")).toBe(false);
+  expect(f.alarm()).toBe(0);
+  expect(f.alarmDeletes()).toBe(1);
+
+  // A 2-chunk (>128 KiB) board round-trips cleanly and drops board:1 when it shrinks to 1 chunk.
+  const big = new Uint8Array(160 * 1024);
+  for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
+  boards.keep(id, big);
+  await f.flush();
+  expect(f.records.get("board:meta")).toMatchObject({ chunks: 2 });
+  expect(f.records.has("board:1")).toBe(true);
+  expect(boards.restore(id)).toEqual(big);
+  await f.flush();
+
+  const small = Uint8Array.of(7, 8, 9);
+  boards.keep(id, small);
+  await f.flush();
+  expect(f.records.get("board:meta")).toMatchObject({ chunks: 1 });
+  expect(f.records.has("board:1")).toBe(false);
+  expect(boards.restore(id)).toEqual(small);
+  await f.flush();
 });
 
 it("the permanent room list adds, lists, and removes rooms", async () => {
