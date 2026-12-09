@@ -14,6 +14,7 @@ import {
   parseFileMeta,
   parseSeats,
   roomIdFromInvite,
+  sharePreset,
 } from "../src/shared/protocol.ts";
 
 const state = { muted: false, hasMic: true, share: null };
@@ -69,6 +70,31 @@ describe("parseClientMessage", () => {
       JSON.stringify({ t: "lock", locked: "yes" }),
     ];
     for (const raw of bad) expect(parseClientMessage(raw), raw).toBeNull();
+  });
+
+  const legacyShare = { streamId: "s", preset: "text", hasAudio: false } as const;
+  const parseShare = (share: unknown) => parseClientMessage(JSON.stringify({ t: "state", state: { ...state, share } }));
+
+  it("preserves a legacy share and reads its fallback preset", () => {
+    expect(parseShare(legacyShare)).toEqual({ t: "state", state: { ...state, share: legacyShare } });
+    expect(sharePreset(legacyShare)).toBe("text");
+  });
+
+  it("preserves an exact quality and prefers it over the legacy preset", () => {
+    const share = { ...legacyShare, quality: "saver" } as const;
+    expect(parseShare(share)).toEqual({ t: "state", state: { ...state, share } });
+    expect(parseShare({ ...legacyShare, quality: "text" })).toEqual({ t: "state", state: { ...state, share: { ...legacyShare, quality: "text" } } });
+    expect(sharePreset(share)).toBe("saver");
+  });
+
+  it("drops unknown optional quality values and keeps the share", () => {
+    for (const quality of ["ultra", 1, null]) {
+      expect(parseShare({ ...legacyShare, quality })).toEqual({ t: "state", state: { ...state, share: legacyShare } });
+    }
+  });
+
+  it("rejects Saver in the legacy preset field", () => {
+    expect(parseShare({ ...legacyShare, preset: "saver", quality: "saver" })).toBeNull();
   });
 
   it("rejects oversized messages", () => {

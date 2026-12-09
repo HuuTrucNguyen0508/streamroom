@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
+import { PRESET_IDS, sharePreset, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import type { Draw } from "../rtc/draw.ts";
 import { glassCommand, type Glass, type GlassState } from "../rtc/glass.ts";
@@ -56,8 +56,8 @@ interface Share {
 }
 
 function sharesOf(view: CallView): Share[] {
-  const remote = view.members.flatMap((m) => (m.state.share ? [{ id: m.id, name: m.name, stream: m.screen, preset: m.state.share.preset, hasAudio: m.state.share.hasAudio, volume: m.shareVolume }] : []));
-  const own = view.localScreen && view.self.share ? [{ id: "self" as const, name: "You", stream: view.localScreen, preset: view.self.share.preset, hasAudio: false, volume: 0 }] : [];
+  const remote = view.members.flatMap((m) => (m.state.share ? [{ id: m.id, name: m.name, stream: m.screen, preset: sharePreset(m.state.share), hasAudio: m.state.share.hasAudio, volume: m.shareVolume }] : []));
+  const own = view.localScreen && view.self.share ? [{ id: "self" as const, name: "You", stream: view.localScreen, preset: sharePreset(view.self.share), hasAudio: false, volume: 0 }] : [];
   return [...remote, ...own];
 }
 
@@ -408,7 +408,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         {/* Keyed, so the same friend pinging again is read out again. */}
         <div role="status" data-testid="ping-announcer">{pingSaid && <span key={pingSaid.n}>{pingSaid.text}</span>}</div>
         <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!document.fullscreenElement) : null}</div>
-        <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, view.self.share.preset) : null}</div>
+        <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, sharePreset(view.self.share)) : null}</div>
         {/* Keyed by the raise, so the same problem raised again is new content and is read out again. */}
         <div role="alert" data-testid="problem-announcer">{announced.current.text && <span key={announced.current.raises}>{announced.current.text}</span>}</div>
       </div>
@@ -574,7 +574,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
                 </button>
                 {menu === "share-quality" && (
                   <PresetMenu
-                    current={view.self.share.preset}
+                    current={sharePreset(view.self.share)}
                     onPick={(id) => {
                       setMenu(null);
                       void run(call.setSharePreset(id), "Couldn't change the quality. Stop sharing and share again to pick another.");
@@ -1078,7 +1078,7 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
   // call on another device keeps it out.
   const callCaptured = sharingSystemAudio && view.callInDisplayAudio && !replayer && playingOn === speakers.defaultLabel;
   const strain = view.shareStrain;
-  const preset = view.self.share?.preset;
+  const preset = view.self.share && sharePreset(view.self.share);
   // The note goes away under the button just pressed, or by itself; hand focus to the quality menu's button.
   const keepFocus = () => document.querySelector<HTMLElement>('[data-testid="share-quality"]')?.focus();
   const strainRef = useRef<HTMLDivElement>(null);

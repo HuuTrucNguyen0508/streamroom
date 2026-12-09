@@ -86,15 +86,28 @@ export function newRoomId(): RoomId {
 }
 
 /** Lightest first, as the share menu lists them. */
-export const PRESET_IDS = ["saver", "text", "motion", "max"] as const;
+const LEGACY_PRESET_IDS = ["text", "motion", "max"] as const;
+export const PRESET_IDS = ["saver", ...LEGACY_PRESET_IDS] as const;
 export type PresetId = (typeof PRESET_IDS)[number];
+
+export interface ShareState {
+  streamId: string;
+  /** Fallback for older clients and servers. */
+  preset: (typeof LEGACY_PRESET_IDS)[number];
+  quality?: PresetId;
+  hasAudio: boolean;
+}
+
+export function sharePreset(share: ShareState): PresetId {
+  return share.quality ?? share.preset;
+}
 
 /** What a member tells the room about itself. Media flows peer-to-peer; this is just presence. */
 export interface MemberState {
   muted: boolean;
   hasMic: boolean;
   /** MediaStream id of the member's screen share (matches the remote stream id), or null. */
-  share: { streamId: string; preset: PresetId; hasAudio: boolean } | null;
+  share: ShareState | null;
   /** Hears nothing from the room (and is muted). Absent from older clients, which means false. */
   deafened?: boolean;
   /**
@@ -284,11 +297,13 @@ function parseState(v: unknown): MemberState | null {
   let parsedShare: MemberState["share"] = null;
   if (share !== null && share !== undefined) {
     if (!isObject(share)) return null;
-    const { streamId, preset, hasAudio } = share;
+    const { streamId, hasAudio } = share;
     if (typeof streamId !== "string" || streamId.length === 0 || streamId.length > 128) return null;
-    if (!PRESET_IDS.includes(preset as PresetId)) return null;
+    const preset = LEGACY_PRESET_IDS.find((id) => id === share.preset);
+    if (preset === undefined) return null;
     if (typeof hasAudio !== "boolean") return null;
-    parsedShare = { streamId, preset: preset as PresetId, hasAudio };
+    const quality = PRESET_IDS.find((id) => id === share.quality);
+    parsedShare = { streamId, preset, hasAudio, ...(quality === undefined ? {} : { quality }) };
   }
   if (deafened !== undefined && typeof deafened !== "boolean") return null;
   if (watching !== undefined && watching !== null && (typeof watching !== "string" || watching.length === 0 || watching.length > 128)) return null;

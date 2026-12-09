@@ -9,6 +9,7 @@ import {
   parseChatBody,
   parseFileMeta,
   randomId,
+  sharePreset,
   type ChatBody,
   type ChatEntry,
   type FileId,
@@ -18,6 +19,7 @@ import {
   type PresetId,
   type RoomId,
   type ServerMessage,
+  type ShareState,
   type SignalData,
 } from "../../shared/protocol.ts";
 import { AudioEngine, type Meter } from "./audio.ts";
@@ -770,7 +772,7 @@ export class Call {
       if (this.senders.get(link) !== senders) return; // dropped meanwhile
       if (this.mic && !senders.mic) senders.mic = this.sendMic(link, this.mic);
       if (this.screen && this.state.share && senders.screen.length === 0) {
-        senders.screen = this.sendScreen(link, this.screen, this.state.share.preset, this.watchesMyShare(remote));
+        senders.screen = this.sendScreen(link, this.screen, sharePreset(this.state.share), this.watchesMyShare(remote));
         senders.screenAudio = senders.screen.find((t) => t.sender.track?.kind === "audio") ?? null;
       }
     };
@@ -927,7 +929,7 @@ export class Call {
     const link = remote.link;
     const s = link && this.senders.get(link);
     if (!s || !this.state.share) return;
-    const options = screenVideoOptions(this.state.share.preset, this.watchesMyShare(remote));
+    const options = screenVideoOptions(sharePreset(this.state.share), this.watchesMyShare(remote));
     for (const t of s.screen) if (t !== s.screenAudio) link.setSendOptions(t, options);
   }
 
@@ -1187,7 +1189,7 @@ export class Call {
     try { await this.switchShareAudio(this.audioSource); }
     catch { this.audioSource = "browser"; this.notice = "Couldn't open the saved audio source. Choose another source."; }
     if (this.screen !== stream) return;
-    this.state = { ...this.state, share: { streamId: stream.id, preset: presetId, hasAudio: stream.getAudioTracks().length > 0 } };
+    this.state = { ...this.state, share: { streamId: stream.id, ...sharePresetFields(presetId), hasAudio: stream.getAudioTracks().length > 0 } };
     for (const [link, s] of this.senders) {
       const remote = this.remotes.get(link.remoteId);
       s.screen = this.sendScreen(link, stream, presetId, remote !== undefined && this.watchesMyShare(remote));
@@ -1320,7 +1322,7 @@ export class Call {
   }
 
   private async setSharePresetNow(presetId: PresetId, stream: MediaStream | null): Promise<void> {
-    if (!stream || stream !== this.screen || !this.state.share || this.state.share.preset === presetId) return;
+    if (!stream || stream !== this.screen || !this.state.share || sharePreset(this.state.share) === presetId) return;
     const preset = PRESETS[presetId];
     const video = stream.getVideoTracks()[0];
     if (video) {
@@ -1328,7 +1330,7 @@ export class Call {
       video.contentHint = preset.contentHint;
     }
     if (this.screen !== stream || !this.state.share) return;
-    this.state = { ...this.state, share: { ...this.state.share, preset: presetId } };
+    this.state = { ...this.state, share: { ...this.state.share, ...sharePresetFields(presetId) } };
     for (const remote of this.remotes.values()) this.updateScreenVideo(remote);
     // The new quality ramps up from scratch: judge it on its own.
     this.watchStrain();
@@ -1397,7 +1399,7 @@ export class Call {
       names: strained.viewers.map((t) => names.get(t) ?? "A friend"),
       everyone: strained.viewers.length === reasons.size,
       reason: strained.reason,
-      lower: [...LOWER_PRESET[share.preset]],
+      lower: [...LOWER_PRESET[sharePreset(share)]],
     };
     if (JSON.stringify(next) === JSON.stringify(this.shareStrain)) return;
     this.shareStrain = next;
@@ -1719,6 +1721,10 @@ function hasTurn(servers: RTCIceServer[]): boolean {
 
 function savedRoomSounds(): boolean {
   try { return localStorage.getItem("streamroom:room-sounds") !== "off"; } catch { return true; }
+}
+
+function sharePresetFields(quality: PresetId): Pick<ShareState, "preset"> & { quality: PresetId } {
+  return { preset: quality === "saver" ? "text" : quality, quality };
 }
 
 /** How our screen's picture goes to one friend: paused when they aren't watching it. */

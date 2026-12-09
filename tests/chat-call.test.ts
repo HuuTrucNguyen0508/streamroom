@@ -512,15 +512,17 @@ it("changes the share's quality without stopping it", async () => {
   const call = setup();
   const video = { kind: "video", contentHint: "", stop() {}, addEventListener() {}, getSettings: () => ({}), applyConstraints: vi.fn(async () => undefined) };
   const stream = { id: "screen1", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video], addTrack() {}, removeTrack() {} } as unknown as MediaStream;
-  const sharing = call.startShare("text");
+  const sharing = call.startShare("saver");
   await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
   capture.resolve!(stream);
   await sharing;
-  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "text" });
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "text", quality: "saver" });
+  await call.setSharePreset("text");
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "text", quality: "text" });
   await call.setSharePreset("motion");
   expect(video.applyConstraints).toHaveBeenCalledWith({ width: { max: 2560 }, height: { max: 1440 }, frameRate: { ideal: 60, max: 60 } });
   expect(video.contentHint).toBe("motion");
-  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "motion" });
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "motion", quality: "motion" });
   expect(call.view.localScreen).toBe(stream);
 });
 it("applies quality picks in order, so a quick change back sticks", async () => {
