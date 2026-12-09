@@ -713,6 +713,35 @@ describe("Glass", () => {
     expect(glass.state).toEqual({ k: "drawing", output: "DP-1", pen: false });
   });
 
+  it("retries placement with new capture dimensions after no-match", () => {
+    const { glass, last } = setup();
+    const settings = { displaySurface: "monitor", width: 1920, height: 1080 };
+    const scr = screen(STREAM, settings);
+    glass.update(scr, me);
+    const socket = last();
+    socket.accept();
+    socket.receive({ t: "status", gen: 1, output: "DP-1" });
+    const placements = () => socket.sent.filter((m) => m.t === "share");
+    const noMatch = { t: "status", output: null, why: "no-match", outputs: ["DP-1 1920×1098"] };
+
+    settings.height = 1096;
+    socket.receive({ ...noMatch, gen: 1 });
+    expect(placements()).toMatchObject([{ w: 1920, h: 1080 }, { w: 1920, h: 1096 }]);
+    expect(glass.state).toEqual({ k: "connecting" });
+
+    socket.receive({ ...noMatch, gen: 2 });
+    glass.update(scr, me);
+    expect(placements()).toHaveLength(2);
+    expect(glass.state).toMatchObject({ k: "unplaced", why: "no-match", share: "1920×1096" });
+
+    settings.height = 1097;
+    glass.update(scr, me);
+    expect(placements()).toHaveLength(3);
+    expect(placements().at(-1)).toMatchObject({ w: 1920, h: 1097 });
+    socket.receive({ t: "status", gen: 3, output: "DP-1" });
+    expect(glass.state).toEqual({ k: "drawing", output: "DP-1", pen: false });
+  });
+
   it("retries a 0x0 monitor share until real dimensions arrive without another update, and cleans up on stop", () => {
     const { glass, sockets, timers, last } = setup();
     let w = 0;

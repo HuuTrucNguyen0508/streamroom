@@ -180,13 +180,16 @@ export class Glass {
     const w = Math.round(settings.width ?? 0);
     const h = Math.round(settings.height ?? 0);
     // Whether the size is known yet, so an initial 0x0 monitor report before the first frame isn't
-    // cached as not-monitor. The size itself changes with the share's quality; only a new shape
-    // (one the app would place on another monitor) starts the app over.
+    // cached as not-monitor. A quality change keeps placement unless the shape changes or the
+    // app can't place the previous size.
     const sized = w > 0 && h > 0;
     const key = screen && selfId ? `${screen.id}|${selfId}|${surface}|${sized ? "sized" : "unsized"}` : "";
+    const share = this.share;
+    const resized = share !== null && sized && (w !== share.w || h !== share.h);
+    const noMatch = this.current.k === "unplaced" && this.current.why === "no-match";
     const ratio = (a: { w: number; h: number }) => a.w / a.h;
-    const reshaped = key === this.key && this.share !== null && sized && Math.abs(ratio({ w, h }) - ratio(this.share)) / ratio(this.share) > ASPECT_TOLERANCE;
-    if (key === this.key && !reshaped) {
+    const needsPlacement = resized && (noMatch || Math.abs(ratio({ w, h }) - ratio(share)) / ratio(share) > ASPECT_TOLERANCE);
+    if (key === this.key && !needsPlacement) {
       this.watchSize(track, surface, w, h);
       return;
     }
@@ -444,12 +447,14 @@ export class Glass {
           this.set({ k: "connecting" });
         } else {
           this.pen = false;
+          const why = msg.why === "ambiguous" ? "ambiguous" : "no-match";
           this.set({
             k: "unplaced",
-            why: msg.why === "ambiguous" ? "ambiguous" : "no-match",
+            why,
             share: `${this.share.w}×${this.share.h}`,
             outputs: Array.isArray(msg.outputs) ? msg.outputs.filter((o): o is string => typeof o === "string") : [],
           });
+          if (why === "no-match" && this.lastScreen && this.lastSelfId) this.update(this.lastScreen, this.lastSelfId);
         }
       } else if (msg.t === "pen" && typeof msg.on === "boolean") {
         if (!synced) return;
