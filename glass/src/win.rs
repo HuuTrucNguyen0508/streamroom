@@ -1051,6 +1051,19 @@ mod tests {
         let port = first.local_addr().unwrap().port();
         assert!(listen(port).is_err());
         assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
-        assert!(TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err());
+        // Windows lets a wildcard bind share the port, but the tab's loopback connection still comes
+        // to Glass, the more specific listener.
+        let wildcard = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).ok();
+        let _tab = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        first.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while first.accept().is_err() {
+            assert!(Instant::now() < deadline, "the loopback connection didn't reach Glass");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Some(wildcard) = wildcard {
+            wildcard.set_nonblocking(true).unwrap();
+            assert!(wildcard.accept().is_err());
+        }
     }
 }
