@@ -88,7 +88,18 @@ test("ink on a shared screen stays until its author takes it back, and the share
     await away(ben);
     await expect.poll(() => painted(ada), { message: "Ada sees Ben's stroke" }).toBeGreaterThan(2000);
     await expect.poll(() => painted(ben), { message: "Ben sees his own stroke" }).toBeGreaterThan(2000);
-    const oneStroke = await painted(ada);
+    // Ben's pointer leaves Ada's picture a moment after he moves off it: count the ink once it has.
+    let oneStroke = 0;
+    await expect
+      .poll(
+        async () => {
+          const was = oneStroke;
+          oneStroke = await painted(ada);
+          return oneStroke === was;
+        },
+        { message: "Ada's picture settles to the ink alone", intervals: [250] },
+      )
+      .toBe(true);
 
     // Well past when strokes used to fade, it's all still there.
     await ada.waitForTimeout(4500);
