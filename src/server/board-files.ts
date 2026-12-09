@@ -43,10 +43,10 @@ export class BoardFiles implements BoardKeeper {
     let names: string[];
     try { names = readdirSync(this.dir); } catch { return; }
     for (const name of names) {
-      const id = /^(.+)\.json$/.exec(name)?.[1];
-      if (name.endsWith(".tmp")) rmSync(join(this.dir, name), { force: true });
+      const id = /^(.+)\.json(?:\.tmp)?$/.exec(name)?.[1];
       if (!isRoomId(id) || inUse(id)) continue;
-      if (!this.isKept(id)) this.clear(id);
+      if (name.endsWith(".tmp")) rmSync(join(this.dir, name), { force: true });
+      else if (!this.isKept(id)) this.clear(id);
       else this.read(id);
     }
   }

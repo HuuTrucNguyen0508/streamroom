@@ -317,6 +317,16 @@ describe("kept board files (Bun)", () => {
     expect(existsSync(pathJoin(dir, `${TEMP}.json`))).toBe(false);
   });
 
+  it("only sweeps temporary files belonging to a board", () => {
+    const dir = scratch();
+    const files = new BoardFiles(dir, () => true);
+    files.keep(ROOM, boardWith("busy"));
+    writeFileSync(pathJoin(dir, "unrelated.tmp"), "keep");
+    writeFileSync(pathJoin(dir, `${ROOM}.json.tmp`), "interrupted write");
+    files.sweep(() => false);
+    expect(readdirSync(dir).sort()).toEqual([`${ROOM}.json`, "unrelated.tmp"]);
+  });
+
   it("drops a corrupt file or one from another board version", () => {
     const dir = scratch();
     const files = new BoardFiles(dir, () => true, () => 0);
