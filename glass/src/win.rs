@@ -14,15 +14,16 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, Pixmap};
 use windows_sys::Win32::Foundation::{
-    FALSE, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SetLastError, TRUE, WPARAM,
+    FALSE, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SetLastError, TRUE,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
@@ -35,6 +36,7 @@ use windows_sys::Win32::System::Console::{
     SetConsoleCtrlHandler, SetConsoleMode,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
@@ -46,18 +48,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
-    GetMessageW, GetQueueStatus, GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, QS_INPUT,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, USER_TIMER_MINIMUM, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER,
+    GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IsWindowVisible, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_QUIT, WM_SETCURSOR, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::app::{App, Pen, Pointer, Target};
-use crate::board::Mark;
+use crate::inbox::Inbox;
 use crate::monitor::Output;
 use crate::overlay::{self, Capture, Cursor};
 use crate::protocol::Inbound;
@@ -66,8 +68,6 @@ use crate::server::{self, Event, Outbox};
 use crate::toolbar::Toolbar;
 
 const CLASS: &str = "StreamroomGlass";
-/// Server events are waiting.
-const WM_SERVER: u32 = WM_APP + 1;
 /// In Win32_UI_Controls, which Glass otherwise doesn't need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The left button is down, in a mouse message's wParam.
@@ -77,18 +77,27 @@ const HOTKEY_ESC: i32 = 1;
 const HOTKEY_TOGGLE: i32 = 2;
 /// The next frame, or something the app has due.
 const TIMER: usize = 1;
-/// Server events left from a turn that stopped early, picked up once input has gone first.
-const TIMER_SERVER: usize = 2;
-/// Server events waiting for the window thread, at most. A flood fills it and then holds up the tab's
-/// socket, so the tab's own send-buffer limits apply, instead of growing Glass's memory.
+/// Server events waiting for the window thread, at most (see `Inbox`).
 const INBOX: usize = 256;
-/// Server events handled in one turn of the message loop.
+/// Server events handled in one turn of the message loop, which takes one message between turns.
 const BATCH: usize = 64;
+/// The longest the loop sleeps without looking at the inbox, should a wake-up have gone missing.
+const WAKE_MS: u32 = 1_000;
+/// After Windows wouldn't let go of a hotkey: how soon to try again, and how long to keep trying
+/// before Glass quits, which lets go of everything.
+const RELEASE_RETRY_MS: f64 = 250.0;
+const RELEASE_GIVE_UP_MS: f64 = 2_000.0;
 
-/// The hidden window that owns the loop, for the console's Ctrl+C handler and the server's threads.
+/// The hidden window that owns the loop, for the console's Ctrl+C handler.
 static HIDDEN: AtomicUsize = AtomicUsize::new(0);
-/// A wake-up for the server events is on its way: a WM_SERVER, or TIMER_SERVER.
-static POSTED: AtomicBool = AtomicBool::new(false);
+/// Server events are waiting, as far as the window thread has seen. Set by the server's threads, and
+/// cleared only by the window thread once it finds the inbox empty: a wake-up that goes missing
+/// can't strand an event.
+static PENDING: AtomicBool = AtomicBool::new(false);
+/// The event that wakes the loop for PENDING.
+static WAKE: AtomicUsize = AtomicUsize::new(0);
+/// Counts the mouse captures Glass has set, so a capture's loss is told from an older one's.
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
 /// The `lose-release` fault has dropped its release.
 static LOST_RELEASE: AtomicBool = AtomicBool::new(false);
 
@@ -118,7 +127,8 @@ enum Mouse {
     Down(i32, i32),
     Up(i32, i32),
     Leave,
-    CaptureLost,
+    /// With the capture that was current when Windows said so.
+    CaptureLost(u64),
 }
 
 /// Glass's console lines go out from a thread of their own: a console slow to take them, or a full
@@ -241,29 +251,24 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         (instance, hidden, hook, hook_failed)
     };
 
-    let (tx, events) = mpsc::sync_channel(INBOX);
+    // SAFETY: a manual-reset event, never closed: the server's threads may set it until the process ends.
+    let wake = unsafe { CreateEventW(null(), TRUE, FALSE, null()) };
+    if wake.is_null() {
+        return Err(format!("Can't make the overlay's wake-up event: {}", io::Error::last_os_error()));
+    }
+    WAKE.store(wake as usize, Ordering::SeqCst);
+    let inbox = Arc::new(Inbox::new(INBOX));
+    let sender = inbox.clone();
     let outbox = server::start(server::Config { origins }, listener, move |e| {
-        // A friend's pointer move is overtaken by the next one, so it's what a flood lets go of.
-        // Anything else waits for room, and the tab's socket with it.
-        let movement = matches!(&e, Event::Message(_, Inbound::Mark { mark: Mark::Move { .. }, .. }));
-        match tx.try_send(e) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) if movement => return,
-            Err(TrySendError::Full(e)) => {
-                wake_window();
-                if tx.send(e).is_err() {
-                    return;
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => return,
+        if sender.push(e) {
+            wake_window();
         }
-        wake_window();
     });
     let mut glass = Glass {
         app: App::new(wanted.map(|w| overlay::monitor_name(&w))),
         renderer: Renderer::new(render::system_font()),
         outbox,
-        events,
+        inbox: inbox.clone(),
         instance,
         hidden,
         monitors: Vec::new(),
@@ -271,7 +276,6 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         overlay: None,
         hotkeys: Hotkeys::default(),
         timer: None,
-        server_timer: false,
         dirty: false,
         last_paint: None,
         started: Instant::now(),
@@ -281,6 +285,7 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         retry: None,
         failures: 0,
         pen: hook_failed.is_none(),
+        exit: None,
     };
     match hook_failed {
         // The mouse and keyboard Windows gives every program.
@@ -294,17 +299,31 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
     GLASS.with(|g| *g.borrow_mut() = Some(glass));
     deliver(Note::Displays);
 
-    // SAFETY: the standard message loop; `msg` outlives each call.
+    // One message, then a batch of server events if any are waiting, in turn: neither a flood from the
+    // tab nor a stream of input holds up the other. Only with nothing to do does the loop sleep.
+    // SAFETY: a message loop; `msg` and `wake` outlive each call.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        loop {
+            let woken = !PENDING.load(Ordering::SeqCst)
+                && MsgWaitForMultipleObjectsEx(1, &wake, WAKE_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0;
+            if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if woken || PENDING.load(Ordering::SeqCst) {
+                deliver(Note::Server);
+            }
         }
     }
-    // Takes the windows down and lets go of the hotkeys.
+    // Takes the windows down and lets go of the hotkeys; senders waiting for room give up.
     let glass = GLASS.with(|g| g.borrow_mut().take());
+    let exit = glass.as_ref().and_then(|g| g.exit.clone());
     drop(glass);
+    inbox.close();
     // SAFETY: handles this function made. Ctrl+C now ends the process the default way.
     unsafe {
         SetConsoleCtrlHandler(Some(on_console_close), FALSE);
@@ -315,18 +334,17 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         DestroyWindow(hidden);
     }
     flush_log();
-    Ok(())
+    exit.map_or(Ok(()), Err)
 }
 
-/// Tells the window thread server events are waiting, unless a wake-up is already on its way.
+/// Tells the window thread server events are waiting. PENDING stays set until the window thread has
+/// seen the inbox empty, and the loop looks at it at least every WAKE_MS, so even a lost wake-up
+/// only delays the events.
 fn wake_window() {
-    if !POSTED.swap(true, Ordering::SeqCst) {
-        let hidden = HIDDEN.load(Ordering::SeqCst) as HWND;
-        // SAFETY: posting to a window handle is safe even if the window is gone.
-        if hidden.is_null() || fault("post") || unsafe { PostMessageW(hidden, WM_SERVER, 0, 0) } == 0 {
-            // Nothing is on its way, so the next event tries again.
-            POSTED.store(false, Ordering::SeqCst);
-        }
+    PENDING.store(true, Ordering::SeqCst);
+    if !fault("wake") {
+        // SAFETY: the event `run` made, which is never closed.
+        unsafe { SetEvent(WAKE.load(Ordering::SeqCst) as HANDLE) };
     }
 }
 
@@ -355,10 +373,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             None => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         },
-        WM_SERVER => Note::Server,
         WM_HOTKEY => Note::Hotkey(wp as i32),
         WM_TIMER if wp == TIMER => Note::Timer,
-        WM_TIMER if wp == TIMER_SERVER => Note::Server,
         WM_DISPLAYCHANGE | WM_DPICHANGED => Note::Displays,
         WM_CLOSE => Note::Quit,
         WM_MOUSEMOVE => Note::Mouse(hwnd, Mouse::Move(at().0, at().1, wp & MK_LBUTTON != 0)),
@@ -367,7 +383,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_LBUTTONUP if fault("lose-release") && !LOST_RELEASE.swap(true, Ordering::SeqCst) => return 0,
         WM_LBUTTONUP => Note::Mouse(hwnd, Mouse::Up(at().0, at().1)),
         WM_MOUSELEAVE => Note::Mouse(hwnd, Mouse::Leave),
-        WM_CAPTURECHANGED => Note::Mouse(hwnd, Mouse::CaptureLost),
+        WM_CAPTURECHANGED => Note::Mouse(hwnd, Mouse::CaptureLost(CAPTURES.load(Ordering::SeqCst))),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     };
     deliver(note);
@@ -412,10 +428,22 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// Input is waiting in this thread's queue.
-fn input_waiting() -> bool {
-    // SAFETY: a plain call; the high word is what the queue holds now.
-    unsafe { GetQueueStatus(QS_INPUT) >> 16 != 0 }
+/// Asks Windows for a WM_MOUSELEAVE when the pointer leaves `hwnd`; `tracking` is the window that
+/// has asked.
+fn track(tracking: &mut Option<HWND>, hwnd: HWND) {
+    if *tracking == Some(hwnd) {
+        return;
+    }
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `track` is a local the call reads.
+    if unsafe { TrackMouseEvent(&mut track) } != 0 {
+        *tracking = Some(hwnd);
+    }
 }
 
 /// A monitor, in device pixels on the virtual desktop.
@@ -698,8 +726,8 @@ impl Overlay {
 struct Hotkeys {
     esc: bool,
     toggle: Toggle,
-    /// Letting go of one failed; said so once.
-    stuck: bool,
+    /// Windows wouldn't let go of one the overlay no longer wants: since when.
+    stuck: Option<f64>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -715,7 +743,7 @@ struct Glass {
     app: App,
     renderer: Renderer,
     outbox: Outbox,
-    events: Receiver<Event>,
+    inbox: Arc<Inbox>,
     instance: HINSTANCE,
     hidden: HWND,
     monitors: Vec<Monitor>,
@@ -725,8 +753,6 @@ struct Glass {
     hotkeys: Hotkeys,
     /// When the timer fires, if it's set.
     timer: Option<f64>,
-    /// TIMER_SERVER is set.
-    server_timer: bool,
     dirty: bool,
     last_paint: Option<f64>,
     started: Instant,
@@ -742,6 +768,8 @@ struct Glass {
     failures: u32,
     /// The pen can be offered: Glass hears when another program comes to the front.
     pen: bool,
+    /// Why Glass gave up, once it has.
+    exit: Option<String>,
 }
 
 impl Glass {
@@ -750,6 +778,10 @@ impl Glass {
     }
 
     fn note(&mut self, note: Note) {
+        // Given up: nothing more goes up before the loop ends.
+        if self.exit.is_some() {
+            return;
+        }
         let now = self.now();
         match note {
             Note::Server => self.drain(),
@@ -803,57 +835,31 @@ impl Glass {
         }
     }
 
-    /// Handles up to BATCH server events. The rest, or all of them while input is waiting, wait for a
-    /// timer, which Windows delivers only once input has gone first: a flood from the tab can't hold
-    /// up Esc, a click on Done, or the foreground change.
+    /// Handles up to BATCH server events. With more left, PENDING stays set and the loop comes back
+    /// after its next message: a flood from the tab can't hold up Esc, a click on Done, or the
+    /// foreground change.
     fn drain(&mut self) {
-        if self.server_timer {
-            // SAFETY: the timer `later` set on the hidden window.
-            unsafe { KillTimer(self.hidden, TIMER_SERVER) };
-            self.server_timer = false;
-        }
         let (mut handled, mut placement) = (0, false);
-        let more = loop {
-            if handled == BATCH || (handled > 0 && input_waiting()) {
-                break true;
-            }
-            let event = match self.events.try_recv() {
-                Ok(event) => event,
-                Err(_) => {
-                    POSTED.store(false, Ordering::SeqCst);
-                    // One sent just before the store found a wake-up on its way, and posted none.
-                    match self.events.try_recv() {
-                        Ok(event) => {
-                            POSTED.store(true, Ordering::SeqCst);
-                            event
-                        }
-                        Err(_) => break false,
-                    }
+        while handled < BATCH {
+            let event = match self.inbox.pop() {
+                Some(event) => event,
+                None => {
+                    PENDING.store(false, Ordering::SeqCst);
+                    // SAFETY: the event `run` made.
+                    unsafe { ResetEvent(WAKE.load(Ordering::SeqCst) as HANDLE) };
+                    // One queued just before the store set PENDING again, which the store undid.
+                    let Some(event) = self.inbox.pop() else { break };
+                    PENDING.store(true, Ordering::SeqCst);
+                    event
                 }
             };
             placement |= self.receive(event);
             handled += 1;
-        };
-        if more {
-            self.later();
         }
         if placement {
             self.sync();
         } else if handled > 0 {
             self.update();
-        }
-    }
-
-    /// Picks up the server events after the input that's waiting. POSTED stays set: this is the
-    /// wake-up on its way.
-    fn later(&mut self) {
-        // SAFETY: a timer on, or a message to, the hidden window, which outlives them.
-        unsafe {
-            if SetTimer(self.hidden, TIMER_SERVER, USER_TIMER_MINIMUM, None) != 0 {
-                self.server_timer = true;
-            } else if PostMessageW(self.hidden, WM_SERVER, 0, 0) == 0 {
-                POSTED.store(false, Ordering::SeqCst);
-            }
         }
     }
 
@@ -907,6 +913,9 @@ impl Glass {
             }
         }
         self.regeometry();
+        // A pen the change put off: the windows narrow and Esc goes before the tab hears it.
+        self.narrow();
+        self.arm_hotkeys(self.now());
         self.publish();
         self.update();
     }
@@ -978,15 +987,15 @@ impl Glass {
         })
     }
 
-    /// Takes the overlay down and gives the desktop its input back: the windows, and the mouse
-    /// capture with them, then Esc and Win+Alt+P. What the tab hears comes after, from `publish`.
+    /// Takes the overlay down and gives the desktop its input back: the windows first, then the mouse
+    /// capture, then Esc and Win+Alt+P. What the tab hears comes after, from `publish`.
     fn drop_overlay(&mut self) {
         let now = self.now();
+        self.overlay = None;
         if self.pressed.take().is_some() {
             // SAFETY: releases this thread's capture; WM_CAPTURECHANGED waits in NOTES.
             unsafe { ReleaseCapture() };
         }
-        self.overlay = None;
         self.renderer.clear_ink_cache();
         self.tracking = None;
         self.pointer = Mouse::Leave;
@@ -1007,21 +1016,17 @@ impl Glass {
         log!("The overlay is taken down: {why}. Trying again in {} s.", wait / 1000.0);
     }
 
+    /// Going off, the windows narrow first, then the mouse capture and Esc go, and only then is the tab
+    /// told. Going on, Esc is registered before the windows widen, which waits for the frame.
     fn update(&mut self) {
         let now = self.now();
         self.dirty |= self.app.tick(now);
+        self.narrow();
         self.arm_hotkeys(now);
+        // Without Esc the pen went off again.
+        self.narrow();
         let bar = self.toolbar();
         let wanted = self.wanted(bar.as_ref());
-        if let Some(o) = self.overlay.as_mut() {
-            let narrowed = o.applied.before_frame(wanted);
-            if narrowed != o.applied
-                && let Err(e) = o.apply(narrowed)
-            {
-                self.failed(&e);
-            }
-        }
-        self.release_lost_capture();
         let repaint = |g: &Self| {
             g.overlay.as_ref().is_some_and(|o| g.dirty || g.app.board.animating() || o.applied != wanted || !o.shown)
         };
@@ -1036,7 +1041,8 @@ impl Glass {
                 Err(e) => self.failed(&e),
             }
         }
-        let due = [overlay::wake(self.app.next_wake(), repaint(self), self.last_paint), self.retry]
+        let release = self.hotkeys.stuck.map(|_| now + RELEASE_RETRY_MS);
+        let due = [overlay::wake(self.app.next_wake(), repaint(self), self.last_paint), self.retry, release]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -1045,7 +1051,25 @@ impl Glass {
         self.update_cursor();
     }
 
-    /// Esc while the pen is on or about to be; Win+Alt+P while a share is placed.
+    /// Makes the windows take no more than the app wants now, and ends a press on one that no longer
+    /// takes clicks.
+    fn narrow(&mut self) {
+        let bar = self.toolbar();
+        let wanted = self.wanted(bar.as_ref());
+        if let Some(o) = self.overlay.as_mut() {
+            let narrowed = o.applied.before_frame(wanted);
+            if narrowed != o.applied
+                && let Err(e) = o.apply(narrowed)
+            {
+                self.failed(&e);
+            }
+        }
+        self.release_lost_capture();
+    }
+
+    /// Esc while the pen is on or about to be; Win+Alt+P while a share is placed. A hotkey Windows
+    /// won't let go of is tried again every RELEASE_RETRY_MS; after RELEASE_GIVE_UP_MS Glass quits,
+    /// which lets go of everything, rather than keep Esc from every other program.
     fn arm_hotkeys(&mut self, now: f64) {
         let esc = overlay::wants_escape(self.app.input());
         if esc != self.hotkeys.esc {
@@ -1088,23 +1112,55 @@ impl Glass {
             (false, Toggle::Taken) => self.hotkeys.toggle = Toggle::Off,
             _ => {}
         }
+        let stuck = (self.hotkeys.esc && !esc) || (self.hotkeys.toggle == Toggle::On && !toggle);
+        match (stuck, self.hotkeys.stuck) {
+            (false, _) => self.hotkeys.stuck = None,
+            (true, None) => self.hotkeys.stuck = Some(now),
+            (true, Some(since)) if now - since >= RELEASE_GIVE_UP_MS => {
+                let key = if self.hotkeys.esc { "Esc" } else { "Win+Alt+P" };
+                self.give_up(format!("Windows won't let go of {key}, so Glass quits, which gives it back."));
+            }
+            (true, Some(_)) => {}
+        }
     }
 
-    /// Lets go of a hotkey. A failure keeps it counted as held, so the next update tries again.
+    /// Lets go of a hotkey. A failure keeps it counted as held, for `arm_hotkeys` to try again.
     fn unregister(&mut self, id: i32, name: &str) -> bool {
+        let why = if fault("unregister") {
+            io::Error::other("fault injected")
         // SAFETY: a hotkey on the hidden window, which outlives it.
-        if unsafe { UnregisterHotKey(self.hidden, id) } != 0 {
+        } else if unsafe { UnregisterHotKey(self.hidden, id) } != 0 {
             return true;
-        }
-        let why = io::Error::last_os_error();
+        } else {
+            io::Error::last_os_error()
+        };
         if why.raw_os_error() == Some(ERROR_HOTKEY_NOT_REGISTERED) {
             return true;
         }
-        if !self.hotkeys.stuck {
-            self.hotkeys.stuck = true;
-            log!("Can't let go of {name}: {why}");
+        if self.hotkeys.stuck.is_none() {
+            log!("Can't let go of {name}: {why}. Trying again.");
         }
         false
+    }
+
+    /// Ends the run: the windows and the mouse capture go now, the tab hears the pen is off, and the
+    /// loop ends, after which the hidden window, and every hotkey with it, goes too.
+    fn give_up(&mut self, why: String) {
+        if self.exit.is_some() {
+            return;
+        }
+        log!("{why}");
+        self.exit = Some(why);
+        self.overlay = None;
+        if self.pressed.take().is_some() {
+            // SAFETY: releases this thread's capture.
+            unsafe { ReleaseCapture() };
+        }
+        CURSOR.set(None);
+        self.app.set_overlay(false, self.now());
+        self.send_outgoing();
+        // SAFETY: ends this thread's message loop.
+        unsafe { PostQuitMessage(1) };
     }
 
     fn send_outgoing(&mut self) {
@@ -1188,8 +1244,14 @@ impl Glass {
         }
         let first = !o.shown;
         if first {
-            // SAFETY: a window this overlay owns.
-            unsafe { ShowWindow(o.ink.hwnd, SW_SHOWNOACTIVATE) };
+            // SAFETY: a window this overlay owns. ShowWindow returns what was, so ask what is.
+            let shown = unsafe {
+                ShowWindow(o.ink.hwnd, SW_SHOWNOACTIVATE);
+                IsWindowVisible(o.ink.hwnd) != 0
+            };
+            if !shown || fault("show") {
+                return Err("can't show the overlay".into());
+            }
             o.shown = true;
         }
         let capture_started = wanted == Capture::All && o.applied != Capture::All;
@@ -1237,7 +1299,10 @@ impl Glass {
         let lost = match mouse {
             Mouse::Move(_, _, held) => self.pressed == Some(hwnd) && !held,
             Mouse::Down(..) => self.pressed.is_some(),
-            Mouse::Leave | Mouse::CaptureLost => self.pressed == Some(hwnd),
+            Mouse::Leave => self.pressed == Some(hwnd),
+            // Only the loss of the capture this press set: ending a press releases its capture, and
+            // the next press can set a new one before Windows' word of the release comes through.
+            Mouse::CaptureLost(capture) => self.pressed == Some(hwnd) && capture == CAPTURES.load(Ordering::SeqCst),
             Mouse::Up(..) => false,
         };
         if lost {
@@ -1258,17 +1323,8 @@ impl Glass {
         let pressed = self.pressed == Some(hwnd);
         let events: Vec<Pointer> = match mouse {
             Mouse::Move(x, y, _) => {
-                if applied && self.tracking != Some(hwnd) {
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    // SAFETY: `track` is a local the call reads.
-                    if unsafe { TrackMouseEvent(&mut track) } != 0 {
-                        self.tracking = Some(hwnd);
-                    }
+                if applied {
+                    track(&mut self.tracking, hwnd);
                 }
                 match at(x, y) {
                     Some((x, y)) if takes => vec![Pointer::Motion { x, y }],
@@ -1277,6 +1333,9 @@ impl Glass {
             }
             Mouse::Down(x, y) => match at(x, y) {
                 Some((x, y)) if takes && self.pressed.is_none() => {
+                    // A press with no move before it still hears when the pointer leaves.
+                    track(&mut self.tracking, hwnd);
+                    CAPTURES.fetch_add(1, Ordering::SeqCst);
                     // SAFETY: a window this process owns, under the pointer.
                     unsafe { SetCapture(hwnd) };
                     self.pressed = Some(hwnd);
@@ -1298,7 +1357,7 @@ impl Glass {
                 }
                 if applied && !lost && self.pressed.is_none() { vec![Pointer::Leave] } else { Vec::new() }
             }
-            Mouse::CaptureLost => Vec::new(),
+            Mouse::CaptureLost(_) => Vec::new(),
         };
         match events.last() {
             Some(Pointer::Leave) => self.pointer = Mouse::Leave,
@@ -1348,7 +1407,6 @@ impl Drop for Glass {
             UnregisterHotKey(self.hidden, HOTKEY_ESC);
             UnregisterHotKey(self.hidden, HOTKEY_TOGGLE);
             KillTimer(self.hidden, TIMER);
-            KillTimer(self.hidden, TIMER_SERVER);
         }
     }
 }

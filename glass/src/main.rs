@@ -5,6 +5,8 @@
 #[cfg(any(target_os = "linux", windows))]
 mod app;
 mod board;
+#[cfg(any(target_os = "linux", windows))]
+mod inbox;
 mod monitor;
 #[cfg(any(windows, test))]
 mod overlay;

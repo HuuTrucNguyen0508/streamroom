@@ -31,7 +31,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum interval between repeated refusal or capacity warning lines on stderr.
 const LOG_THROTTLE: Duration = Duration::from_secs(5);
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Connected(u64),
     Message(u64, Inbound),
