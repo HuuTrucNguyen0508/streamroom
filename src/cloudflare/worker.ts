@@ -1,3 +1,4 @@
+import { MAX_BOARD_STATE_BYTES } from "../shared/board.ts";
 import { DEFAULT_SEATS, PING_INTERVAL_MS, SILENT_DROP_MS, cleanName, isDeliberateLeave, isRoomId, newRoomId, parseSeats, randomId, type RoomId } from "../shared/protocol.ts";
 import { KEPT_BOARD_MS, keptBoardMeta, keptBoardUsable, type KeptBoardMeta } from "../server/kept-boards.ts";
 import { Rooms, type BoardKeeper, type Effect } from "../server/rooms.ts";
@@ -120,15 +121,11 @@ export default {
   },
 };
 
-/**
- * A kept board is split across values: the KV storage backend caps a value at 128 KiB (SQLite allows
- * 2 MB) and a board may reach MAX_BOARD_STATE_BYTES. "board:meta" says how many chunks to read.
- */
 const BOARD_CHUNK_BYTES = 128 * 1024;
+const MAX_BOARD_CHUNKS = Math.ceil(MAX_BOARD_STATE_BYTES / BOARD_CHUNK_BYTES);
 const BOARD_META = "board:meta";
 const boardChunk = (i: number) => `board:${i}`;
 type StoredBoardMeta = KeptBoardMeta & { chunks: number };
-type KeptBoard = { board: Uint8Array; chunks: number };
 
 /** Ephemeral state, like Node: ordinary accepted sockets prevent hibernation. */
 export class Room {
@@ -136,17 +133,9 @@ export class Room {
   /** One room per object; its seat count lives in storage next to the expiry. */
   private seats = DEFAULT_SEATS;
   private permanent = false;
-  /** The kept board as stored, mirrored once loaded so Rooms can read it synchronously. Undefined until then. */
-  private kept: KeptBoard | null | undefined;
   private readonly boards: BoardKeeper = {
     keeps: () => this.permanent,
-    restore: () => {
-      if (!this.kept) return null;
-      // Starting the room again is a visit: its 7 days start over.
-      const meta: StoredBoardMeta = { ...keptBoardMeta(Date.now()), chunks: this.kept.chunks };
-      void this.store(() => this.ctx.storage.put(BOARD_META, meta));
-      return this.kept.board;
-    },
+    restore: () => this.loadBoard(),
     keep: (_id, board) => this.saveBoard(board),
     clear: () => this.saveBoard(null),
   };
@@ -162,83 +151,81 @@ export class Room {
 
   /** Pushes the idle deadline back. A deleted room (no seats stored) stays deleted. */
   private async touch(): Promise<void> {
-    if (await this.ctx.storage.get<number>("seats") === undefined) return;
+    const { kv } = this.ctx.storage;
+    if (kv.get("permanent") === true || kv.get("seats") === undefined) return;
     const expires = Date.now() + ROOM_IDLE_MS;
     await this.ctx.storage.put("expires", expires);
     await this.ctx.storage.setAlarm(expires);
   }
-  /** Deletes the kept board once its 7 days are up. Rescheduled while the room is in use. */
   private async expireBoard(): Promise<void> {
-    const meta = await this.ctx.storage.get<StoredBoardMeta>(BOARD_META);
+    const { storage } = this.ctx;
+    const meta = storage.kv.get(BOARD_META);
     if (meta === undefined) return;
-    if (this.sockets.size > 0) { await this.ctx.storage.setAlarm(Date.now() + KEPT_BOARD_MS); return; }
-    if (keptBoardUsable(meta, Date.now())) { await this.ctx.storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS); return; }
-    this.kept = null;
-    await this.store(() => this.deleteBoard());
-  }
-
-  /** Read the kept board into memory once. A stale, foreign or broken one is deleted, and the room starts empty. */
-  private async loadBoard(): Promise<void> {
-    if (this.kept !== undefined) return;
-    const meta = await this.ctx.storage.get<StoredBoardMeta>(BOARD_META);
-    let kept: KeptBoard | null = null;
-    if (meta !== undefined && keptBoardUsable(meta, Date.now()) && Number.isSafeInteger(meta.chunks) && meta.chunks > 0 && meta.chunks <= 128) {
-      const keys = Array.from({ length: meta.chunks }, (_, i) => boardChunk(i));
-      const stored = await this.ctx.storage.get<Uint8Array>(keys);
-      const parts = keys.map((key) => stored.get(key));
-      if (parts.every((part) => part instanceof Uint8Array)) {
-        const board = new Uint8Array(parts.reduce((n, part) => n + part!.byteLength, 0));
-        let at = 0;
-        for (const part of parts) { board.set(part!, at); at += part!.byteLength; }
-        kept = { board, chunks: meta.chunks };
-      }
+    if (this.rooms.roomCount > 0) {
+      this.rooms.keepBoards();
+    } else if (keptBoardUsable(meta, Date.now())) {
+      await storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS);
+    } else {
+      this.deleteBoard();
     }
-    // Another request may have loaded or saved it while this one waited on storage.
-    if (this.kept !== undefined) return;
-    this.kept = kept;
-    if (!kept && meta !== undefined) await this.store(() => this.deleteBoard());
   }
 
-  /** Mirror the change at once, then write it behind. */
+  private loadBoard(): Uint8Array | null {
+    const { storage } = this.ctx;
+    const meta = storage.kv.get(BOARD_META);
+    if (meta === undefined) return null;
+    const now = Date.now();
+    const chunks = keptBoardUsable(meta, now) && "chunks" in meta ? meta.chunks : undefined;
+    if (typeof chunks !== "number" || !Number.isInteger(chunks) || chunks < 1 || chunks > MAX_BOARD_CHUNKS) {
+      this.deleteBoard();
+      return null;
+    }
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for (let i = 0; i < chunks; i++) {
+      const part = storage.kv.get(boardChunk(i));
+      if (!(part instanceof Uint8Array) || part.byteLength === 0 || part.byteLength > BOARD_CHUNK_BYTES) {
+        this.deleteBoard();
+        return null;
+      }
+      parts.push(part);
+      size += part.byteLength;
+    }
+    const board = new Uint8Array(size);
+    let at = 0;
+    for (const part of parts) {
+      board.set(part, at);
+      at += part.byteLength;
+    }
+    storage.kv.put(BOARD_META, { ...keptBoardMeta(now), chunks } satisfies StoredBoardMeta);
+    this.ctx.waitUntil(storage.setAlarm(now + KEPT_BOARD_MS));
+    return board;
+  }
+
   private saveBoard(board: Uint8Array | null): void {
+    const { storage } = this.ctx;
     if (!board) {
-      this.kept = null;
-      void this.store(() => this.deleteBoard());
+      this.deleteBoard();
+      this.ctx.waitUntil(storage.deleteAlarm());
       return;
     }
-    const chunks = Math.max(1, Math.ceil(board.byteLength / BOARD_CHUNK_BYTES));
-    this.kept = { board, chunks };
+    if (board.byteLength > MAX_BOARD_STATE_BYTES) throw new RangeError("Kept board exceeds its storage limit");
+    const chunks = Math.ceil(board.byteLength / BOARD_CHUNK_BYTES);
     const meta: StoredBoardMeta = { ...keptBoardMeta(Date.now()), chunks };
-    const entries: Record<string, unknown> = { [BOARD_META]: meta };
-    for (let i = 0; i < chunks; i++) entries[boardChunk(i)] = board.slice(i * BOARD_CHUNK_BYTES, (i + 1) * BOARD_CHUNK_BYTES);
-    void this.store(async () => {
-      const old = await this.ctx.storage.list({ prefix: "board:" });
-      await this.ctx.storage.put(entries);
-      const extra = [...old.keys()].filter((key) => !(key in entries));
-      if (extra.length > 0) await this.ctx.storage.delete(extra);
-      await this.ctx.storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS);
+    // These are SQLite Durable Objects. Commit metadata and chunks together before another event runs.
+    storage.transactionSync(() => {
+      for (let i = 0; i < chunks; i++) storage.kv.put(boardChunk(i), board.slice(i * BOARD_CHUNK_BYTES, (i + 1) * BOARD_CHUNK_BYTES));
+      for (let i = chunks; i < MAX_BOARD_CHUNKS; i++) storage.kv.delete(boardChunk(i));
+      storage.kv.put(BOARD_META, meta);
     });
+    this.ctx.waitUntil(storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS));
   }
 
-  private async deleteBoard(): Promise<void> {
-    const keys = [...(await this.ctx.storage.list({ prefix: "board:" })).keys()];
-    if (keys.length > 0) await this.ctx.storage.delete(keys);
-  }
-
-  /**
-   * Board writes run one after another. A save lists, puts, then deletes; a clear started meanwhile
-   * must not delete before that put lands, or the cleared board would come back.
-   */
-  private storing: Promise<void> = Promise.resolve();
-  private store(write: () => Promise<unknown>): Promise<void> {
-    const next = this.storing.then(write).then(
-      () => undefined,
-      // Never the board or the room id: both are private to the room.
-      (err: unknown) => { console.error("couldn't save a kept board", err instanceof Error ? err.name : ""); },
-    );
-    this.storing = next;
-    this.ctx.waitUntil(next);
-    return next;
+  private deleteBoard(): void {
+    const { storage } = this.ctx;
+    storage.transactionSync(() => {
+      for (const [key] of storage.kv.list({ prefix: "board:" })) storage.kv.delete(key);
+    });
   }
 
   private readonly sockets = new Map<string, WebSocket>();
@@ -265,7 +252,6 @@ export class Room {
     if (url.pathname.startsWith("/delete/") && request.method === "POST") {
       // People already inside keep their call; nobody new can join. Their board isn't kept any more.
       this.permanent = false;
-      this.kept = null;
       await this.ctx.storage.deleteAll();
       await this.ctx.storage.deleteAlarm();
       return new Response(null, { status: 204 });
@@ -276,7 +262,6 @@ export class Room {
     this.seats = (await this.ctx.storage.get<number>("seats")) ?? DEFAULT_SEATS;
     if (!permanent && (!expires || (expires <= Date.now() && this.sockets.size === 0))) return new Response("Unknown room", { status: 404 });
     if (url.pathname !== "/ws") return json({ ...this.rooms.peek(room), permanent, name: (await this.ctx.storage.get<string>("name")) ?? null });
-    if (permanent) await this.loadBoard();
     await this.touch();
     const pair = new WebSocketPair();
     const client = pair[0];

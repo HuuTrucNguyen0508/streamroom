@@ -222,9 +222,12 @@ describe("Cloudflare Durable Object board WebSocket", () => {
       expect(await nextOf(ada.client, "board-reply")).toEqual({ t: "board-reply", seq: 1, code: "ok" });
       await ada.client.close();
       await emptied(running.base, room);
+      const reopened = await joinAs(ws(running.base), room, "Reopened");
+      expect(notesOf(reopened.joined.board)).toBe("kept on Cloudflare");
+      await reopened.client.close();
+      await emptied(running.base, room);
       await running.worker.dispose();
 
-      // A new process: the object loads the board from storage, not memory.
       running = await start();
       const ben = await joinAs(ws(running.base), room, "Ben");
       expect(notesOf(ben.joined.board)).toBe("kept on Cloudflare");
@@ -238,9 +241,7 @@ describe("Cloudflare Durable Object board WebSocket", () => {
       expect(cleared.generation).toBe(1);
       expect(notesOf(cleared.board)).toBe("");
       expect(notesOf((await nextOf(cat.client, "board-snapshot")).board)).toBe("");
-      await ben.client.close();
-      await cat.client.close();
-      await emptied(running.base, room);
+      // A clear must survive a restart even if neither member leaves first.
       await running.worker.dispose();
 
       running = await start();
