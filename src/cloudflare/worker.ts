@@ -143,7 +143,8 @@ export class Room {
     restore: () => {
       if (!this.kept) return null;
       // Starting the room again is a visit: its 7 days start over.
-      this.store(this.ctx.storage.put(BOARD_META, { ...keptBoardMeta(Date.now()), chunks: this.kept.chunks } satisfies StoredBoardMeta));
+      const meta: StoredBoardMeta = { ...keptBoardMeta(Date.now()), chunks: this.kept.chunks };
+      void this.store(() => this.ctx.storage.put(BOARD_META, meta));
       return this.kept.board;
     },
     keep: (_id, board) => this.saveBoard(board),
@@ -173,7 +174,7 @@ export class Room {
     if (this.sockets.size > 0) { await this.ctx.storage.setAlarm(Date.now() + KEPT_BOARD_MS); return; }
     if (keptBoardUsable(meta, Date.now())) { await this.ctx.storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS); return; }
     this.kept = null;
-    await this.deleteBoard();
+    await this.store(() => this.deleteBoard());
   }
 
   /** Read the kept board into memory once. A stale, foreign or broken one is deleted, and the room starts empty. */
@@ -195,14 +196,14 @@ export class Room {
     // Another request may have loaded or saved it while this one waited on storage.
     if (this.kept !== undefined) return;
     this.kept = kept;
-    if (!kept && meta !== undefined) await this.deleteBoard();
+    if (!kept && meta !== undefined) await this.store(() => this.deleteBoard());
   }
 
-  /** Mirror the change at once, then write it behind: storage calls run in the order they were made. */
+  /** Mirror the change at once, then write it behind. */
   private saveBoard(board: Uint8Array | null): void {
     if (!board) {
       this.kept = null;
-      this.store(this.deleteBoard());
+      void this.store(() => this.deleteBoard());
       return;
     }
     const chunks = Math.max(1, Math.ceil(board.byteLength / BOARD_CHUNK_BYTES));
@@ -210,13 +211,13 @@ export class Room {
     const meta: StoredBoardMeta = { ...keptBoardMeta(Date.now()), chunks };
     const entries: Record<string, unknown> = { [BOARD_META]: meta };
     for (let i = 0; i < chunks; i++) entries[boardChunk(i)] = board.slice(i * BOARD_CHUNK_BYTES, (i + 1) * BOARD_CHUNK_BYTES);
-    this.store((async () => {
+    void this.store(async () => {
       const old = await this.ctx.storage.list({ prefix: "board:" });
       await this.ctx.storage.put(entries);
       const extra = [...old.keys()].filter((key) => !(key in entries));
       if (extra.length > 0) await this.ctx.storage.delete(extra);
       await this.ctx.storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS);
-    })());
+    });
   }
 
   private async deleteBoard(): Promise<void> {
@@ -224,9 +225,20 @@ export class Room {
     if (keys.length > 0) await this.ctx.storage.delete(keys);
   }
 
-  private store(write: Promise<unknown>): void {
-    // Never the board or the room id: both are private to the room.
-    this.ctx.waitUntil(write.catch((err: unknown) => console.error("couldn't save a kept board", err instanceof Error ? err.name : "")));
+  /**
+   * Board writes run one after another. A save lists, puts, then deletes; a clear started meanwhile
+   * must not delete before that put lands, or the cleared board would come back.
+   */
+  private storing: Promise<void> = Promise.resolve();
+  private store(write: () => Promise<unknown>): Promise<void> {
+    const next = this.storing.then(write).then(
+      () => undefined,
+      // Never the board or the room id: both are private to the room.
+      (err: unknown) => { console.error("couldn't save a kept board", err instanceof Error ? err.name : ""); },
+    );
+    this.storing = next;
+    this.ctx.waitUntil(next);
+    return next;
   }
 
   private readonly sockets = new Map<string, WebSocket>();
