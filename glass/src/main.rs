@@ -24,6 +24,7 @@ use std::net::TcpListener;
 use std::process::ExitCode;
 
 const PORT: u16 = 47291;
+#[cfg(not(windows))]
 const USAGE: &str = "\
 Usage: streamroom-glass --origin <url> [--origin <url>...] [--output <name>]
        streamroom-glass --toggle
@@ -35,6 +36,19 @@ pen to draw on it. Turn on \"Show marks on my desktop\" on your own share in Str
                    for example https://streamroom.example.com. Only pages there may connect.
   --output <name>  The monitor you share, when two of them have the same shape (e.g. DP-1).
   --toggle         Put the pen on or away in the Streamroom Glass that is running. Bind it to a key.
+  -h, --help       Show this help.
+  -V, --version    Show the version.";
+#[cfg(windows)]
+const USAGE: &str = "\
+Usage: streamroom-glass --origin <url> [--origin <url>...] [--output <name>]
+
+Draws everyone's pointers and ink from a Streamroom call on the screen you share, and gives you a
+pen to draw on it. Turn on \"Show marks on my desktop\" on your own share in Streamroom, then run this.
+Win+Alt+P puts the pen on or away while your marks show; Esc puts it away. Ctrl+C stops Glass.
+
+  --origin <url>   The Streamroom address you use, exactly as in the address bar, without a path,
+                   for example https://streamroom.example.com. Only pages there may connect.
+  --output <name>  The monitor you share, when two of them have the same shape (e.g. DISPLAY2).
   -h, --help       Show this help.
   -V, --version    Show the version.";
 
