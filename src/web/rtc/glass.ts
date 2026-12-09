@@ -452,7 +452,9 @@ export class Glass {
             k: "unplaced",
             why,
             share: `${this.share.w}×${this.share.h}`,
-            outputs: Array.isArray(msg.outputs) ? msg.outputs.filter((o): o is string => typeof o === "string") : [],
+            outputs: Array.isArray(msg.outputs)
+              ? msg.outputs.filter((o): o is string => typeof o === "string" && glassOutputName(o) !== undefined).slice(0, 32)
+              : [],
           });
           if (why === "no-match" && this.lastScreen && this.lastSelfId) this.update(this.lastScreen, this.lastSelfId);
         }
@@ -548,10 +550,29 @@ function readEnabled(storage: Pick<Storage, "getItem"> | null): boolean {
   }
 }
 
+const MAX_OUTPUT_NAME = 64;
+const OUTPUT_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const OUTPUT_ENTRY_RE = /^([A-Za-z0-9._-]+)(?: \d{1,6}[x×]\d{1,6})?$/;
+
+/** Whether `name` is a safe monitor name to interpolate into a `--output` command. */
+export function validGlassOutputName(name: string): boolean {
+  return name.length > 0 && name.length <= MAX_OUTPUT_NAME && OUTPUT_NAME_RE.test(name);
+}
+
+/** Extracts a validated monitor name from a Glass status `outputs` entry, or undefined if invalid. */
+export function glassOutputName(entry: string | undefined): string | undefined {
+  if (!entry) return undefined;
+  const match = OUTPUT_ENTRY_RE.exec(entry);
+  if (!match) return undefined;
+  const name = match[1]!;
+  return name.length <= MAX_OUTPUT_NAME ? name : undefined;
+}
+
 /** The command that starts Streamroom Glass for this Streamroom. On Windows it runs the .exe from PowerShell's current folder. */
 export function glassCommand(origin: string, output?: string, windows = false): string {
   const app = windows ? ".\\streamroom-glass.exe" : "streamroom-glass";
-  return `${app} --origin ${origin}${output ? ` --output ${output}` : ""}`;
+  const safeOutput = output !== undefined && validGlassOutputName(output) ? output : undefined;
+  return `${app} --origin ${origin}${safeOutput ? ` --output ${safeOutput}` : ""}`;
 }
 
 /** What a browser says about the system it runs on. */

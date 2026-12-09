@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import type { Draw, InkStatus } from "../rtc/draw.ts";
-import { glassCommand, onWindows, type Glass, type GlassState } from "../rtc/glass.ts";
+import { glassCommand, glassOutputName, onWindows, type Glass, type GlassState } from "../rtc/glass.ts";
 import { canPickSpeaker, listMics, listSpeakers, replayerName } from "../rtc/media.ts";
 import { PRESETS } from "../rtc/presets.ts";
 import { BoardPanel } from "./BoardPanel.tsx";
@@ -1353,10 +1353,13 @@ function GlassNote({ glass }: { glass: Glass }) {
       break;
     case "unplaced":
       if (state.why === "ambiguous") {
-        text = `More than one monitor has the shape of your share (${state.outputs.join(", ")}). Stop Streamroom Glass with Ctrl+C and start it again with the one you share, for example:`;
-        command = glassCommand(location.origin, state.outputs[0]?.split(" ")[0] ?? "NAME", onWindows());
+        const list = state.outputs.length ? ` (${state.outputs.join(", ")})` : "";
+        text = `More than one monitor has the shape of your share${list}. Stop Streamroom Glass with Ctrl+C and start it again with the one you share, for example:`;
+        const example = state.outputs.map(glassOutputName).find((name): name is string => name !== undefined) ?? "NAME";
+        command = glassCommand(location.origin, example, onWindows());
       } else {
-        text = `Streamroom Glass can't tell which monitor this is: your share is ${state.share}, and your monitors are ${state.outputs.join(", ")}. Share a whole monitor, and if you started Streamroom Glass with --output, check the name.`;
+        const list = state.outputs.length ? `, and your monitors are ${state.outputs.join(", ")}` : "";
+        text = `Streamroom Glass can't tell which monitor this is: your share is ${state.share}${list}. Share a whole monitor, and if you started Streamroom Glass with --output, check the name.`;
       }
       break;
   }
