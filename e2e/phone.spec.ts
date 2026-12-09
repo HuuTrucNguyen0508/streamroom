@@ -100,7 +100,7 @@ test("a phone watches, shares the invite, keeps the screen on, and taps to hear 
     await expect(silent).toHaveCount(0);
     await ada.evaluate(() => { (window as unknown as { __holdAudio: boolean }).__holdAudio = false; });
     await ada.getByTestId("deafen").tap();
-    await expect.poll(() => ada.evaluate(() => [...(window as unknown as { __players: Set<HTMLAudioElement> }).__players].some((el) => el.srcObject && !el.paused))).toBe(true);
+    await expect.poll(() => ada.evaluate(() => [...(window as unknown as { __players: Set<HTMLAudioElement> }).__players].filter((el) => el.srcObject).every((el) => !el.paused))).toBe(true);
     await expect(silent).toHaveCount(0);
 
     await ben.getByTestId("share").click();

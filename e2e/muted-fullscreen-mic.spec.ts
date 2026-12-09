@@ -106,7 +106,7 @@ test("fullscreen keeps the screen tabs and shows who started sharing", async ({ 
     // A banner left up from before isn't carried onto the picture...
     await notice("An old problem.");
     await ben.getByRole("button", { name: "Fullscreen" }).click();
-    const fullscreen = () => ben.evaluate(() => document.fullscreenElement?.className ?? null);
+    const fullscreen = () => ben.evaluate(() => document.fullscreenElement?.classList.contains("stage") ? "stage" : (document.fullscreenElement?.className ?? null));
     await expect.poll(fullscreen).toBe("stage");
     await ben.waitForTimeout(500);
     expect(await ben.getByTestId("stage-notes").count()).toBe(0);

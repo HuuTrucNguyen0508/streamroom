@@ -42,7 +42,9 @@ export class AudioEngine {
   }
 
   resume(): void {
-    if (this.ctx.state === "suspended") void this.ctx.resume().catch(() => undefined);
+    // Safari leaves the context "interrupted" after a call or a trip to the background.
+    const state: string = this.ctx.state;
+    if (state === "suspended" || state === "interrupted") void this.ctx.resume().catch(() => undefined);
   }
 
   /** Must run in a user gesture: starts every player the browser held back, and the room tones. */
@@ -59,8 +61,9 @@ export class AudioEngine {
   private start(key: string, el: HTMLAudioElement): void {
     void el.play().then(() => this.started(key, el), (err: unknown) => {
       if (this.players.get(key) !== el) return;
+      // Anything else (a newer play() or load cut this one short) isn't a refusal: "playing" fires
+      // when it does start, and that's when it's routed.
       if (err instanceof DOMException && err.name === "NotAllowedError") this.setBlocked(el, true);
-      else this.started(key, el); // Interrupted by a newer load, not refused: it plays by itself.
     });
   }
 

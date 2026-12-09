@@ -831,7 +831,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
     onSnapshot(new File([blob], `${whose}'s screen ${time}.png`, { type: "image/png" }));
   };
   return (
-    <section class="stage" ref={stageRef} aria-label={`${share.name === "You" ? "Your" : `${share.name}'s`} screen`}>
+    <section class={`stage${full ? " is-full" : ""}`} ref={stageRef} aria-label={`${share.name === "You" ? "Your" : `${share.name}'s`} screen`}>
       {full && (toast || (freshNotice && freshNotice === notice?.text) || view.mutedTalking) && (
         // The call's announcer reads these out; here they only need to be seen.
         <div class="stage-notes" aria-hidden="true" data-testid="stage-notes">
