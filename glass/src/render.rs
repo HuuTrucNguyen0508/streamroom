@@ -380,7 +380,7 @@ impl Renderer {
 
     /// The pen toolbar: a dark pill with a lamp in the sharer's colour, quiet buttons, and the way
     /// out (Done, or Start drawing) lit in that colour.
-    fn paint_toolbar(&self, pixmap: &mut Pixmap, bar: &Toolbar, view: &View, s: f32) {
+    pub fn paint_toolbar(&self, pixmap: &mut Pixmap, bar: &Toolbar, view: &View, s: f32) {
         let id = Transform::identity();
         let r = bar.pill;
         let (x, y, w, h) = (r.x * s, r.y * s, r.w * s, r.h * s);

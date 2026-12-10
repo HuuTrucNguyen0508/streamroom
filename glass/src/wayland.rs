@@ -3,6 +3,7 @@
 //! the pen is on (every click, and Esc) or asking (clicks on "Start drawing" only).
 
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region};
@@ -10,6 +11,7 @@ use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
+use smithay_client_toolkit::reexports::calloop::ping::{self, Ping};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -31,6 +33,7 @@ use wayland_client::protocol::{wl_compositor, wl_keyboard, wl_output, wl_pointer
 use wayland_client::{Connection, Proxy, QueueHandle, WEnum};
 
 use crate::app::{App, Input, Pointer, Target};
+use crate::inbox::Inbox;
 use crate::monitor::Output;
 use crate::protocol::Inbound;
 use crate::render::{self, Renderer, Scene};
@@ -41,6 +44,10 @@ use crate::toolbar::{Rect, Toolbar, View};
 /// evdev codes.
 const BTN_LEFT: u32 = 0x110;
 const KEY_ESC: u32 = 1;
+/// Server events waiting for the event loop, at most.
+const INBOX: usize = 256;
+/// Server events handled in one turn of the event loop, so the compositor's events get theirs.
+const BATCH: usize = 64;
 
 pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("Can't reach the Wayland compositor: {e}"))?;
@@ -54,27 +61,15 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         .map_err(|_| "This compositor doesn't support wlr-layer-shell (Hyprland, Sway and KDE do; GNOME doesn't).")?;
     let shm = Shm::bind(&globals, &qh).map_err(|_| "The compositor has no wl_shm.")?;
 
-    let (tx, rx) = channel::channel();
+    let inbox = Arc::new(Inbox::new(INBOX));
+    let (wake, woken) = ping::make_ping().map_err(|e| e.to_string())?;
+    let (sender, waker) = (inbox.clone(), wake.clone());
     let outbox = server::start(server::Config { origins }, listener, move |e| {
-        let _ = tx.send(e);
+        if sender.push(e) {
+            waker.ping();
+        }
     });
-    event_loop
-        .handle()
-        .insert_source(rx, |event, _, glass: &mut Glass| {
-            if let ChannelEvent::Msg(event) = event {
-                // Marks only change the picture; everything else may change where it goes.
-                let marks_only = matches!(
-                    &event,
-                    Event::Message(_, Inbound::Mark { .. } | Inbound::Forget { .. } | Inbound::Wipe { .. })
-                );
-                let now = glass.now();
-                if glass.app.handle(event, now) {
-                    glass.dirty = true;
-                }
-                if marks_only { glass.update() } else { glass.sync() }
-            }
-        })
-        .map_err(|e| e.to_string())?;
+    event_loop.handle().insert_source(woken, |_, _, glass: &mut Glass| glass.drain()).map_err(|e| e.to_string())?;
 
     let (toggles, toggled) = channel::channel();
     let _toggle = match toggle::path() {
@@ -126,8 +121,12 @@ pub fn run(listener: TcpListener, origins: Vec<String>, wanted: Option<String>) 
         dirty: false,
         started: Instant::now(),
         monitors: String::new(),
+        inbox: inbox.clone(),
+        wake,
     };
-    event_loop.run(None, &mut glass, |_| {}).map_err(|e| e.to_string())
+    let result = event_loop.run(None, &mut glass, |_| {}).map_err(|e| e.to_string());
+    inbox.close();
+    result
 }
 
 struct Overlay {
@@ -169,6 +168,9 @@ struct Glass {
     started: Instant,
     /// The monitor list last printed.
     monitors: String,
+    inbox: Arc<Inbox>,
+    /// Brings the loop back to `drain`.
+    wake: Ping,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -358,6 +360,25 @@ impl Glass {
             .collect()
     }
 
+    /// Handles up to BATCH server events, each reconciled as it comes, and comes back for the rest
+    /// after the loop's other sources have had a turn.
+    fn drain(&mut self) {
+        for _ in 0..BATCH {
+            let Some(event) = self.inbox.pop() else { return };
+            // Marks only change the picture; everything else may change where it goes.
+            let marks_only = matches!(
+                &event,
+                Event::Message(_, Inbound::Mark { .. } | Inbound::Forget { .. } | Inbound::Wipe { .. })
+            );
+            let now = self.now();
+            if self.app.handle(event, now) {
+                self.dirty = true;
+            }
+            if marks_only { self.update() } else { self.sync() }
+        }
+        self.wake.ping();
+    }
+
     /// Makes the overlay match what the app wants, sends any status that is due, then updates.
     fn sync(&mut self) {
         let list = self.output_list();
@@ -458,7 +479,9 @@ impl Glass {
             }
         }
         let waiting = self.overlay.as_ref().is_none_or(|o| o.frame_pending || o.size.is_none());
-        let (paint, deadline) = frame_work(waiting, self.dirty || self.app.board.animating(), self.app.next_wake());
+        let ask = matches!(wanted.clicks, Clicks::Toolbar(_)) && self.app.consent_due();
+        let (paint, deadline) =
+            frame_work(waiting, self.dirty || self.app.board.animating() || ask, self.app.next_wake());
         self.wake_at(deadline, now);
         self.send_outgoing();
         if paint {
@@ -551,10 +574,19 @@ impl Glass {
             surface.damage_buffer(0, 0, pw as i32, ph as i32);
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             overlay.layer.commit();
+            // A new bar, or a new ask on the bar already up.
+            let consent_shown = matches!(wanted.clicks, Clicks::Toolbar(_))
+                && (overlay.applied.clicks != wanted.clicks || self.app.consent_due());
             let capture_started = wanted.clicks == Clicks::All && overlay.applied.clicks != Clicks::All;
             overlay.applied = wanted;
             overlay.frame_pending = true;
             self.dirty = ink_pending;
+            if consent_shown {
+                // The grace runs from when the frame is out, not from before it was painted.
+                let _ = self.conn.flush();
+                let shown = self.now();
+                self.app.consent_shown(shown);
+            }
             if capture_started {
                 let _ = self.conn.flush();
                 self.app.pen_capture_committed();

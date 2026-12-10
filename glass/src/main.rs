@@ -2,24 +2,31 @@
 //! the person sharing their screen, and lets them draw there too. Their Streamroom tab and Glass talk
 //! over a loopback WebSocket.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod app;
 mod board;
+#[cfg(any(target_os = "linux", windows))]
+mod inbox;
 mod monitor;
+#[cfg(any(windows, test))]
+mod overlay;
 mod protocol;
 mod render;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod server;
 #[cfg(unix)]
 mod toggle;
 mod toolbar;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(windows)]
+mod win;
 
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::TcpListener;
 use std::process::ExitCode;
 
 const PORT: u16 = 47291;
+#[cfg(not(windows))]
 const USAGE: &str = "\
 Usage: streamroom-glass --origin <url> [--origin <url>...] [--output <name>]
        streamroom-glass --toggle
@@ -31,6 +38,19 @@ pen to draw on it. Turn on \"Show marks on my desktop\" on your own share in Str
                    for example https://streamroom.example.com. Only pages there may connect.
   --output <name>  The monitor you share, when two of them have the same shape (e.g. DP-1).
   --toggle         Put the pen on or away in the Streamroom Glass that is running. Bind it to a key.
+  -h, --help       Show this help.
+  -V, --version    Show the version.";
+#[cfg(windows)]
+const USAGE: &str = "\
+Usage: streamroom-glass --origin <url> [--origin <url>...] [--output <name>]
+
+Draws everyone's pointers and ink from a Streamroom call on the screen you share, and gives you a
+pen to draw on it. Turn on \"Show marks on my desktop\" on your own share in Streamroom, then run this.
+Win+Alt+P puts the pen on or away while your marks show; Esc puts it away. Ctrl+C stops Glass.
+
+  --origin <url>   The Streamroom address you use, exactly as in the address bar, without a path,
+                   for example https://streamroom.example.com. Only pages there may connect.
+  --output <name>  The monitor you share, when two of them have the same shape (e.g. DISPLAY2).
   -h, --help       Show this help.
   -V, --version    Show the version.";
 
@@ -64,16 +84,16 @@ fn main() -> ExitCode {
     if origins.is_empty() {
         return fail("give the Streamroom address with --origin");
     }
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)) {
+    let listener = match listen(PORT) {
         Ok(l) => l,
         Err(e) => {
-            return fail(&format!("can't listen on 127.0.0.1:{PORT}: {e} (is Streamroom Glass already running?)"));
+            return error(&format!("can't listen on 127.0.0.1:{PORT}: {e} (is Streamroom Glass already running?)"));
         }
     };
     eprintln!("Streamroom Glass is listening on 127.0.0.1:{PORT} for {}", origins.join(", "));
     match run(listener, origins, output) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(&e),
+        Err(e) => error(&e),
     }
 }
 
@@ -89,23 +109,49 @@ fn toggle() -> ExitCode {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn toggle() -> ExitCode {
+    eprintln!("streamroom-glass: on Windows, press Win+Alt+P to put the pen on or away");
+    ExitCode::FAILURE
+}
+
+#[cfg(not(any(unix, windows)))]
 fn toggle() -> ExitCode {
     fail("--toggle isn't available on this system yet")
 }
+
+#[cfg(not(windows))]
+fn listen(port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+}
+
+#[cfg(windows)]
+use win::listen;
 
 #[cfg(target_os = "linux")]
 fn run(listener: TcpListener, origins: Vec<String>, output: Option<String>) -> Result<(), String> {
     wayland::run(listener, origins, output)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn run(listener: TcpListener, origins: Vec<String>, output: Option<String>) -> Result<(), String> {
+    win::run(listener, origins, output)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn run(_: TcpListener, _: Vec<String>, _: Option<String>) -> Result<(), String> {
     Err("this build has no overlay for this system yet".into())
 }
 
+/// A mistake in how Glass was started: the error, then how to start it.
 fn fail(message: &str) -> ExitCode {
     eprintln!("streamroom-glass: {message}\n\n{USAGE}");
+    ExitCode::FAILURE
+}
+
+/// Glass started fine but couldn't go on: the error alone.
+fn error(message: &str) -> ExitCode {
+    eprintln!("streamroom-glass: {message}");
     ExitCode::FAILURE
 }
 
