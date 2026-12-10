@@ -112,12 +112,14 @@ test("three friends: voice, simultaneous screen shares, presets, full room, lock
   await ben.page.getByTestId("share").click();
   await Promise.all([ada.page.getByTestId("preset-text").click(), ben.page.getByTestId("preset-motion").click()]);
 
+  // A friend gets the picture of the share on their stage: Cy picks each tab in turn.
   for (const [viewer, sharer] of [
     [ben, ada],
     [cy, ada],
     [ada, ben],
     [cy, ben],
   ] as const) {
+    if (viewer === cy) await cy.page.getByRole("tab", { name: `${sharer.name}'s screen` }).click();
     await expectGrowing(`${viewer.name} decodes ${sharer.name}'s screen`, async () => find(await stats(viewer), sharer.name, inScreen)?.framesDecoded ?? undefined);
     const v = find(await stats(viewer), sharer.name, inScreen);
     console.log(`${sharer.name} -> ${viewer.name} screen: ${describeVideo(v)}`);
@@ -143,6 +145,32 @@ test("three friends: voice, simultaneous screen shares, presets, full room, lock
       `Ada -> ${p.name} send: ${s?.codec} ${s?.width}x${s?.height} @ ${s?.fps} fps, ${s?.bitrateKbps?.toFixed(0)} kbps of ${s?.maxBitrateKbps} cap, limited by ${s?.qualityLimitation}; route ${p.localCandidate}/${p.remoteCandidate} ${p.protocol}, rtt ${p.rttMs} ms`,
     );
   }
+
+  // Copy diagnostics: a snapshot of the call that names routes but never the room or an address.
+  await cy.context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(cy.page.url()).origin });
+  await cy.page.getByTestId("stats-toggle").click();
+  await expect(cy.page.getByTestId("stats").locator("tbody tr").first()).toBeVisible();
+  const copyDiagnostics = cy.page.getByTestId("copy-diagnostics");
+  await copyDiagnostics.click();
+  await expect(copyDiagnostics).toHaveText("Copied");
+  const copied = await cy.page.evaluate(() => navigator.clipboard.readText());
+  const roomCode = new URL(cy.page.url()).pathname.split("/").pop()!;
+  expect(copied).not.toContain(roomCode);
+  expect(copied).not.toMatch(/\b\d{1,3}(?:\.\d{1,3}){3}\b/);
+  const snapshot = JSON.parse(copied) as { phase: string; friends: { name: string; connection: string; route: { local: string } }[] };
+  expect(snapshot.phase).toBe("in-call");
+  expect(snapshot.friends.map((f) => f.name)).toEqual(["Friend 1", "Friend 2"]);
+  for (const f of snapshot.friends) expect(f.connection).toBe("connected");
+  await expect(copyDiagnostics).toHaveText("Copy diagnostics", { timeout: 5000 });
+  // A refused clipboard shows the snapshot to copy by hand.
+  await cy.page.evaluate(() => { navigator.clipboard.writeText = () => Promise.reject(new DOMException("Denied", "NotAllowedError")); });
+  await copyDiagnostics.click();
+  await expect(cy.page.getByTestId("diagnostics-text")).toBeFocused();
+  expect(JSON.parse(await cy.page.getByTestId("diagnostics-text").inputValue())).toMatchObject({ phase: "in-call" });
+  await cy.page.setViewportSize({ width: 390, height: 844 });
+  await cy.page.screenshot({ path: test.info().outputPath("diagnostics-phone.png") });
+  await cy.page.setViewportSize({ width: 1440, height: 900 });
+  await cy.page.getByTestId("stats-toggle").click();
 
   if (SCREENSHOTS) {
     await cy.page.getByRole("tab", { name: "Ada's screen" }).click();

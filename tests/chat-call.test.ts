@@ -512,15 +512,17 @@ it("changes the share's quality without stopping it", async () => {
   const call = setup();
   const video = { kind: "video", contentHint: "", stop() {}, addEventListener() {}, getSettings: () => ({}), applyConstraints: vi.fn(async () => undefined) };
   const stream = { id: "screen1", getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video], addTrack() {}, removeTrack() {} } as unknown as MediaStream;
-  const sharing = call.startShare("text");
+  const sharing = call.startShare("saver");
   await vi.waitFor(() => expect(capture.resolve).not.toBeNull());
   capture.resolve!(stream);
   await sharing;
-  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "text" });
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "text", quality: "saver" });
+  await call.setSharePreset("text");
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "text", quality: "text" });
   await call.setSharePreset("motion");
   expect(video.applyConstraints).toHaveBeenCalledWith({ width: { max: 2560 }, height: { max: 1440 }, frameRate: { ideal: 60, max: 60 } });
   expect(video.contentHint).toBe("motion");
-  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "motion" });
+  expect(call.view.self.share).toMatchObject({ streamId: "screen1", preset: "motion", quality: "motion" });
   expect(call.view.localScreen).toBe(stream);
 });
 it("applies quality picks in order, so a quick change back sticks", async () => {
@@ -1082,13 +1084,23 @@ describe("share audio and strain", () => {
   const watchStrain = async (call: Call) => {
     let reason = "bandwidth";
     let reads = 0;
+    let active = true;
     const link = fakeLink();
     let held: Promise<void> | null = null;
-    const video = (): Transceiver & { sender: { getStats(): Promise<Map<string, object>> } } => ({ sender: Object.assign(transceiver({ kind: "video" }).sender, { getStats: async () => { reads++; if (held) await held; return new Map([["o", { type: "outbound-rtp", kind: "video", qualityLimitationReason: reason }]]); } }) });
+    const video = () => ({
+      sender: Object.assign(transceiver({ kind: "video" }).sender, {
+        getParameters: () => ({ encodings: [{ active }] }),
+        getStats: async () => {
+          reads++;
+          if (held) await held;
+          return new Map([["o", { type: "outbound-rtp", kind: "video", qualityLimitationReason: reason }]]);
+        },
+      }),
+    });
     const senders: Senders = { mic: null, screen: [video()], screenAudio: null };
     sendersOf(call).set(link, senders);
     (call as unknown as { remotes: Map<string, unknown> }).remotes.set("sam", { info: { id: "sam", name: "Sam", state: { muted: false, hasMic: false, share: null } }, link, streams: new Map(), volume: 1, shareVolume: 1, shareStreams: new Set(), meter: null });
-    return { setReason: (r: string) => { reason = r; }, reads: () => reads, reconnect: () => { senders.screen = [video()]; }, hold: (p: Promise<void> | null) => { held = p; }, link };
+    return { setReason: (r: string) => { reason = r; }, setActive: (a: boolean) => { active = a; }, reads: () => reads, reconnect: () => { senders.screen = [video()]; }, hold: (p: Promise<void> | null) => { held = p; }, link };
   };
   const startSharing = async (call: Call) => {
     const sharing = shareWith(call);
@@ -1112,7 +1124,7 @@ describe("share audio and strain", () => {
     await vi.advanceTimersByTimeAsync(38_000);
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(call.view.shareStrain).toMatchObject({ lower: ["text"] });
+    expect(call.view.shareStrain).toMatchObject({ lower: ["text", "saver"] });
     sam.setReason("none");
     await vi.advanceTimersByTimeAsync(10_000);
     expect(call.view.shareStrain).toBeNull();
@@ -1162,7 +1174,7 @@ describe("share audio and strain", () => {
     await vi.advanceTimersByTimeAsync(28_000);
     expect(call.view.shareStrain).toBeNull();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(call.view.shareStrain).toMatchObject({ lower: ["text"] });
+    expect(call.view.shareStrain).toMatchObject({ lower: ["text", "saver"] });
     call.leave();
   });
 
@@ -1199,6 +1211,106 @@ describe("share audio and strain", () => {
     await vi.advanceTimersByTimeAsync(2_000);
     expect(call.view.shareStrain).not.toBeNull();
     call.leave();
+  });
+
+  it("judges the applied sender state even when the requested watch state differs", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+    const call = setup();
+    await startSharing(call);
+    const sam = await watchStrain(call);
+    const watch = (watching: string) => signal.events!.message({ t: "member-state", id: "sam" as MemberId, state: { muted: false, hasMic: false, share: null, watching } });
+    // A failed resume has left the sender paused.
+    sam.setActive(false);
+    watch(call.view.localScreen!.id);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(sam.reads()).toBe(0);
+    expect(call.view.shareStrain).toBeNull();
+    // A failed pause leaves the sender active, so its strain still matters.
+    sam.setActive(true);
+    watch("someone-else");
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(sam.reads()).toBeGreaterThan(0);
+    expect(call.view.shareStrain).toMatchObject({ names: ["Sam"] });
+    call.leave();
+  });
+
+  describe("sending the picture only to friends watching it", () => {
+    type Options = { maxBitrate: number; active?: boolean };
+    const watcher = (call: Call, id: string, watching?: string | null) => {
+      const options = new Map<Transceiver, Options>();
+      const link = {
+        remoteId: id,
+        state: "connected",
+        alive: true,
+        options,
+        addTrack(track: unknown, _stream: unknown, o: Options) { const t = transceiver(track); options.set(t, o); return t; },
+        setSendOptions(t: Transceiver, o: Options) { options.set(t, o); },
+        resendOffer() {},
+        removeTrack() {},
+        close() {},
+      };
+      sendersOf(call).set(link, { mic: null, screen: [], screenAudio: null });
+      const state = { muted: false, hasMic: false, share: null, ...(watching === undefined ? {} : { watching }) };
+      (call as unknown as { remotes: Map<string, unknown> }).remotes.set(id, { info: { id, name: id, state }, link, streams: new Map(), volume: 1, shareVolume: 1, shareStreams: new Set(), meter: null });
+      const sent = (kind: string) => [...options].find(([t]) => (t.sender.track as { kind: string }).kind === kind)?.[1];
+      return { video: () => sent("video")?.active, audio: () => sent("audio")?.active ?? true, watch: (w: string | null) => signal.events!.message({ t: "member-state", id: id as MemberId, state: { ...state, watching: w } }) };
+    };
+
+    it("pauses the picture to friends watching something else, and resumes it when they pick ours", async () => {
+      vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+      const call = setup();
+      const old = watcher(call, "old00001");
+      const lee = watcher(call, "lee00001", null);
+      const { stream } = await shareWith(call);
+      // An older client doesn't say what it watches, so it gets every share.
+      expect(old.video()).toBe(true);
+      expect(lee.video()).toBe(false);
+      lee.watch(stream.id);
+      expect(lee.video()).toBe(true);
+      lee.watch("someone-else");
+      expect(lee.video()).toBe(false);
+      // The sound goes to everyone, and a new quality keeps each friend's picture paused or not.
+      expect(lee.audio()).toBe(true);
+      await call.setSharePreset("saver");
+      expect(lee.video()).toBe(false);
+      expect(old.video()).toBe(true);
+      call.leave();
+    });
+
+    it.each(["member-joined", "joined"] as const)("resumes the picture on an existing link after %s", async (message) => {
+      vi.stubGlobal("navigator", { mediaDevices: { removeEventListener() {}, getSupportedConstraints: () => ({}) } });
+      const call = setup();
+      const leeId = "lee00001" as MemberId;
+      const lee = watcher(call, leeId, null);
+      const { stream } = await shareWith(call);
+      expect(lee.video()).toBe(false);
+      const state = { muted: false, hasMic: false, share: null, watching: stream.id };
+      const friend = { id: leeId, name: "Lee", state };
+      if (message === "member-joined") {
+        signal.events!.message({ t: "member-left", id: leeId });
+        signal.events!.message({ t: "member-joined", member: friend });
+      } else {
+        signal.events!.drop();
+        signal.events!.message({
+          t: "joined", you: member, resume: "token", chat: [], board: "AAA=", boardEpoch: "epoch",
+          boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [friend] },
+        });
+      }
+      expect(lee.video()).toBe(true);
+      signal.events!.message({ t: "member-state", id: leeId, state });
+      expect(lee.video()).toBe(true);
+      call.leave();
+    });
+
+    it("tells the room what's on its stage only when that changes", () => {
+      const call = setup();
+      const states = () => signal.sent.filter((m) => m.t === "state");
+      call.setWatching("screen-a");
+      call.setWatching("screen-a");
+      call.setWatching(null);
+      expect(states().map((m) => m.t === "state" && m.state.watching)).toEqual(["screen-a", null]);
+    });
   });
 });
 
@@ -1310,6 +1422,59 @@ describe("links that outlive a signaling drop", () => {
     signal.sent = [];
     return call;
   };
+
+  it("confirms a removal only when that friend is gone", async () => {
+    const call = start(dana, eli);
+    const confirmed = vi.fn();
+    const removal = call.remove(dana.id).then(confirmed);
+    expect(signal.sent).toContainEqual({ t: "remove", id: dana.id });
+
+    signal.events!.message({ t: "member-left", id: dana.id });
+    signal.events!.message({ t: "member-left", id: eli.id, gone: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirmed).not.toHaveBeenCalled();
+
+    signal.events!.message({ t: "member-left", id: dana.id, gone: true });
+    await removal;
+    expect(confirmed).toHaveBeenCalledExactlyOnceWith("Dana was removed.");
+  });
+
+  it("fails an unconfirmed removal on a drop and lets the host retry after reconnecting", async () => {
+    const call = start(dana);
+    const removal = call.remove(dana.id);
+    signal.events!.drop();
+    expect(await removal).toBeNull();
+    expect(call.view.notice).toBe("Dana wasn't removed because the connection dropped. Try again.");
+
+    expect(await call.remove(dana.id)).toBeNull();
+    expect(signal.sent.filter((message) => message.t === "remove")).toHaveLength(1);
+
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [me, dana] } });
+    const retry = call.remove(dana.id);
+    expect(signal.sent.filter((message) => message.t === "remove")).toHaveLength(2);
+    signal.events!.message({ t: "member-left", id: dana.id, gone: true });
+    expect(await retry).toBe("Dana was removed.");
+  });
+
+  it("lets go of a removal when the friend's seat runs out before the server answers", async () => {
+    const call = start(dana);
+    signal.events!.message({ t: "member-left", id: dana.id });
+    const removal = call.remove(dana.id);
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(await removal).toBeNull();
+    signal.events!.message({ t: "member-joined", member: dana });
+    const retry = call.remove(dana.id);
+    expect(signal.sent.filter((message) => message.t === "remove")).toHaveLength(2);
+    signal.events!.message({ t: "member-left", id: dana.id, gone: true });
+    expect(await retry).toBe("Dana was removed.");
+  });
+
+  it("lets go of a removal when host passes to someone else", async () => {
+    const call = start(dana);
+    const removal = call.remove(dana.id);
+    signal.events!.message({ t: "room", hostId: eli.id, locked: false });
+    expect(await removal).toBeNull();
+  });
 
   it("keeps a friend's link through their blip, with no tones, and drops them once the grace runs out", async () => {
     const call = start(dana);
@@ -1832,5 +1997,20 @@ describe("board", () => {
     expect(call.view.board.unsent).toBe(true);
     signal.events!.message({ t: "board-reply", seq: sent.seq, code: "ok" });
     expect(call.view.board.unsent).toBe(false);
+  });
+
+  it("notices instead of silently dropping board-clear while offline", () => {
+    const call = new Call("AAAAAAAAAAAAAAAAAAAAAA" as RoomId, { relayOnly: false });
+    signal.events!.message({
+      t: "joined", you: member, resume: "token", chat: [],
+      board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, boardCleared: 0,
+      room: { hostId: member, locked: false, members: [] },
+    });
+    expect(call.view.board.canClear).toBe(true);
+    signal.sent = [];
+    signal.events!.drop();
+    call.clearBoard();
+    expect(signal.sent).toEqual([]);
+    expect(call.view.board.notice).toBe("Reconnect to clear the board.");
   });
 });

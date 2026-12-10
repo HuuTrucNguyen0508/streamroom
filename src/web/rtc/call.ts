@@ -9,6 +9,7 @@ import {
   parseChatBody,
   parseFileMeta,
   randomId,
+  sharePreset,
   type ChatBody,
   type ChatEntry,
   type FileId,
@@ -18,6 +19,7 @@ import {
   type PresetId,
   type RoomId,
   type ServerMessage,
+  type ShareState,
   type SignalData,
 } from "../../shared/protocol.ts";
 import { AudioEngine, type Meter } from "./audio.ts";
@@ -26,7 +28,7 @@ import { Cues, type Cue } from "./cues.ts";
 import { MutedTalk, TALK_SAMPLE_MS } from "./talk.ts";
 import { LOWER_PRESET, STRAIN_SAMPLE_MS, ShareStrain, type StrainReason } from "./strain.ts";
 import { canPickSpeaker, capturesCallAudio, getMic, getScreen, micConstraints, saveMic, speakerBehindReplayer } from "./media.ts";
-import { PeerLink } from "./peer.ts";
+import { PeerLink, type SendOptions } from "./peer.ts";
 import { AUDIO_MAX_BITRATE, PRESETS } from "./presets.ts";
 import { Signaling } from "./signaling.ts";
 import { StatsSampler, type MediaLabel, type PeerStats } from "./stats.ts";
@@ -40,7 +42,7 @@ import { Board, type BoardContent } from "./board.ts";
 import { voterKey } from "../../shared/votes.ts";
 
 /** "gone": the room no longer exists (expired, deleted by its host, or lost in a server restart). */
-export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone";
+export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone" | "removed";
 
 export interface RemoteView {
   id: MemberId;
@@ -59,6 +61,8 @@ export interface RemoteView {
 /** After two recoveries this close together, a third drop stops recovering: the device keeps dropping. */
 const MIC_FLAP_MS = 10_000;
 const MIC_GONE = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
+
+const removalDropped = (name: string): string => `${name} wasn't removed because the connection dropped. Try again.`;
 
 export interface CallView {
   phase: Phase;
@@ -90,6 +94,8 @@ export interface CallView {
   noticeSeq: number;
   /** You've been talking while muted; shown once per mute. */
   mutedTalking: boolean;
+  /** The browser is holding friends' sound back until the user taps (see hearCall). */
+  audioBlocked: boolean;
   /** Friends who get your share below the quality picked, kept lowered by the browser for 20 s or more. */
   shareStrain: ShareStrainView | null;
   /** Oldest first. Replaced by the room's history on every (re)join. */
@@ -102,6 +108,8 @@ export interface CallView {
 }
 
 export interface BoardView extends BoardContent {
+  canClear: boolean;
+  clearGeneration: number;
   /** A friend changed the board while it was out of sight. */
   unseen: boolean;
   pending: boolean;
@@ -191,7 +199,7 @@ export interface CallOptions {
 
 export class Call {
   private readonly sig: Signaling;
-  private readonly audio = new AudioEngine();
+  private readonly audio = new AudioEngine(() => { if (!this.closed) this.emit(); });
   private readonly sampler = new StatsSampler();
   private readonly remotes = new Map<MemberId, Remote>();
   private readonly senders = new Map<PeerLink, LinkSenders>();
@@ -267,13 +275,14 @@ export class Call {
   private noDisplayAudio = false;
   private callInDisplayAudio = false;
   private audioRevision = 0;
-  private state: MemberState = { muted: false, hasMic: false, share: null };
+  private state: MemberState = { muted: false, hasMic: false, share: null, watching: null };
   private micDeviceId: string | null = null;
   private phase: Phase = "idle";
   private selfId: MemberId | null = null;
   private hostId: MemberId | null = null;
   private locked = false;
   private name = "";
+  private readonly pendingRemovals = new Map<MemberId, { name: string; resolve: (toast: string | null) => void }>();
   private noticeText: string | null = null;
   private noticeSeq = 0;
   /** Every `this.notice = …` goes through here, so a notice raised again gets a new number. */
@@ -318,6 +327,7 @@ export class Call {
   private readonly voterKey: string;
   private boardOpen = false;
   private boardUnseen = false;
+  private boardCanClear = false;
   private boardNoticeSeq = -1;
   /** Pointers, pings and ink over shared screens. Changes reach `draw.subscribe`, not the view. */
   readonly draw = new Draw({
@@ -345,6 +355,10 @@ export class Call {
       open: () => void this.onOpen(),
       message: (msg) => this.onMessage(msg),
       drop: () => {
+        if (this.pendingRemovals.size > 0) {
+          this.notice = [...this.pendingRemovals.values()].map(({ name }) => removalDropped(name)).join(" ");
+          this.cancelRemovals();
+        }
         if (this.phase === "in-call") this.setPhase("reconnecting");
         this.online = false;
         this.board.offline();
@@ -411,6 +425,7 @@ export class Call {
       notice: this.notice,
       noticeSeq: this.noticeSeq,
       mutedTalking: this.mutedTalking,
+      audioBlocked: this.audio.isBlocked,
       shareStrain: this.shareStrain,
       chat: this.chat,
       unread: this.unread,
@@ -418,6 +433,8 @@ export class Call {
       transfers: this.transfers.view(),
       board: {
         ...this.board.content,
+        canClear: this.boardCanClear,
+        clearGeneration: this.board.clearGeneration,
         unseen: this.boardUnseen,
         pending: this.board.pending,
         unsent: this.board.unsent,
@@ -442,6 +459,11 @@ export class Call {
 
   // ---------------------------------------------------------------------------
   // Lifecycle
+
+  /** From a tap: play the friends' sound the browser held back. */
+  hearCall(): void {
+    this.audio.unblock();
+  }
 
   /** Must be called from a user gesture (the Join button) so audio playback is allowed. */
   join(name: string, mic: MediaStream | null, micDeviceId: string | null): void {
@@ -469,6 +491,7 @@ export class Call {
     this.goneTimers.clear();
     navigator.mediaDevices.removeEventListener("devicechange", this.onDeviceChange);
     this.sig.close();
+    this.cancelRemovals();
     for (const pending of [...this.pendingChat]) this.settleChat(pending, true);
     for (const id of [...this.remotes.keys()]) this.dropRemote(id);
     this.transfers.close();
@@ -493,7 +516,7 @@ export class Call {
     this.drops = 0;
     if (!(await this.loadIceServers())) console.warn("could not load ICE servers; using what this tab had");
     // A live tab asks to keep its member id; a fresh page (no selfId yet) never does.
-    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, boardVersion: BOARD_PROTOCOL_VERSION, ...(this.selfId !== null ? { keep: true as const } : {}) });
+    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, boardVersion: BOARD_PROTOCOL_VERSION, boardClear: true, ...(this.selfId !== null ? { keep: true as const } : {}) });
   }
 
   /**
@@ -542,6 +565,8 @@ export class Call {
   private onMessage(msg: ServerMessage): void {
     switch (msg.t) {
       case "joined": {
+        // Requests from before a rejoin got no answer, and may name seats that are gone.
+        this.cancelRemovals();
         const rejoining = this.selfId !== null;
         const sameId = rejoining && msg.you === this.selfId;
         // A rejoin under a new member id: nobody can request the old file cards any more. With the
@@ -605,10 +630,12 @@ export class Call {
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
         // Older servers have no board: it stays empty, and edits stay on this tab.
+        this.boardCanClear = typeof msg.boardCleared === "number";
         if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && typeof msg.boardGeneration === "number") {
           if (this.board.joined(msg.boardEpoch, {
             board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled,
             splitStaging: msg.boardSplitStaging === true,
+            ...(typeof msg.boardCleared === "number" ? { cleared: msg.boardCleared } : {}),
             ...(typeof msg.boardBallotRev === "number" ? { ballotRev: msg.boardBallotRev } : {}),
           })) this.boardUnseen = false;
         }
@@ -648,8 +675,14 @@ export class Call {
         const id = msg.id;
         clearTimeout(this.goneTimers.get(id));
         this.goneTimers.delete(id);
-        if (msg.gone) this.transfers.memberGone(id);
-        else this.startGoneTimer(id);
+        if (msg.gone) {
+          this.transfers.memberGone(id);
+          const removal = this.pendingRemovals.get(id);
+          if (removal) {
+            this.pendingRemovals.delete(id);
+            removal.resolve(`${removal.name} was removed.`);
+          }
+        } else this.startGoneTimer(id);
         if (name !== undefined) this.leaveCue(name);
         this.emit();
         return;
@@ -658,6 +691,7 @@ export class Call {
         const r = this.remotes.get(msg.id);
         if (r) {
           r.info = { ...r.info, state: msg.state };
+          this.updateScreenVideo(r);
           if (msg.state.share) r.shareStreams.add(msg.state.share.streamId);
           // The share's stream id can arrive after its audio track.
           this.applyVolumes(r);
@@ -666,6 +700,8 @@ export class Call {
         return;
       }
       case "room":
+        // Host moved on (the original came back): our removal requests will be refused.
+        if (msg.hostId !== this.selfId) this.cancelRemovals();
         this.hostId = msg.hostId;
         this.locked = msg.locked;
         this.emit();
@@ -710,8 +746,9 @@ export class Call {
         this.board.reply(msg);
         return;
       case "error": {
-        // not_host answers a lock request.
-        if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
+        // not_host answers a lock or removal request. Host action errors don't settle chat sends.
+        if (msg.code === "not_host") this.cancelRemovals();
+        else if (msg.code !== "board_clear_failed" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
           // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
           // the old page), so drop the token and don't let the lobby promise a held seat. The server
@@ -728,6 +765,11 @@ export class Call {
         }
         return;
       }
+      case "removed":
+        // The host took us out: no reconnect, and no resume token for a reload to claim a seat with.
+        this.leave();
+        this.setPhase("removed");
+        return;
       case "pong":
         return;
     }
@@ -780,7 +822,7 @@ export class Call {
       if (this.senders.get(link) !== senders) return; // dropped meanwhile
       if (this.mic && !senders.mic) senders.mic = this.sendMic(link, this.mic);
       if (this.screen && this.state.share && senders.screen.length === 0) {
-        senders.screen = this.sendScreen(link, this.screen, this.state.share.preset);
+        senders.screen = this.sendScreen(link, this.screen, sharePreset(this.state.share), this.watchesMyShare(remote));
         senders.screenAudio = senders.screen.find((t) => t.sender.track?.kind === "audio") ?? null;
       }
     };
@@ -856,6 +898,7 @@ export class Call {
       // they're already back under a new id.
       const ghost = this.isGhost(remote);
       this.dropRemote(remote.info.id);
+      this.forgetRemoval(remote.info.id);
       if (!ghost) this.leaveCue(remote.info.name);
     } else if (this.online) this.replaceLink(remote);
     // Offline: our `joined` builds the new link.
@@ -897,6 +940,7 @@ export class Call {
     clearTimeout(this.goneTimers.get(info.id));
     this.goneTimers.delete(info.id);
     remote.info = info;
+    this.updateScreenVideo(remote);
     remote.away = false;
     remote.lostAt = null;
     if (info.state.share) remote.shareStreams.add(info.state.share.streamId);
@@ -933,13 +977,38 @@ export class Call {
     return track ? link.addTrack(track, mic, { maxBitrate: AUDIO_MAX_BITRATE }) : null;
   }
 
-  private sendScreen(link: PeerLink, screen: MediaStream, presetId: PresetId): RTCRtpTransceiver[] {
-    const preset = PRESETS[presetId];
+  private sendScreen(link: PeerLink, screen: MediaStream, presetId: PresetId, watched: boolean): RTCRtpTransceiver[] {
     return screen.getTracks().map((track) =>
       track.kind === "video"
-        ? link.addTrack(track, screen, { maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate, degradation: preset.degradation })
+        ? link.addTrack(track, screen, screenVideoOptions(presetId, watched))
         : link.addTrack(track, screen, { maxBitrate: AUDIO_MAX_BITRATE }),
     );
+  }
+
+  /**
+   * A friend gets our screen's picture only while our share is on their stage. Its sound goes to
+   * everyone: music from one friend can play under another's shared code. Older clients don't say
+   * what they watch, so they get every share.
+   */
+  private watchesMyShare(remote: Remote): boolean {
+    const watching = remote.info.state.watching;
+    return watching === undefined || watching === this.state.share?.streamId;
+  }
+
+  /** Pause or resume our screen's picture to a friend who changed what they watch, without renegotiating. */
+  private updateScreenVideo(remote: Remote): void {
+    const link = remote.link;
+    const s = link && this.senders.get(link);
+    if (!s || !this.state.share) return;
+    const options = screenVideoOptions(sharePreset(this.state.share), this.watchesMyShare(remote));
+    for (const t of s.screen) if (t !== s.screenAudio) link.setSendOptions(t, options);
+  }
+
+  /** The share on this tab's stage, by stream id: null for none or our own. */
+  setWatching(streamId: string | null): void {
+    if (this.state.watching === streamId) return;
+    this.state = { ...this.state, watching: streamId };
+    this.broadcastState();
   }
 
   // ---------------------------------------------------------------------------
@@ -1191,11 +1260,12 @@ export class Call {
     try { await this.switchShareAudio(this.audioSource); }
     catch { this.audioSource = "browser"; this.notice = "Couldn't open the saved audio source. Choose another source."; }
     if (this.screen !== stream) return;
+    this.state = { ...this.state, share: { streamId: stream.id, ...sharePresetFields(presetId), hasAudio: stream.getAudioTracks().length > 0 } };
     for (const [link, s] of this.senders) {
-      s.screen = this.sendScreen(link, stream, presetId);
+      const remote = this.remotes.get(link.remoteId);
+      s.screen = this.sendScreen(link, stream, presetId, remote !== undefined && this.watchesMyShare(remote));
       s.screenAudio = s.screen.find((t) => t.sender.track?.kind === "audio") ?? null;
     }
-    this.state = { ...this.state, share: { streamId: stream.id, preset: presetId, hasAudio: stream.getAudioTracks().length > 0 } };
     this.watchStrain();
     this.broadcastState();
   }
@@ -1323,7 +1393,7 @@ export class Call {
   }
 
   private async setSharePresetNow(presetId: PresetId, stream: MediaStream | null): Promise<void> {
-    if (!stream || stream !== this.screen || !this.state.share || this.state.share.preset === presetId) return;
+    if (!stream || stream !== this.screen || !this.state.share || sharePreset(this.state.share) === presetId) return;
     const preset = PRESETS[presetId];
     const video = stream.getVideoTracks()[0];
     if (video) {
@@ -1331,11 +1401,8 @@ export class Call {
       video.contentHint = preset.contentHint;
     }
     if (this.screen !== stream || !this.state.share) return;
-    const options = { maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate, degradation: preset.degradation };
-    for (const [link, s] of this.senders) {
-      for (const t of s.screen) if (t !== s.screenAudio) link.setSendOptions(t, options);
-    }
-    this.state = { ...this.state, share: { ...this.state.share, preset: presetId } };
+    this.state = { ...this.state, share: { ...this.state.share, ...sharePresetFields(presetId) } };
+    for (const remote of this.remotes.values()) this.updateScreenVideo(remote);
     // The new quality ramps up from scratch: judge it on its own.
     this.watchStrain();
     this.broadcastState();
@@ -1374,7 +1441,8 @@ export class Call {
         const link = remote.link;
         const s = link ? this.senders.get(link) : undefined;
         const video = s?.screen.find((t) => t !== s.screenAudio && t.sender.track?.kind === "video");
-        if (!link || !video) return;
+        // A paused sender has no picture to lower. The last requested change can have failed.
+        if (!link || !video || video.sender.getParameters().encodings?.[0]?.active === false) return;
         names.set(video, remote.info.name);
         reasons.set(video, undefined);
         // A blip doesn't count either way. A longer outage (the link restarts ICE after 4 s, keeping
@@ -1402,7 +1470,7 @@ export class Call {
       names: strained.viewers.map((t) => names.get(t) ?? "A friend"),
       everyone: strained.viewers.length === reasons.size,
       reason: strained.reason,
-      lower: [...LOWER_PRESET[share.preset]],
+      lower: [...LOWER_PRESET[sharePreset(share)]],
     };
     if (JSON.stringify(next) === JSON.stringify(this.shareStrain)) return;
     this.shareStrain = next;
@@ -1562,6 +1630,44 @@ export class Call {
     this.sig.send({ t: "lock", locked });
   }
 
+  /** Host only. Everyone gets the empty board back as a new generation, like a compaction. */
+  clearBoard(): void {
+    if (!this.boardCanClear) return;
+    if (!this.online) {
+      this.notice = "Reconnect to clear the board.";
+      this.boardNoticeSeq = this.noticeSeq;
+      this.emit();
+      return;
+    }
+    this.sig.send({ t: "board-clear" });
+  }
+
+  /** Resolve with a toast once the server confirms the friend's departure. */
+  async remove(id: MemberId): Promise<string | null> {
+    const name = this.remotes.get(id)?.info.name;
+    if (name === undefined || this.pendingRemovals.has(id)) return null;
+    if (this.phase !== "in-call" || !this.sig.open) {
+      this.notice = removalDropped(name);
+      this.emit();
+      return null;
+    }
+    return new Promise((resolve) => {
+      this.pendingRemovals.set(id, { name, resolve });
+      this.sig.send({ t: "remove", id });
+    });
+  }
+
+  private cancelRemovals(): void {
+    for (const { resolve } of this.pendingRemovals.values()) resolve(null);
+    this.pendingRemovals.clear();
+  }
+
+  /** Their seat went before the server answered (it gives up on them sooner than we do). */
+  private forgetRemoval(id: MemberId): void {
+    this.pendingRemovals.get(id)?.resolve(null);
+    this.pendingRemovals.delete(id);
+  }
+
   /** A friend's voice. Remembered by name, so it survives reconnects and the next call. */
   setVolume(id: MemberId, volume: number): void {
     const r = this.remotes.get(id);
@@ -1609,6 +1715,7 @@ export class Call {
       const remote = this.remotes.get(id);
       if (remote?.away) {
         this.dropRemote(id);
+        this.forgetRemoval(id);
         this.leaveCue(remote.info.name);
         this.emit();
       }
@@ -1724,6 +1831,16 @@ function hasTurn(servers: RTCIceServer[]): boolean {
 
 function savedRoomSounds(): boolean {
   try { return localStorage.getItem("streamroom:room-sounds") !== "off"; } catch { return true; }
+}
+
+function sharePresetFields(quality: PresetId): Pick<ShareState, "preset"> & { quality: PresetId } {
+  return { preset: quality === "saver" ? "text" : quality, quality };
+}
+
+/** How our screen's picture goes to one friend: paused when they aren't watching it. */
+function screenVideoOptions(presetId: PresetId, watched: boolean): SendOptions {
+  const preset = PRESETS[presetId];
+  return { maxBitrate: preset.maxBitrate, maxFramerate: preset.frameRate, degradation: preset.degradation, active: watched };
 }
 
 interface Volumes { voice: number; share: number }

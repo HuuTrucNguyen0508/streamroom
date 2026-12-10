@@ -23,7 +23,7 @@ jobs:
       - name: Shell scripts
         run: |
           bash -n scripts/setup.sh
-          shellcheck scripts/setup.sh scripts/linux-game-audio.sh
+          shellcheck scripts/setup.sh scripts/linux-game-audio.sh scripts/e2e-one.sh
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm cf:typecheck
@@ -43,27 +43,59 @@ jobs:
           done
           curl --fail http://127.0.0.1:18080/healthz
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/ice)" = 403
-      - name: Board and Votes headless e2e
-        run: |
-          pnpm exec playwright install --with-deps chromium
-          for spec in e2e/board.spec.ts e2e/votes.spec.ts; do
-            rooms_dir="$(mktemp -d)"
-            ROOMS_FILE="$rooms_dir/rooms.json" HOST_PASSPHRASE=streamroom-test-only TURN_SECRET="" PORT=8099 bun src/server/main.ts &
-            server_pid=$!
-            trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; rm -rf "$rooms_dir"' EXIT
-            for attempt in $(seq 1 30); do
-              if curl -sf http://127.0.0.1:8099/healthz >/dev/null; then break; fi
-              sleep 0.5
-            done
-            curl --fail http://127.0.0.1:8099/healthz
-            E2E_BASE_URL=http://127.0.0.1:8099 E2E_HOST_PASSPHRASE=streamroom-test-only pnpm exec playwright test "$spec"
-            kill "$server_pid"
-            wait "$server_pid" || true
-            rm -rf "$rooms_dir"
-            trap - EXIT
-          done
       - run: pnpm cf:check
       - run: docker build .
+
+  # Every e2e/*.spec.ts, found here so a new spec can't be left out.
+  e2e-specs:
+    runs-on: ubuntu-latest
+    outputs:
+      specs: ${{ steps.list.outputs.specs }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: |
+          specs="$(find e2e -maxdepth 1 -name '*.spec.ts' -printf '%f\n' | sed 's/\.spec\.ts$//' | sort | jq -Rsc 'split("\n") | map(select(length > 0))')"
+          test "$specs" != "[]"
+          echo "specs=$specs" >> "$GITHUB_OUTPUT"
+
+  # One job per spec, each on its own fresh server. A spec picks its server mode and browsers with
+  # header comments; see scripts/e2e-one.sh.
+  e2e:
+    needs: e2e-specs
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        spec: ${{ fromJSON(needs.e2e-specs.outputs.specs) }}
+    name: e2e (${{ matrix.spec }})
+    env:
+      SPEC: e2e/${{ matrix.spec }}.spec.ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.17.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Install browsers
+        run: |
+          read -ra browsers <<< "$(scripts/e2e-one.sh --browsers "$SPEC")"
+          pnpm exec playwright install --with-deps "${browsers[@]}"
+      - run: scripts/e2e-one.sh "$SPEC"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.spec }}
+          path: test-results/
+          retention-days: 14
 
   glass:
     runs-on: ubuntu-latest

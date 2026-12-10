@@ -8,7 +8,8 @@ export interface StreamStats {
   kind: "audio" | "video";
   label: MediaLabel;
   codec: string | null;
-  /** Channels and clock from the codec entry, e.g. "opus/48000/2". */
+  codecFormat: { mimeType: string | null; clockRate: number | null; channels: number | null } | null;
+  /** Tooltip text, including codec parameters. */
   codecDetail: string | null;
   width: number | null;
   height: number | null;
@@ -84,7 +85,12 @@ export class StatsSampler {
       const bitrateKbps = before && dt > 0 ? Math.max(0, ((bytes - before.bytes) * 8) / dt / 1000) : null;
 
       const codec = typeof r.codecId === "string" ? byId.get(r.codecId) : undefined;
-      const mime = str(codec?.mimeType);
+      const format = codec ? {
+        mimeType: str(codec.mimeType),
+        clockRate: num(codec.clockRate),
+        channels: num(codec.channels),
+      } : null;
+      const fmtp = str(codec?.sdpFmtpLine);
       const packetsLost = num(r.packetsLost) ?? 0;
       const received = num(r.packetsReceived);
       let lossPercent: number | null = null;
@@ -102,8 +108,9 @@ export class StatsSampler {
         direction,
         kind,
         label: labelFor(direction, kind, mid, str(r.trackIdentifier)),
-        codec: mime ? mime.replace(/^(audio|video)\//, "") : null,
-        codecDetail: codec ? `${mime ?? "?"}/${num(codec.clockRate) ?? "?"}${num(codec.channels) ? `/${codec.channels}` : ""}${str(codec.sdpFmtpLine) ? ` ${codec.sdpFmtpLine}` : ""}` : null,
+        codec: format?.mimeType ? format.mimeType.replace(/^(audio|video)\//, "") : null,
+        codecFormat: format,
+        codecDetail: format ? `${format.mimeType ?? "?"}/${format.clockRate ?? "?"}${format.channels ? `/${format.channels}` : ""}${fmtp ? ` ${fmtp}` : ""}` : null,
         width: num(r.frameWidth),
         height: num(r.frameHeight),
         fps: num(r.framesPerSecond),

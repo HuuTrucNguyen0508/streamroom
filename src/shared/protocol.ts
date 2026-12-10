@@ -85,17 +85,38 @@ export function newRoomId(): RoomId {
   return randomId(16) as RoomId;
 }
 
-export const PRESET_IDS = ["text", "motion", "max"] as const;
+/** Lightest first, as the share menu lists them. */
+const LEGACY_PRESET_IDS = ["text", "motion", "max"] as const;
+export const PRESET_IDS = ["saver", ...LEGACY_PRESET_IDS] as const;
 export type PresetId = (typeof PRESET_IDS)[number];
+
+export interface ShareState {
+  streamId: string;
+  /** Fallback for older clients and servers. */
+  preset: (typeof LEGACY_PRESET_IDS)[number];
+  quality?: PresetId;
+  hasAudio: boolean;
+}
+
+/** The preset a share runs at. Tabs read server messages unparsed, so a quality from a newer release falls back. */
+export function sharePreset(share: ShareState): PresetId {
+  return PRESET_IDS.find((id) => id === share.quality) ?? LEGACY_PRESET_IDS.find((id) => id === share.preset) ?? "text";
+}
 
 /** What a member tells the room about itself. Media flows peer-to-peer; this is just presence. */
 export interface MemberState {
   muted: boolean;
   hasMic: boolean;
   /** MediaStream id of the member's screen share (matches the remote stream id), or null. */
-  share: { streamId: string; preset: PresetId; hasAudio: boolean } | null;
+  share: ShareState | null;
   /** Hears nothing from the room (and is muted). Absent from older clients, which means false. */
   deafened?: boolean;
+  /**
+   * The stream id of the friend's share on this member's stage, or null for none or their own. A
+   * sharer sends its screen's picture only to friends watching it. Absent from older clients, which
+   * means every share.
+   */
+  watching?: string | null;
 }
 
 export interface MemberInfo {
@@ -147,16 +168,20 @@ export type ClientMessage =
    * and screen pins still point at it. A reload never sends it: its files and links are gone.
    */
   /** `voter`: the browser's voter secret, shared by its tabs; see `voterKey`. */
-  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string; voter?: string; boardVersion?: number }
+  | { t: "join"; room: RoomId; name: string; resume: string | null; state: MemberState; keep?: true; boardWriter?: string; voter?: string; boardVersion?: number; boardClear?: true }
   | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
+  /** Host only: empty the board for everyone, and drop a kept room's saved copy. */
+  | { t: "board-clear" }
+  /** Host only: take a friend out of the room, as if they pressed Leave. */
+  | { t: "remove"; id: MemberId }
   | { t: "chat"; body: ChatBody }
   | BoardUpdate
   | { t: "ping" };
 
 export type JoinError = "full" | "locked";
-export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | "slow_down";
+export type ErrorCode = JoinError | "bad_request" | "not_joined" | "not_host" | "slow_down" | "board_clear_failed";
 
 /** Groups pieces of one split notes edit so the server validates and commits them atomically. */
 export interface BoardSplit {
@@ -170,7 +195,7 @@ export type BoardRejection = { code: "board_full" | "board_invalid" | "board_upg
 /** The last batch settled for this writer, in the generation it was sent from. */
 export type BoardSettlement = Pick<BoardUpdate, "seq" | "generation"> & ({ code: "ok" } | BoardRejection);
 /** The current Yjs history and the receiving tab's last settled batch. */
-export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null; ballotRev?: number };
+export type BoardSnapshot = { board: string; generation: number; settled: BoardSettlement | null; ballotRev?: number; cleared?: number };
 export type BoardReply =
   | { t: "board-reply"; seq: number; code: "ok"; ballotRev?: number }
   | { t: "board-reply"; seq: number; code: "board_slow_down" }
@@ -182,11 +207,16 @@ export type ServerMessage =
    * `board`: the room's whole board as one update. `boardEpoch` names this room's lifetime: a room
    * that emptied and started again at the same invite has a new one, and a board of its own.
    */
-  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null; boardSplitStaging?: true; boardBallotRev?: number }
+  | { t: "joined"; you: MemberId; resume: string; room: RoomInfo; chat: ChatEntry[]; board: string; boardEpoch: string; boardGeneration: number; boardSettled: BoardSettlement | null; boardSplitStaging?: true; boardBallotRev?: number; boardCleared?: number }
   | { t: "error"; code: ErrorCode; message: string }
   | { t: "member-joined"; member: MemberInfo }
   /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
   | { t: "member-left"; id: MemberId; gone?: true }
+  /**
+   * The host removed you; the socket closes next. Older clients ignore it and reconnect, and their
+   * join is refused as `locked`, which they already treat as the end.
+   */
+  | { t: "removed" }
   | { t: "member-state"; id: MemberId; state: MemberState }
   | { t: "room"; hostId: MemberId | null; locked: boolean }
   | { t: "signal"; from: MemberId; data: SignalData }
@@ -277,20 +307,23 @@ export function parseChatBody(v: unknown): ChatBody | null {
 function parseState(v: unknown): MemberState | null {
   if (!isObject(v)) return null;
   // Older clients also send `music`; extra fields are ignored.
-  const { muted, hasMic, share, deafened } = v;
+  const { muted, hasMic, share, deafened, watching } = v;
   if (typeof muted !== "boolean" || typeof hasMic !== "boolean") return null;
   let parsedShare: MemberState["share"] = null;
   if (share !== null && share !== undefined) {
     if (!isObject(share)) return null;
-    const { streamId, preset, hasAudio } = share;
+    const { streamId, hasAudio } = share;
     if (typeof streamId !== "string" || streamId.length === 0 || streamId.length > 128) return null;
-    if (!PRESET_IDS.includes(preset as PresetId)) return null;
+    const preset = LEGACY_PRESET_IDS.find((id) => id === share.preset);
+    if (preset === undefined) return null;
     if (typeof hasAudio !== "boolean") return null;
-    parsedShare = { streamId, preset: preset as PresetId, hasAudio };
+    const quality = PRESET_IDS.find((id) => id === share.quality);
+    parsedShare = { streamId, preset, hasAudio, ...(quality === undefined ? {} : { quality }) };
   }
   if (deafened !== undefined && typeof deafened !== "boolean") return null;
+  if (watching !== undefined && watching !== null && (typeof watching !== "string" || watching.length === 0 || watching.length > 128)) return null;
   // Deafened always means muted too; a state claiming otherwise is read as not deafened.
-  return { muted, hasMic, share: parsedShare, ...(deafened === true && muted ? { deafened: true } : {}) };
+  return { muted, hasMic, share: parsedShare, ...(deafened === true && muted ? { deafened: true } : {}), ...(watching !== undefined ? { watching } : {}) };
 }
 
 const DESCRIPTION_TYPES = new Set(["offer", "answer", "rollback", "pranswer"]);
@@ -340,7 +373,7 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       if (voter !== undefined && (typeof voter !== "string" || !ID_128_RE.test(voter))) return null;
       if (boardVersion !== undefined && (typeof boardVersion !== "number" || !Number.isSafeInteger(boardVersion) || boardVersion < 1)) return null;
       const resume = typeof v.resume === "string" && TOKEN_RE.test(v.resume) ? v.resume : null;
-      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}), ...(voter ? { voter } : {}), ...(boardVersion !== undefined ? { boardVersion } : {}) };
+      return { t: "join", room: v.room, name, resume, state, ...(v.keep === true ? { keep: true } : {}), ...(boardWriter ? { boardWriter } : {}), ...(voter ? { voter } : {}), ...(boardVersion !== undefined ? { boardVersion } : {}), ...(v.boardClear === true ? { boardClear: true } : {}) };
     }
     case "signal": {
       const data = parseSignal(v.data);
@@ -353,6 +386,10 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     }
     case "lock":
       return typeof v.locked === "boolean" ? { t: "lock", locked: v.locked } : null;
+    case "board-clear":
+      return { t: "board-clear" };
+    case "remove":
+      return isMemberId(v.id) ? { t: "remove", id: v.id } : null;
     case "chat": {
       const body = parseChatBody(v.body);
       return body === null ? null : { t: "chat", body };
