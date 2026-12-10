@@ -85,7 +85,7 @@ test("on a fullscreen share, the newest problem shows, and a repeat shows again"
     const sourceError = "Couldn't open that audio source. Check its permission or choose another input.";
 
     await page.getByRole("button", { name: "Fullscreen" }).click();
-    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe("stage");
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.classList.contains("stage") ?? false)).toBe(true);
     // The browser is fullscreen a moment before the app renders it, and a problem raised in between counts
     // as already seen. Wait for the app's own fullscreen state.
     await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeVisible();
