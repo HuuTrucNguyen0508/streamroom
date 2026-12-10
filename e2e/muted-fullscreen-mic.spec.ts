@@ -129,7 +129,12 @@ test("fullscreen keeps the screen tabs and shows who started sharing", async ({ 
     await tab.click();
     await expect(ben.getByTestId("stage")).toContainText("Cy is sharing");
     expect(await fullscreen()).toBe("stage");
-    // Talking on mute shows on the picture too: the dock is out of sight.
+    // Talking on mute shows on the picture too: the dock is out of sight. Detection from a real mic is the
+    // first test's job. Here three friends play the same steady tone, which the browser's echo and noise
+    // processing on Ben's mic may damp below the talk threshold on a slow machine, so Ben's meter reads talking.
+    await ben.evaluate(() => {
+      (window as unknown as { __streamroom: { talkMeter: { instant(): number } | null } }).__streamroom.talkMeter = { instant: () => 1 };
+    });
     await ben.keyboard.press("m");
     await expect(ben.getByTestId("stage-notes")).toContainText("You're muted. Press M to talk.", { timeout: 5000 });
     await ben.getByRole("button", { name: "Exit fullscreen" }).click();
