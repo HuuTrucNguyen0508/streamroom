@@ -112,12 +112,14 @@ test("three friends: voice, simultaneous screen shares, presets, full room, lock
   await ben.page.getByTestId("share").click();
   await Promise.all([ada.page.getByTestId("preset-text").click(), ben.page.getByTestId("preset-motion").click()]);
 
+  // A friend gets the picture of the share on their stage: Cy picks each tab in turn.
   for (const [viewer, sharer] of [
     [ben, ada],
     [cy, ada],
     [ada, ben],
     [cy, ben],
   ] as const) {
+    if (viewer === cy) await cy.page.getByRole("tab", { name: `${sharer.name}'s screen` }).click();
     await expectGrowing(`${viewer.name} decodes ${sharer.name}'s screen`, async () => find(await stats(viewer), sharer.name, inScreen)?.framesDecoded ?? undefined);
     const v = find(await stats(viewer), sharer.name, inScreen);
     console.log(`${sharer.name} -> ${viewer.name} screen: ${describeVideo(v)}`);
