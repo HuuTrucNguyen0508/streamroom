@@ -54,25 +54,29 @@ async function nextOf<T extends ServerMessage["t"]>(client: Client, type: T): Pr
   throw new Error(`did not receive ${type}`);
 }
 
+function startWorker() {
+  // wrangler.jsonc serves ./dist/web as assets and refuses to start without it; tests run before the build in CI.
+  mkdirSync("dist/web", { recursive: true });
+  return unstable_startWorker({
+    entrypoint: "src/cloudflare/worker.ts",
+    compatibilityDate: "2026-11-07",
+    bindings: {
+      ROOMS: { type: "durable_object_namespace", class_name: "Room" },
+      PERMANENT_ROOMS: { type: "durable_object_namespace", class_name: "PermanentRooms" },
+    },
+    dev: {
+      server: { hostname: "127.0.0.1", port: 0 },
+      inspector: false,
+      liveReload: false,
+      persist: false,
+      logLevel: "error",
+    },
+  });
+}
+
 describe("Cloudflare Durable Object board WebSocket", () => {
   it("delivers a board update, returns its receipt, and restores snapshot + receipt on reconnect", async () => {
-    // wrangler.jsonc serves ./dist/web as assets and refuses to start without it; tests run before the build in CI.
-    mkdirSync("dist/web", { recursive: true });
-    const worker = await unstable_startWorker({
-      entrypoint: "src/cloudflare/worker.ts",
-      compatibilityDate: "2026-11-07",
-      bindings: {
-        ROOMS: { type: "durable_object_namespace", class_name: "Room" },
-        PERMANENT_ROOMS: { type: "durable_object_namespace", class_name: "PermanentRooms" },
-      },
-      dev: {
-        server: { hostname: "127.0.0.1", port: 0 },
-        inspector: false,
-        liveReload: false,
-        persist: false,
-        logLevel: "error",
-      },
-    });
+    const worker = await startWorker();
     const openClients: Client[] = [];
     try {
       await worker.ready;
@@ -252,4 +256,43 @@ describe("Cloudflare Durable Object board WebSocket", () => {
       rmSync(persist, { recursive: true, force: true });
     }
   });
+});
+
+describe("Cloudflare Durable Object removal", () => {
+  it("removes a friend on the host's word, closes their socket, and turns their token away", async () => {
+    const worker = await startWorker();
+    const openClients: Client[] = [];
+    try {
+      await worker.ready;
+      const base = (await worker.url).href.replace(/\/$/, "");
+      const created = await fetch(`${base}/api/rooms`, { method: "POST", headers: { Origin: base, "Content-Type": "application/json" }, body: "{}" });
+      const { id: room } = (await created.json()) as { id: RoomId };
+      const wsUrl = `${base.replace(/^http/, "ws")}/ws?room=${room}`;
+      const enter = async (name: string, resume: string | null = null) => {
+        const client = await connect(wsUrl);
+        openClients.push(client);
+        client.ws.send(JSON.stringify({ t: "join", room, name, resume, state, keep: resume !== null ? true : undefined }));
+        return client;
+      };
+      const ada = await enter("Ada");
+      await nextOf(ada, "joined");
+      const ben = await enter("Ben");
+      const benJoined = await nextOf(ben, "joined");
+      await nextOf(ada, "member-joined");
+
+      const benClosed = new Promise<number>((resolve) => ben.ws.once("close", (code) => resolve(code)));
+      ada.ws.send(JSON.stringify({ t: "remove", id: benJoined.you }));
+      expect(await nextOf(ben, "removed")).toEqual({ t: "removed" });
+      expect(await benClosed).toBe(4000);
+      expect(await nextOf(ada, "member-left")).toEqual({ t: "member-left", id: benJoined.you, gone: true });
+
+      // An older client reconnects with its token; it hears "locked", which it already treats as the end.
+      const back = await enter("Ben", benJoined.resume);
+      expect(await back.next()).toEqual({ t: "removed" });
+      expect(await back.next()).toEqual({ t: "error", code: "locked", message: "The host removed you from the room." });
+    } finally {
+      for (const c of openClients) await c.close();
+      await worker.dispose();
+    }
+  }, 30_000);
 });

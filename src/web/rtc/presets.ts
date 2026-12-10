@@ -16,6 +16,17 @@ export interface SharePreset {
 }
 
 export const PRESETS: Record<PresetId, SharePreset> = {
+  saver: {
+    id: "saver",
+    label: "Saver",
+    hint: "Light on upload, up to 720p at 30 fps",
+    width: 1280,
+    height: 720,
+    frameRate: 30,
+    contentHint: "detail",
+    degradation: "balanced",
+    maxBitrate: 2_500_000,
+  },
   text: {
     id: "text",
     label: "Text and code",

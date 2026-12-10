@@ -662,6 +662,11 @@ select.input {
   font-size: 0.9375rem;
 }
 
+.banner .btn {
+  flex: none;
+  white-space: nowrap;
+}
+
 .banner-error {
   grid-area: error;
   color: var(--flare);
@@ -712,17 +717,18 @@ select.input {
   place-items: center;
 }
 
-/* Fullscreen takes the whole stage: the picture, and the screen tabs under it. */
-.stage:fullscreen {
+/* Fullscreen takes the whole stage: the picture, and the screen tabs under it. A class, not
+   :fullscreen, so older iPads on the prefixed API get it too. */
+.stage.is-full {
   gap: 0.5rem;
   background: #000;
 }
 
-.stage:fullscreen .switcher {
+.stage.is-full .switcher {
   margin-bottom: 0.5rem;
 }
 
-.stage:fullscreen .stage-frame {
+.stage.is-full .stage-frame {
   border-radius: 0;
   box-shadow: none;
 }
@@ -961,6 +967,7 @@ select.input {
 .seat {
   --level: 0;
   --face: 112px;
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1047,6 +1054,23 @@ select.input {
 .seat-meta {
   font-size: 0.8125rem;
   color: var(--dust);
+}
+
+/* Quiet until wanted: the check that follows carries the weight. */
+.seat-remove {
+  justify-self: center;
+  min-height: 26px;
+  margin-top: 0.1rem;
+  font-size: 0.8125rem;
+}
+
+.has-stage .seat-remove {
+  justify-self: start;
+}
+
+.seat-remove:hover:not(:disabled),
+.seat-remove[aria-expanded="true"] {
+  color: var(--flare);
 }
 
 .seat-volume input {
@@ -1330,6 +1354,32 @@ select.input {
   margin-bottom: 0.5rem;
 }
 
+.stats-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.stats-manual {
+  display: grid;
+  gap: 0.4rem;
+  margin-bottom: 0.75rem;
+}
+
+.stats-manual-hint {
+  font-size: 0.8125rem;
+  color: var(--dust);
+}
+
+.stats-manual-text {
+  width: 100%;
+  min-height: 9rem;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
 .stats-title {
   font-size: 1.0625rem;
   font-weight: 700;
@@ -1424,6 +1474,15 @@ select.input {
   color: var(--flare);
 }
 
+/* A seat's check opens over the seat itself, not off to one side like Leave's. */
+.menu.seat-confirm {
+  left: 50%;
+  right: auto;
+  translate: -50% 0;
+  width: min(300px, calc(100vw - 2rem));
+  text-align: left;
+}
+
 /* --------------------------------------------------------------- narrow */
 
 @media (max-width: 860px) {
@@ -1491,6 +1550,21 @@ select.input {
 
   .has-stage .seat-volume input {
     width: 100%;
+  }
+}
+
+/* Seats sit near the screen's edges here, so the check centres on the screen instead of its seat. */
+@media (max-width: 720px) {
+  .menu.seat-confirm {
+    position: fixed;
+    top: 50%;
+    bottom: auto;
+    left: 1rem;
+    right: 1rem;
+    translate: 0 -50%;
+    width: auto;
+    max-width: 320px;
+    margin-inline: auto;
   }
 }
 

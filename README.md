@@ -159,7 +159,9 @@ The icons in `src/web/public` are rendered from `icon.svg`. After you change it,
 
 ## Browser limits
 
-Use a desktop Chromium browser for screen capture. Chrome on Windows can share system audio. On Linux, Chrome can capture tab audio but cannot capture whole-system audio through the screen picker. On macOS with Chrome 141 or later, enable system audio when offered. Select a browser tab and enable its audio option in the picker. Available sources depend on the browser and operating system. Mobile browsers can join voice and view shares, but screen capture support varies.
+Use a desktop Chromium browser for screen capture. Chrome on Windows can share system audio. On Linux, Chrome can capture tab audio but cannot capture whole-system audio through the screen picker. On macOS with Chrome 141 or later, enable system audio when offered. Select a browser tab and enable its audio option in the picker. Available sources depend on the browser and operating system.
+
+Phones and tablets can talk, chat, draw and watch, but their browsers can't capture the screen, so there's no Share button on them. **Share invite link** opens the phone's share sheet. The screen stays on while you're in a call. If the phone holds back friends' sound (it can after a while in the background), a note says so; tap **Play sound**. On iPhone, Fullscreen opens the picture in Safari's own player, without marks.
 
 Media travels between peers, directly or through TURN. The signaling server forwards negotiation messages. Links are bearer access, and the app does not provide identity verification. TURN credentials expire after 12 hours by default. The call fetches new ones at three quarters of that time and hands them to its live connections, so a long call can still recover through the relay.
 

@@ -14,6 +14,7 @@ import {
   parseFileMeta,
   parseSeats,
   roomIdFromInvite,
+  sharePreset,
 } from "../src/shared/protocol.ts";
 
 const state = { muted: false, hasMic: true, share: null };
@@ -69,6 +70,37 @@ describe("parseClientMessage", () => {
       JSON.stringify({ t: "lock", locked: "yes" }),
     ];
     for (const raw of bad) expect(parseClientMessage(raw), raw).toBeNull();
+  });
+
+  const legacyShare = { streamId: "s", preset: "text", hasAudio: false } as const;
+  const parseShare = (share: unknown) => parseClientMessage(JSON.stringify({ t: "state", state: { ...state, share } }));
+
+  it("preserves a legacy share and reads its fallback preset", () => {
+    expect(parseShare(legacyShare)).toEqual({ t: "state", state: { ...state, share: legacyShare } });
+    expect(sharePreset(legacyShare)).toBe("text");
+  });
+
+  it("preserves an exact quality and prefers it over the legacy preset", () => {
+    const share = { ...legacyShare, quality: "saver" } as const;
+    expect(parseShare(share)).toEqual({ t: "state", state: { ...state, share } });
+    expect(parseShare({ ...legacyShare, quality: "text" })).toEqual({ t: "state", state: { ...state, share: { ...legacyShare, quality: "text" } } });
+    expect(sharePreset(share)).toBe("saver");
+  });
+
+  it("reads a share from a newer release, which tabs see unparsed, at a preset this build knows", () => {
+    expect(sharePreset({ ...legacyShare, quality: "ultra" } as unknown as typeof legacyShare)).toBe("text");
+    expect(sharePreset({ ...legacyShare, preset: "max", quality: "ultra" } as unknown as typeof legacyShare)).toBe("max");
+    expect(sharePreset({ ...legacyShare, preset: "hyper" } as unknown as typeof legacyShare)).toBe("text");
+  });
+
+  it("drops unknown optional quality values and keeps the share", () => {
+    for (const quality of ["ultra", 1, null]) {
+      expect(parseShare({ ...legacyShare, quality })).toEqual({ t: "state", state: { ...state, share: legacyShare } });
+    }
+  });
+
+  it("rejects Saver in the legacy preset field", () => {
+    expect(parseShare({ ...legacyShare, preset: "saver", quality: "saver" })).toBeNull();
   });
 
   it("rejects oversized messages", () => {
@@ -186,6 +218,28 @@ describe("deafened state", () => {
   });
 });
 
+describe("watching state", () => {
+  const state = { muted: false, hasMic: true, share: null };
+  const parse = (extra: object) => {
+    const msg = parseClientMessage(JSON.stringify({ t: "state", state: { ...state, ...extra } }));
+    return msg?.t === "state" ? msg.state : null;
+  };
+  it("passes a stream id or null through, and leaves it out when missing (an older client)", () => {
+    expect(parse({ watching: "{5f0c-stream}" })).toEqual({ ...state, watching: "{5f0c-stream}" });
+    expect(parse({ watching: null })).toEqual({ ...state, watching: null });
+    expect(parse({})).toEqual(state);
+    expect(parse({})).not.toHaveProperty("watching");
+  });
+  it("rejects a watching that isn't a stream id", () => {
+    for (const watching of [7, true, {}, ["x"], "", "x".repeat(129)]) expect(parse({ watching })).toBeNull();
+    expect(parse({ watching: "x".repeat(128) })).toEqual({ ...state, watching: "x".repeat(128) });
+  });
+  it("keeps it through a join", () => {
+    const msg = parseClientMessage(JSON.stringify({ t: "join", room: "AAAAAAAAAAAAAAAAAAAAAA", name: "Ada", resume: null, state: { ...state, watching: "s1" } }));
+    expect(msg).toMatchObject({ t: "join", state: { watching: "s1" } });
+  });
+});
+
 describe("kept ids and sessions", () => {
   const state = { muted: false, hasMic: true, share: null };
   it("reads join.keep only when it is exactly true", () => {
@@ -198,6 +252,16 @@ describe("kept ids and sessions", () => {
     const sig = (session: unknown) => parseClientMessage(JSON.stringify({ t: "signal", to: "member0001", data: { candidate: { candidate: "x" } }, session }));
     expect(sig("session0001")).toMatchObject({ session: "session0001" });
     expect(sig("../bad")).not.toHaveProperty("session");
+  });
+});
+
+describe("remove", () => {
+  it("names a member id and nothing else", () => {
+    expect(parseClientMessage(JSON.stringify({ t: "remove", id: "abcdefgh12" }))).toEqual({ t: "remove", id: "abcdefgh12" });
+    expect(parseClientMessage(JSON.stringify({ t: "remove", id: "abcdefgh12", extra: 1 }))).toEqual({ t: "remove", id: "abcdefgh12" });
+    for (const id of [undefined, null, 3, "", "short", "has spaces in it", "x".repeat(33)]) {
+      expect(parseClientMessage(JSON.stringify({ t: "remove", id }))).toBeNull();
+    }
   });
 });
 

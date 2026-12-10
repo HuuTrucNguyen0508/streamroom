@@ -65,6 +65,13 @@ function InCall({ call, permanent }: { call: Call; permanent: boolean }) {
       </Notice>
     );
   }
+  if (view.phase === "removed") {
+    return (
+      <Notice title="The host removed you from the room." body="You're no longer in the call. If it was a mistake, ask the host to let you back in.">
+        <a class="btn btn-primary" href="/">Start a new room</a>
+      </Notice>
+    );
+  }
   if (view.phase === "left") {
     return (
       <Notice title="You left the room." body={permanent ? "This is a kept room: the link works until the host deletes it." : "Your invite stays valid for 1 hour after everyone leaves."}>

@@ -1,4 +1,8 @@
 // End-to-end: chat over signaling and files peer-to-peer, in real headless browsers.
+// e2e-server: nopass
+// e2e-browsers: chromium firefox
+// It creates a room per test (over the server's 8 host logins a minute), so its server runs without a
+// passphrase and it never logs in. One test sends files between Chromium and Firefox.
 
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
