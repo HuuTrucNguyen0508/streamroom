@@ -204,6 +204,9 @@ test("leaving withdraws open votes, and a refused 10th vote restores the form", 
 
   await startVote(ada, "Ada's tenth?", ["Alpha", "Beta"]);
   await expect(ada.getByTestId("vote")).toHaveCount(10);
+  // Ada's count is optimistic, and her board sends after a short debounce. Ben's queued vote must not
+  // reach the server first: wait until the server has accepted hers (her queue drains only on its "ok").
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { unsent: boolean } } }).__streamroom.board.unsent)).toBe(false);
   await release(ben);
   await expect(ben.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
 
