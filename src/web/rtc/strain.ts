@@ -19,10 +19,11 @@ const SHOW_AT = 8;
 const HIDE_AT = 5;
 
 /**
- * The lighter presets to offer from each one. Max serves both games and code, so it offers both:
- * Motion keeps 60 fps, Text and code keeps text sharp. Text and code is the lightest.
+ * The lighter presets to offer from each one, nearest first. Max serves both games and code, so it
+ * offers both: Motion keeps 60 fps, Text and code keeps text sharp. Motion offers Text and code, then
+ * Saver for an upload that can't carry 1440p. Saver is the lightest.
  */
-export const LOWER_PRESET: Record<PresetId, readonly PresetId[]> = { max: ["motion", "text"], motion: ["text"], text: [] };
+export const LOWER_PRESET: Record<PresetId, readonly PresetId[]> = { max: ["motion", "text"], motion: ["text", "saver"], text: ["saver"], saver: [] };
 
 export interface Strained<K> {
   /** Viewers whose share is lowered, in the order first seen. */

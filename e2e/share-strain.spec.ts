@@ -47,9 +47,29 @@ test("the share-strain note: its step-down, and keyboard focus when it goes away
     await expect(note.getByRole("button", { name: /^Switch to/ })).toHaveText(["Switch to Motion and games", "Switch to Text and code"]);
     await page.getByTestId("share-strain-motion").click();
     await expect(page.getByText("You are sharing")).toBeVisible();
-    await expect.poll(() => page.evaluate(() => (window as unknown as { __streamroom: { view: { self: { share: { preset: string } | null } } } }).__streamroom.view.self.share?.preset)).toBe("motion");
+    const stagePreset = page.locator(".stage-preset");
+    await expect(stagePreset).toHaveText("Motion and games");
     await expect(note).toHaveCount(0);
     await expect(page.getByTestId("share-quality")).toBeFocused();
+
+    // From Motion, Text and code comes first, then Saver.
+    const strainAt = (lower: string[]) => page.evaluate((l) => {
+      const call = (window as unknown as { __streamroom: { shareStrain: unknown; emit(): void } }).__streamroom;
+      call.shareStrain = { names: ["Ben"], everyone: true, reason: "bandwidth", lower: l };
+      call.emit();
+    }, lower);
+    await strainAt(["text", "saver"]);
+    await expect(note.getByRole("button", { name: /^Switch to/ })).toHaveText(["Switch to Text and code", "Switch to Saver"]);
+    await page.getByTestId("share-strain-text").click();
+    await expect(stagePreset).toHaveText("Text and code");
+
+    // From Text and code, Saver is the one way down.
+    await strainAt(["saver"]);
+    await expect(note.getByRole("button", { name: /^Switch to/ })).toHaveText(["Switch to Saver"]);
+    await expect(page.getByTestId("share-strain-saver")).toHaveClass(/btn-primary/);
+    await page.getByTestId("share-strain-saver").click();
+    await expect(stagePreset).toHaveText("Saver");
+    await expect(note).toHaveCount(0);
   } finally {
     await context.close();
   }
@@ -85,7 +105,10 @@ test("on a fullscreen share, the newest problem shows, and a repeat shows again"
     const sourceError = "Couldn't open that audio source. Check its permission or choose another input.";
 
     await page.getByRole("button", { name: "Fullscreen" }).click();
-    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe("stage");
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.classList.contains("stage") ?? false)).toBe(true);
+    // The browser is fullscreen a moment before the app renders it, and a problem raised in between counts
+    // as already seen. Wait for the app's own fullscreen state.
+    await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeVisible();
     const notes = page.getByTestId("stage-notes");
     await pickSource();
     await expect(notes).toHaveText(sourceError);

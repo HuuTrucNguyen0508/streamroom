@@ -660,6 +660,11 @@ select.input {
   font-size: 0.9375rem;
 }
 
+.banner .btn {
+  flex: none;
+  white-space: nowrap;
+}
+
 .banner-error {
   grid-area: error;
   color: var(--flare);
@@ -710,17 +715,18 @@ select.input {
   place-items: center;
 }
 
-/* Fullscreen takes the whole stage: the picture, and the screen tabs under it. */
-.stage:fullscreen {
+/* Fullscreen takes the whole stage: the picture, and the screen tabs under it. A class, not
+   :fullscreen, so older iPads on the prefixed API get it too. */
+.stage.is-full {
   gap: 0.5rem;
   background: #000;
 }
 
-.stage:fullscreen .switcher {
+.stage.is-full .switcher {
   margin-bottom: 0.5rem;
 }
 
-.stage:fullscreen .stage-frame {
+.stage.is-full .stage-frame {
   border-radius: 0;
   box-shadow: none;
 }
