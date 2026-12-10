@@ -92,6 +92,8 @@ export interface CallView {
   noticeSeq: number;
   /** You've been talking while muted; shown once per mute. */
   mutedTalking: boolean;
+  /** The browser is holding friends' sound back until the user taps (see hearCall). */
+  audioBlocked: boolean;
   /** Friends who get your share below the quality picked, kept lowered by the browser for 20 s or more. */
   shareStrain: ShareStrainView | null;
   /** Oldest first. Replaced by the room's history on every (re)join. */
@@ -189,7 +191,7 @@ export interface CallOptions {
 
 export class Call {
   private readonly sig: Signaling;
-  private readonly audio = new AudioEngine();
+  private readonly audio = new AudioEngine(() => { if (!this.closed) this.emit(); });
   private readonly sampler = new StatsSampler();
   private readonly remotes = new Map<MemberId, Remote>();
   private readonly senders = new Map<PeerLink, LinkSenders>();
@@ -402,6 +404,7 @@ export class Call {
       notice: this.notice,
       noticeSeq: this.noticeSeq,
       mutedTalking: this.mutedTalking,
+      audioBlocked: this.audio.isBlocked,
       shareStrain: this.shareStrain,
       chat: this.chat,
       unread: this.unread,
@@ -433,6 +436,11 @@ export class Call {
 
   // ---------------------------------------------------------------------------
   // Lifecycle
+
+  /** From a tap: play the friends' sound the browser held back. */
+  hearCall(): void {
+    this.audio.unblock();
+  }
 
   /** Must be called from a user gesture (the Join button) so audio playback is allowed. */
   join(name: string, mic: MediaStream | null, micDeviceId: string | null): void {

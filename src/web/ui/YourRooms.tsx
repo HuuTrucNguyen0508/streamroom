@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { cleanName, isRoomId, parseSeats, type RoomId, type RoomPeek } from "../../shared/protocol.ts";
+import { shareLink, usesShareSheet } from "./device.ts";
 
 /** A kept room this browser has joined, so the start page (and the installed app) can reopen it. */
 export interface SavedRoom { id: RoomId; seats: number; name: string | null; joinedAt: number }
@@ -86,7 +87,9 @@ export function YourRooms({ host }: { host: boolean }) {
   if (rows.length === 0) return null;
 
   const link = (id: RoomId) => `${location.origin}/r/${id}`;
+  const shareSheet = usesShareSheet();
   const copy = async (id: RoomId) => {
+    if (shareSheet && (await shareLink(link(id))) !== "failed") return;
     try {
       await navigator.clipboard.writeText(link(id));
       setCopied(id);
@@ -133,7 +136,7 @@ export function YourRooms({ host }: { host: boolean }) {
                 </div>
               ) : (
                 <div class="room-more">
-                  <button class="btn btn-ghost btn-sm" onClick={() => void copy(row.id)}>{copied === row.id ? "Link copied" : "Copy link"}</button>
+                  <button class="btn btn-ghost btn-sm" onClick={() => void copy(row.id)}>{copied === row.id ? "Link copied" : shareSheet ? "Share link" : "Copy link"}</button>
                   {host
                     ? <button class="btn btn-ghost btn-sm" onClick={() => setConfirming(row.id)}>Delete</button>
                     : <button class="btn btn-ghost btn-sm" onClick={() => drop(row.id)}>Forget</button>}
