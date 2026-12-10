@@ -232,6 +232,7 @@ export class Board {
   private staging = new Y.Doc();
   private epoch: string | null = null;
   private generation = 0;
+  private cleared = 0;
   private online = false;
   private queue: QueuedUpdate[] = [];
   private queuedBytes = 0;
@@ -258,6 +259,10 @@ export class Board {
 
   get content(): BoardContent {
     return this.snapshot;
+  }
+
+  get clearGeneration(): number {
+    return this.cleared;
   }
 
   get pending(): boolean {
@@ -341,16 +346,18 @@ export class Board {
       this.epoch = epoch;
       this.rebase(snapshot, !first, true);
       if (lostEdits) this.options.notice("The room restarted before your board changes were shared.");
-    } else if (snapshot.generation !== this.generation
-      || (settled !== null && settled.code !== "ok")
-      || hasUncertainBallot
-      || hasIncompleteSplit
-      || hasUnsupportedSplit
-      || (this.queue.length > 0 && this.needsTargetRebase(snapshot))) {
-      this.rebase(snapshot);
-    } else {
-      if (snapshot.ballotRev !== undefined) this.ballotRev = snapshot.ballotRev;
-      this.receive(snapshot.board);
+    } else if (!this.applyClear(snapshot)) {
+      if (snapshot.generation !== this.generation
+        || (settled !== null && settled.code !== "ok")
+        || hasUncertainBallot
+        || hasIncompleteSplit
+        || hasUnsupportedSplit
+        || (this.queue.length > 0 && this.needsTargetRebase(snapshot))) {
+        this.rebase(snapshot);
+      } else {
+        if (snapshot.ballotRev !== undefined) this.ballotRev = snapshot.ballotRev;
+        this.receive(snapshot.board);
+      }
     }
     this.flush();
     return reset;
@@ -391,7 +398,7 @@ export class Board {
 
   receiveSnapshot(snapshot: BoardSnapshot): void {
     if (snapshot.generation <= this.generation) return;
-    this.rebase(snapshot, false, false, true);
+    if (!this.applyClear(snapshot)) this.rebase(snapshot, false, false, true);
     this.schedule(0);
   }
 
@@ -412,10 +419,18 @@ export class Board {
       this.trackPending();
       this.schedule(0);
     } else {
-      this.rebase(reply);
+      if (!this.applyClear(reply)) this.rebase(reply);
       this.schedule(0);
     }
     if (wasPending !== this.pending || wasUnsent !== this.unsent) this.options.changed(false);
+  }
+
+  private applyClear(snapshot: BoardSnapshot): boolean {
+    if ((snapshot.cleared ?? 0) <= this.cleared) return false;
+    const hadEdits = this.unsent;
+    this.rebase(snapshot, true, false);
+    this.options.notice(hadEdits ? "The host cleared the board. Your pending edits were discarded." : "The host cleared the board.");
+    return true;
   }
 
   private rebase(snapshot: BoardSnapshot, drop = false, baseline = drop, liveSnapshot = false): void {
@@ -468,6 +483,7 @@ export class Board {
     this.staging = new Y.Doc();
     Y.applyUpdate(this.staging, bytes);
     this.generation = snapshot.generation;
+    this.cleared = snapshot.cleared ?? 0;
     this.queue = [];
     this.queuedBytes = 0;
     this.batch = null;

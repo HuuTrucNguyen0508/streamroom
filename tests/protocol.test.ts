@@ -261,6 +261,16 @@ describe("kept ids and sessions", () => {
   });
 });
 
+describe("remove", () => {
+  it("names a member id and nothing else", () => {
+    expect(parseClientMessage(JSON.stringify({ t: "remove", id: "abcdefgh12" }))).toEqual({ t: "remove", id: "abcdefgh12" });
+    expect(parseClientMessage(JSON.stringify({ t: "remove", id: "abcdefgh12", extra: 1 }))).toEqual({ t: "remove", id: "abcdefgh12" });
+    for (const id of [undefined, null, 3, "", "short", "has spaces in it", "x".repeat(33)]) {
+      expect(parseClientMessage(JSON.stringify({ t: "remove", id }))).toBeNull();
+    }
+  });
+});
+
 describe("isDeliberateLeave", () => {
   it("is Leave (1000/bye) or a closed or reloaded tab (1001), never a drop", () => {
     expect(isDeliberateLeave(1000, "bye")).toBe(true);

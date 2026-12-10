@@ -1423,6 +1423,59 @@ describe("links that outlive a signaling drop", () => {
     return call;
   };
 
+  it("confirms a removal only when that friend is gone", async () => {
+    const call = start(dana, eli);
+    const confirmed = vi.fn();
+    const removal = call.remove(dana.id).then(confirmed);
+    expect(signal.sent).toContainEqual({ t: "remove", id: dana.id });
+
+    signal.events!.message({ t: "member-left", id: dana.id });
+    signal.events!.message({ t: "member-left", id: eli.id, gone: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirmed).not.toHaveBeenCalled();
+
+    signal.events!.message({ t: "member-left", id: dana.id, gone: true });
+    await removal;
+    expect(confirmed).toHaveBeenCalledExactlyOnceWith("Dana was removed.");
+  });
+
+  it("fails an unconfirmed removal on a drop and lets the host retry after reconnecting", async () => {
+    const call = start(dana);
+    const removal = call.remove(dana.id);
+    signal.events!.drop();
+    expect(await removal).toBeNull();
+    expect(call.view.notice).toBe("Dana wasn't removed because the connection dropped. Try again.");
+
+    expect(await call.remove(dana.id)).toBeNull();
+    expect(signal.sent.filter((message) => message.t === "remove")).toHaveLength(1);
+
+    signal.events!.message({ t: "joined", you: member, resume: "token2", chat: [], board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, room: { hostId: member, locked: false, members: [me, dana] } });
+    const retry = call.remove(dana.id);
+    expect(signal.sent.filter((message) => message.t === "remove")).toHaveLength(2);
+    signal.events!.message({ t: "member-left", id: dana.id, gone: true });
+    expect(await retry).toBe("Dana was removed.");
+  });
+
+  it("lets go of a removal when the friend's seat runs out before the server answers", async () => {
+    const call = start(dana);
+    signal.events!.message({ t: "member-left", id: dana.id });
+    const removal = call.remove(dana.id);
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(await removal).toBeNull();
+    signal.events!.message({ t: "member-joined", member: dana });
+    const retry = call.remove(dana.id);
+    expect(signal.sent.filter((message) => message.t === "remove")).toHaveLength(2);
+    signal.events!.message({ t: "member-left", id: dana.id, gone: true });
+    expect(await retry).toBe("Dana was removed.");
+  });
+
+  it("lets go of a removal when host passes to someone else", async () => {
+    const call = start(dana);
+    const removal = call.remove(dana.id);
+    signal.events!.message({ t: "room", hostId: eli.id, locked: false });
+    expect(await removal).toBeNull();
+  });
+
   it("keeps a friend's link through their blip, with no tones, and drops them once the grace runs out", async () => {
     const call = start(dana);
     const [pc] = pcs();
@@ -1944,5 +1997,20 @@ describe("board", () => {
     expect(call.view.board.unsent).toBe(true);
     signal.events!.message({ t: "board-reply", seq: sent.seq, code: "ok" });
     expect(call.view.board.unsent).toBe(false);
+  });
+
+  it("notices instead of silently dropping board-clear while offline", () => {
+    const call = new Call("AAAAAAAAAAAAAAAAAAAAAA" as RoomId, { relayOnly: false });
+    signal.events!.message({
+      t: "joined", you: member, resume: "token", chat: [],
+      board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, boardCleared: 0,
+      room: { hostId: member, locked: false, members: [] },
+    });
+    expect(call.view.board.canClear).toBe(true);
+    signal.sent = [];
+    signal.events!.drop();
+    call.clearBoard();
+    expect(signal.sent).toEqual([]);
+    expect(call.view.board.notice).toBe("Reconnect to clear the board.");
   });
 });

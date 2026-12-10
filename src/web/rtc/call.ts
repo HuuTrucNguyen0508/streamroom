@@ -42,7 +42,7 @@ import { Board, type BoardContent } from "./board.ts";
 import { voterKey } from "../../shared/votes.ts";
 
 /** "gone": the room no longer exists (expired, deleted by its host, or lost in a server restart). */
-export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone";
+export type Phase = "idle" | "connecting" | "in-call" | "reconnecting" | "full" | "locked" | "left" | "gone" | "removed";
 
 export interface RemoteView {
   id: MemberId;
@@ -61,6 +61,8 @@ export interface RemoteView {
 /** After two recoveries this close together, a third drop stops recovering: the device keeps dropping. */
 const MIC_FLAP_MS = 10_000;
 const MIC_GONE = "Your microphone disconnected. Plug it back in, then choose Turn on mic.";
+
+const removalDropped = (name: string): string => `${name} wasn't removed because the connection dropped. Try again.`;
 
 export interface CallView {
   phase: Phase;
@@ -106,6 +108,8 @@ export interface CallView {
 }
 
 export interface BoardView extends BoardContent {
+  canClear: boolean;
+  clearGeneration: number;
   /** A friend changed the board while it was out of sight. */
   unseen: boolean;
   pending: boolean;
@@ -278,6 +282,7 @@ export class Call {
   private hostId: MemberId | null = null;
   private locked = false;
   private name = "";
+  private readonly pendingRemovals = new Map<MemberId, { name: string; resolve: (toast: string | null) => void }>();
   private noticeText: string | null = null;
   private noticeSeq = 0;
   /** Every `this.notice = …` goes through here, so a notice raised again gets a new number. */
@@ -322,6 +327,7 @@ export class Call {
   private readonly voterKey: string;
   private boardOpen = false;
   private boardUnseen = false;
+  private boardCanClear = false;
   private boardNoticeSeq = -1;
   /** Pointers, pings and ink over shared screens. Changes reach `draw.subscribe`, not the view. */
   readonly draw = new Draw({
@@ -349,6 +355,10 @@ export class Call {
       open: () => void this.onOpen(),
       message: (msg) => this.onMessage(msg),
       drop: () => {
+        if (this.pendingRemovals.size > 0) {
+          this.notice = [...this.pendingRemovals.values()].map(({ name }) => removalDropped(name)).join(" ");
+          this.cancelRemovals();
+        }
         if (this.phase === "in-call") this.setPhase("reconnecting");
         this.online = false;
         this.board.offline();
@@ -423,6 +433,8 @@ export class Call {
       transfers: this.transfers.view(),
       board: {
         ...this.board.content,
+        canClear: this.boardCanClear,
+        clearGeneration: this.board.clearGeneration,
         unseen: this.boardUnseen,
         pending: this.board.pending,
         unsent: this.board.unsent,
@@ -479,6 +491,7 @@ export class Call {
     this.goneTimers.clear();
     navigator.mediaDevices.removeEventListener("devicechange", this.onDeviceChange);
     this.sig.close();
+    this.cancelRemovals();
     for (const pending of [...this.pendingChat]) this.settleChat(pending, true);
     for (const id of [...this.remotes.keys()]) this.dropRemote(id);
     this.transfers.close();
@@ -503,7 +516,7 @@ export class Call {
     this.drops = 0;
     if (!(await this.loadIceServers())) console.warn("could not load ICE servers; using what this tab had");
     // A live tab asks to keep its member id; a fresh page (no selfId yet) never does.
-    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, boardVersion: BOARD_PROTOCOL_VERSION, ...(this.selfId !== null ? { keep: true as const } : {}) });
+    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, boardVersion: BOARD_PROTOCOL_VERSION, boardClear: true, ...(this.selfId !== null ? { keep: true as const } : {}) });
   }
 
   /**
@@ -552,6 +565,8 @@ export class Call {
   private onMessage(msg: ServerMessage): void {
     switch (msg.t) {
       case "joined": {
+        // Requests from before a rejoin got no answer, and may name seats that are gone.
+        this.cancelRemovals();
         const rejoining = this.selfId !== null;
         const sameId = rejoining && msg.you === this.selfId;
         // A rejoin under a new member id: nobody can request the old file cards any more. With the
@@ -615,10 +630,12 @@ export class Call {
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
         // Older servers have no board: it stays empty, and edits stay on this tab.
+        this.boardCanClear = typeof msg.boardCleared === "number";
         if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && typeof msg.boardGeneration === "number") {
           if (this.board.joined(msg.boardEpoch, {
             board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled,
             splitStaging: msg.boardSplitStaging === true,
+            ...(typeof msg.boardCleared === "number" ? { cleared: msg.boardCleared } : {}),
             ...(typeof msg.boardBallotRev === "number" ? { ballotRev: msg.boardBallotRev } : {}),
           })) this.boardUnseen = false;
         }
@@ -658,8 +675,14 @@ export class Call {
         const id = msg.id;
         clearTimeout(this.goneTimers.get(id));
         this.goneTimers.delete(id);
-        if (msg.gone) this.transfers.memberGone(id);
-        else this.startGoneTimer(id);
+        if (msg.gone) {
+          this.transfers.memberGone(id);
+          const removal = this.pendingRemovals.get(id);
+          if (removal) {
+            this.pendingRemovals.delete(id);
+            removal.resolve(`${removal.name} was removed.`);
+          }
+        } else this.startGoneTimer(id);
         if (name !== undefined) this.leaveCue(name);
         this.emit();
         return;
@@ -677,6 +700,8 @@ export class Call {
         return;
       }
       case "room":
+        // Host moved on (the original came back): our removal requests will be refused.
+        if (msg.hostId !== this.selfId) this.cancelRemovals();
         this.hostId = msg.hostId;
         this.locked = msg.locked;
         this.emit();
@@ -721,8 +746,9 @@ export class Call {
         this.board.reply(msg);
         return;
       case "error": {
-        // not_host answers a lock request.
-        if (msg.code !== "not_host" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
+        // not_host answers a lock or removal request. Host action errors don't settle chat sends.
+        if (msg.code === "not_host") this.cancelRemovals();
+        else if (msg.code !== "board_clear_failed" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
           // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
           // the old page), so drop the token and don't let the lobby promise a held seat. The server
@@ -739,6 +765,11 @@ export class Call {
         }
         return;
       }
+      case "removed":
+        // The host took us out: no reconnect, and no resume token for a reload to claim a seat with.
+        this.leave();
+        this.setPhase("removed");
+        return;
       case "pong":
         return;
     }
@@ -867,6 +898,7 @@ export class Call {
       // they're already back under a new id.
       const ghost = this.isGhost(remote);
       this.dropRemote(remote.info.id);
+      this.forgetRemoval(remote.info.id);
       if (!ghost) this.leaveCue(remote.info.name);
     } else if (this.online) this.replaceLink(remote);
     // Offline: our `joined` builds the new link.
@@ -1598,6 +1630,44 @@ export class Call {
     this.sig.send({ t: "lock", locked });
   }
 
+  /** Host only. Everyone gets the empty board back as a new generation, like a compaction. */
+  clearBoard(): void {
+    if (!this.boardCanClear) return;
+    if (!this.online) {
+      this.notice = "Reconnect to clear the board.";
+      this.boardNoticeSeq = this.noticeSeq;
+      this.emit();
+      return;
+    }
+    this.sig.send({ t: "board-clear" });
+  }
+
+  /** Resolve with a toast once the server confirms the friend's departure. */
+  async remove(id: MemberId): Promise<string | null> {
+    const name = this.remotes.get(id)?.info.name;
+    if (name === undefined || this.pendingRemovals.has(id)) return null;
+    if (this.phase !== "in-call" || !this.sig.open) {
+      this.notice = removalDropped(name);
+      this.emit();
+      return null;
+    }
+    return new Promise((resolve) => {
+      this.pendingRemovals.set(id, { name, resolve });
+      this.sig.send({ t: "remove", id });
+    });
+  }
+
+  private cancelRemovals(): void {
+    for (const { resolve } of this.pendingRemovals.values()) resolve(null);
+    this.pendingRemovals.clear();
+  }
+
+  /** Their seat went before the server answered (it gives up on them sooner than we do). */
+  private forgetRemoval(id: MemberId): void {
+    this.pendingRemovals.get(id)?.resolve(null);
+    this.pendingRemovals.delete(id);
+  }
+
   /** A friend's voice. Remembered by name, so it survives reconnects and the next call. */
   setVolume(id: MemberId, volume: number): void {
     const r = this.remotes.get(id);
@@ -1645,6 +1715,7 @@ export class Call {
       const remote = this.remotes.get(id);
       if (remote?.away) {
         this.dropRemote(id);
+        this.forgetRemoval(id);
         this.leaveCue(remote.info.name);
         this.emit();
       }

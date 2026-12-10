@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { JOIN_BURST, JOIN_REFILL_MS, Rooms, type Effect } from "../src/server/rooms.ts";
-import { CHAT_HISTORY, CHAT_HISTORY_BYTES, MAX_CHAT_TEXT, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
+import { CHAT_HISTORY, CHAT_HISTORY_BYTES, MAX_CHAT_TEXT, RESUME_GRACE_MS, type MemberState, type RoomId, type ServerMessage } from "../src/shared/protocol.ts";
 
 const ROOM = "AAAAAAAAAAAAAAAAAAAAAA" as RoomId;
 const OTHER = "BBBBBBBBBBBBBBBBBBBBBB" as RoomId;
@@ -563,4 +563,103 @@ it("keeps a departure for later when the room is full right now", () => {
   expect(rooms.join("a2", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: false, error: "full" });
   rooms.leave("c"); // the seat frees up within the grace
   expect(rooms.join("a3", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: true, memberId: a.memberId });
+});
+
+describe("the host removes someone", () => {
+  it("lets only the host remove, never themselves, and ignores unknown ids", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    expect(sent(rooms.remove("b", a.memberId), "b")).toEqual([{ t: "error", code: "not_host", message: expect.any(String) }]);
+    expect(rooms.remove("a", a.memberId)).toEqual([]);
+    expect(rooms.remove("a", "nobody-here" as typeof a.memberId)).toEqual([]);
+    expect(rooms.remove("z", b.memberId)).toMatchObject([{ msg: { code: "not_joined" } }]);
+    expect(rooms.info(ROOM)!.members.map((m) => m.id)).toEqual([a.memberId, b.memberId]);
+  });
+
+  it("tells them, closes their socket, and tells everyone else they're gone", () => {
+    const { rooms } = setup();
+    joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    joinOk(rooms, "c");
+    const fx = rooms.remove("a", b.memberId);
+    expect(fx.filter((e) => e.to === "b")).toEqual([
+      { kind: "send", to: "b", msg: { t: "removed" } },
+      { kind: "close", to: "b", reason: "removed" },
+    ]);
+    expect(sent(fx, "c")).toEqual([{ t: "member-left", id: b.memberId, gone: true }]);
+    expect(sent(fx, "a")).toEqual([{ t: "member-left", id: b.memberId, gone: true }]);
+    expect(rooms.info(ROOM)!.members).toHaveLength(2);
+  });
+
+  it("turns away their resume token, but a fresh join gets in unless the room is locked", () => {
+    const { rooms } = setup();
+    joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    rooms.remove("a", b.memberId);
+    rooms.leave("b");
+    expect(rooms.join("b2", ROOM, "B", state, b.joined.resume, true)).toMatchObject({ ok: false, error: "removed" });
+    expect(rooms.join("b3", ROOM, "B", state, b.joined.resume)).toMatchObject({ ok: false, error: "removed" });
+    const again = joinOk(rooms, "b4");
+    expect(again.memberId).not.toBe(b.memberId);
+    rooms.setLocked("a", true);
+    rooms.remove("a", again.memberId);
+    expect(rooms.join("b5", ROOM, "B", state, null)).toMatchObject({ ok: false, error: "locked" });
+  });
+
+  it("removes someone who is away, so they can't come back within the grace", () => {
+    const { rooms } = setup();
+    joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    joinOk(rooms, "c");
+    rooms.leave("b"); // dropped: away, not gone
+    const fx = rooms.remove("a", b.memberId);
+    expect(sent(fx, "c")).toEqual([{ t: "member-left", id: b.memberId, gone: true }]);
+    expect(rooms.join("b2", ROOM, "B", state, b.joined.resume, true)).toMatchObject({ ok: false, error: "removed" });
+    // Someone already gone isn't announced twice.
+    expect(rooms.remove("a", b.memberId)).toEqual([]);
+  });
+
+  it("bars someone whose reload raced the removal", () => {
+    const { rooms } = setup();
+    joinOk(rooms, "a");
+    const b = joinOk(rooms, "b");
+    joinOk(rooms, "c");
+    rooms.leave("b", true); // the reload closes cleanly, and everyone already heard they're gone
+    expect(rooms.remove("a", b.memberId)).toEqual([]);
+    expect(rooms.join("b2", ROOM, "B", state, b.joined.resume, true)).toMatchObject({ ok: false, error: "removed" });
+  });
+
+  it("won't let a stand-in host remove the host who dropped", () => {
+    const { rooms } = setup();
+    const a = joinOk(rooms, "a");
+    joinOk(rooms, "b");
+    rooms.leave("a"); // b holds host until a is back
+    expect(sent(rooms.remove("b", a.memberId), "b")).toEqual([{ t: "error", code: "not_host", message: expect.any(String) }]);
+    expect(rooms.join("a2", ROOM, "A", state, a.joined.resume, true)).toMatchObject({ ok: true, memberId: a.memberId });
+  });
+
+  it.each(["connected", "away"])("rejects both resume tokens after removing someone who is %s and the grace expires", (presence) => {
+    const { rooms, now } = setup();
+    joinOk(rooms, "a");
+    const previous = joinOk(rooms, "b");
+    const current = joinOk(rooms, "b2", ROOM, previous.joined.resume);
+    if (presence === "away") rooms.leave("b2");
+    rooms.remove("a", current.memberId);
+    now.t += RESUME_GRACE_MS + 1;
+    rooms.sweep();
+    expect(rooms.join("b3", ROOM, "B", state, current.joined.resume, true)).toMatchObject({ ok: false, error: "removed" });
+    expect(rooms.join("b4", ROOM, "B", state, previous.joined.resume, true)).toMatchObject({ ok: false, error: "removed" });
+  });
+
+  it("doesn't carry the bar into a room started again at the invite", () => {
+    const { rooms } = setup();
+    joinOk(rooms, "a");
+    const previous = joinOk(rooms, "b");
+    const current = joinOk(rooms, "b2", ROOM, previous.joined.resume);
+    rooms.remove("a", current.memberId);
+    rooms.leave("a", true); // the room empties
+    expect(rooms.join("b3", ROOM, "B", state, current.joined.resume)).toMatchObject({ ok: true });
+    expect(rooms.join("b4", ROOM, "B", state, previous.joined.resume)).toMatchObject({ ok: true });
+  });
 });

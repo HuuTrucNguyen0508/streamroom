@@ -1,5 +1,6 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { Call } from "../rtc/call.ts";
+import { diagnostics } from "../rtc/diagnostics.ts";
 import type { PeerStats, StreamStats } from "../rtc/stats.ts";
 import { CloseIcon } from "./icons.tsx";
 
@@ -30,14 +31,52 @@ export function StatsPanel({ call, onClose }: { call: Call; onClose: () => void 
     };
   }, [call]);
 
+  const [copied, setCopied] = useState(false);
+  /** The snapshot, shown to copy by hand when the clipboard is refused. */
+  const [manual, setManual] = useState<string | null>(null);
+  const manualRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(t);
+  }, [copied]);
+  useEffect(() => {
+    if (manual !== null) manualRef.current?.select();
+  }, [manual]);
+  const copy = async () => {
+    // The panel's own last reading: sampling again now would measure bitrates over a sliver of a second.
+    const sample = peers ?? (await call.stats().catch(() => []));
+    const { phase, relayOnly, self } = call.view;
+    const text = diagnostics({ at: new Date(), userAgent: navigator.userAgent, phase, relayOnly, self, peers: sample });
+    try {
+      await navigator.clipboard.writeText(text);
+      setManual(null);
+      setCopied(true);
+    } catch {
+      setManual(text);
+    }
+  };
+
   return (
     <aside class="stats" aria-label="Connection stats" data-testid="stats">
       <div class="stats-head">
         <h2 class="stats-title">Connection stats</h2>
-        <button class="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close stats">
-          <CloseIcon width={16} height={16} />
-        </button>
+        <div class="stats-actions">
+          <button class="btn btn-ghost btn-sm" data-testid="copy-diagnostics" onClick={() => void copy()}>
+            {copied ? "Copied" : "Copy diagnostics"}
+          </button>
+          <button class="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close stats">
+            <CloseIcon width={16} height={16} />
+          </button>
+        </div>
+        <span class="sr-only" role="status">{copied ? "Diagnostics copied" : ""}</span>
       </div>
+      {manual !== null && (
+        <label class="stats-manual">
+          <span class="stats-manual-hint">Your browser blocked the clipboard. Select this and copy it.</span>
+          <textarea ref={manualRef} class="input stats-manual-text" data-testid="diagnostics-text" readOnly rows={8} spellcheck={false} value={manual} onFocus={(e) => e.currentTarget.select()} />
+        </label>
+      )}
       {peers === null && <p class="stats-empty">Reading stats.</p>}
       {peers?.length === 0 && <p class="stats-empty">Stats appear once someone else joins.</p>}
       {peers?.map((p) => (

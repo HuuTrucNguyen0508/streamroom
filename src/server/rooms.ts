@@ -88,6 +88,7 @@ interface Member {
   buckets: Buckets;
   boardWriter: string;
   boardVersion: number;
+  boardClear: boolean;
   /** The key this member's ballots are stored under, derived from the secret they joined with. */
   voter: string | null;
 }
@@ -168,17 +169,19 @@ interface Room {
   members: Member[];
   hostId: MemberId | null;
   locked: boolean;
+  revoked: Set<string>;
   /** Oldest first. Lives only as long as the room has members. */
   chat: { entry: ChatEntry; bytes: number }[];
   chatBytes: number;
   nextSeq: number;
   /** Tells this room apart from a later one at the same invite after it empties. */
   instance: string;
-  /** The shared checklist and notes. Like chat, it lives only as long as the room has members. */
+  /** The shared checklist and notes. Like chat, it lives only as long as the room has members, unless a BoardKeeper keeps it. */
   board: {
     encoded: Uint8Array;
     compactedBytes: number;
     generation: number;
+    cleared: number;
     receipts: Map<string, BoardSettlement>;
     owners: Map<number, string>;
     staged: Map<string, StagedSplit>;
@@ -207,6 +210,22 @@ interface Departed {
   expiresAt: number;
 }
 
+/**
+ * Lets a kept room's board outlive its members. Rooms never touches storage: it hands the transport a
+ * compacted board when a kept room empties and asks for it back when the room starts again.
+ */
+export interface BoardKeeper {
+  keeps(roomId: RoomId): boolean;
+  /** The board this room left behind, or null. */
+  restore(roomId: RoomId): Uint8Array | null;
+  /** The room emptied. Null: the board is blank, so drop whatever is kept. */
+  keep(roomId: RoomId, board: Uint8Array | null): void;
+  /** A shared edit committed while the room was occupied. */
+  changed?(roomId: RoomId): void;
+  /** The host cleared the board for good. */
+  clear(roomId: RoomId): void;
+}
+
 export interface RoomsOptions {
   /** Seats when a room has no recorded size. */
   maxMembers?: number;
@@ -216,9 +235,10 @@ export interface RoomsOptions {
   resumeGraceMs?: number;
   now?: () => number;
   makeId?: (bytes: number) => string;
+  boards?: BoardKeeper;
 }
 
-export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError | "slow_down"; effects: Effect[] };
+export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError | "slow_down" | "removed"; effects: Effect[] };
 
 export class Rooms {
   private readonly rooms = new Map<RoomId, Room>();
@@ -230,6 +250,7 @@ export class Rooms {
   private readonly resumeGraceMs: number;
   private readonly now: () => number;
   private readonly makeId: (bytes: number) => string;
+  private readonly boards: BoardKeeper | undefined;
 
   constructor(opts: RoomsOptions = {}) {
     this.maxMembers = opts.maxMembers ?? DEFAULT_SEATS;
@@ -237,6 +258,7 @@ export class Rooms {
     this.resumeGraceMs = opts.resumeGraceMs ?? RESUME_GRACE_MS;
     this.now = opts.now ?? (() => Date.now());
     this.makeId = opts.makeId ?? randomId;
+    this.boards = opts.boards;
   }
 
   get roomCount(): number {
@@ -269,7 +291,10 @@ export class Rooms {
    * target's per-join session, so ones still on their way to the old presence are dropped.
    * `voterSecret` stays with the browser across tabs and reloads; ballots are keyed by a hash of it.
    */
-  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string, boardVersion = BOARD_PROTOCOL_VERSION): JoinOutcome {
+  join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string, boardVersion = BOARD_PROTOCOL_VERSION, boardClear = false): JoinOutcome {
+    if (resume !== null && this.rooms.get(roomId)?.revoked.has(resume)) {
+      return { ok: false, error: "removed", effects: [] };
+    }
     const expired = this.pruneDeparted();
     const now = this.now();
     let connState = this.connBuckets.get(conn);
@@ -336,10 +361,13 @@ export class Rooms {
       if (room.members.length >= this.seats(roomId)) return { ok: false, error: "full", effects };
       if (room.locked && !mayPassLock) return { ok: false, error: "locked", effects };
     } else {
+      const kept = this.restoreBoard(roomId);
       room = {
-        id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
+        id: roomId, members: [], hostId: null, locked: false, revoked: new Set(), chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
-          encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(), staged: new Map(),
+          encoded: kept?.encoded ?? Uint8Array.of(0, 0), compactedBytes: kept?.encoded.byteLength ?? 0, generation: 0, cleared: 0,
+          // Nobody may write as the restored board's author, like after a compaction.
+          receipts: new Map(), owners: kept ? new Map([[kept.client, ""]]) : new Map(), staged: new Map(),
           ballotSeq: 0, voterBallotRev: new Map(), ballotRevEvicted: false,
           bucket: { tokens: ROOM_BOARD_LIMIT.burst, refilledAt: now },
           compactBucket: { tokens: ROOM_COMPACT_LIMIT.burst, refilledAt: now },
@@ -365,7 +393,7 @@ export class Rooms {
     const memberBuckets = buckets ?? fullBuckets(now);
     connState.member = memberBuckets;
     const member: Member = {
-      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter, boardVersion,
+      id, conn, name, state, resume: this.makeId(18), session: this.makeId(9), previousResume: replacedResume, buckets: memberBuckets, boardWriter, boardVersion, boardClear,
       voter: voterSecret === undefined ? null : voterKey(roomId, voterSecret),
     };
     for (const other of room.members) {
@@ -386,9 +414,11 @@ export class Rooms {
     const rev = ballotRevOf(room.board, member.voter);
     effects.push({ kind: "send", to: conn, msg: {
       t: "joined", you: member.id, resume: member.resume, room: snapshot(room), chat: room.chat.map((c) => c.entry),
-      board: toBase64(room.board.encoded), boardEpoch: room.instance,
+      board: toBase64(room.board.encoded),
+      boardEpoch: !boardClear && room.board.cleared > 0 ? `${room.instance}/${room.board.cleared}` : room.instance,
       boardGeneration: room.board.generation, boardSettled: room.board.receipts.get(boardWriter) ?? null,
       boardSplitStaging: true,
+      ...(this.boards?.keeps(roomId) ? { boardCleared: room.board.cleared } : {}),
       ...(rev !== undefined ? { boardBallotRev: rev } : {}),
     } });
     return { ok: true, memberId: member.id, effects };
@@ -428,6 +458,7 @@ export class Rooms {
 
     if (room.members.length === 0) {
       this.rooms.delete(room.id);
+      this.keepBoard(room);
       return [];
     }
     const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id: member.id, ...(deliberate ? { gone: true as const } : {}) } }));
@@ -456,6 +487,113 @@ export class Rooms {
     if (room.locked === locked) return [];
     room.locked = locked;
     return this.broadcastRoom(room);
+  }
+
+  /** The host empties the board for everyone. In a kept room, what was kept goes too. */
+  clearBoard(conn: ConnId): Effect[] {
+    const entry = this.byConn.get(conn);
+    if (!entry) return [notJoined(conn)];
+    const { room, member } = entry;
+    if (room.hostId !== member.id) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "Only the host can clear the board." } }];
+    }
+    if (!this.boards?.keeps(room.id)) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "bad_request", message: "Only kept boards can be cleared." } }];
+    }
+    try {
+      this.boards.clear(room.id);
+    } catch {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "board_clear_failed", message: "Couldn't clear the board. Try again." } }];
+    }
+
+    const { board } = room;
+    board.encoded = Uint8Array.of(0, 0);
+    board.compactedBytes = 0;
+    board.owners.clear();
+    board.staged.clear();
+    board.receipts.clear();
+    board.voterBallotRev.clear();
+    board.ballotSeq = 0;
+    board.ballotRevEvicted = false;
+    const generation = ++board.generation;
+    board.cleared = generation;
+    const update = toBase64(board.encoded);
+    return room.members.map((m): Effect => {
+      // Older clients replay unsent edits across generations. Their next join resets the board epoch.
+      if (!m.boardClear) return { kind: "close", to: m.conn, reason: "board cleared" };
+      return { kind: "send", to: m.conn, msg: {
+        t: "board-snapshot", board: update, generation, cleared: generation, settled: null,
+        ...(m.voter !== null ? { ballotRev: 0 } : {}),
+      } };
+    });
+  }
+
+  /** Hand every occupied kept room's board to the keeper now. */
+  keepBoards(): void {
+    for (const room of this.rooms.values()) this.keepBoard(room);
+  }
+
+  private keepBoard(room: Room): void {
+    try {
+      if (this.boards?.keeps(room.id)) this.boards.keep(room.id, boardToKeep(room.board.encoded));
+    } catch {
+      // Storage failed: the room still works, its board just won't come back.
+    }
+  }
+
+  private restoreBoard(roomId: RoomId): { encoded: Uint8Array; client: number } | null {
+    try {
+      if (!this.boards?.keeps(roomId)) return null;
+      const bytes = this.boards.restore(roomId);
+      if (!bytes) return null;
+      const board = restoredBoard(bytes);
+      if (!board) this.boards.clear(roomId);
+      return board;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The host takes someone out: a Leave on their behalf, so no resume grace and no seat left behind.
+   * Someone already away is dropped from the grace too. Their token can't bring them back.
+   */
+  remove(conn: ConnId, id: MemberId): Effect[] {
+    const entry = this.byConn.get(conn);
+    if (!entry) return [notJoined(conn)];
+    const { room, member } = entry;
+    if (room.hostId !== member.id) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "Only the host can remove someone." } }];
+    }
+    if (id === member.id) return [];
+    const now = this.now();
+    const target = room.members.find((m) => m.id === id);
+    if (target) {
+      const effects: Effect[] = [
+        { kind: "send", to: target.conn, msg: { t: "removed" } },
+        ...this.leaveMember(target.conn, true),
+        { kind: "close", to: target.conn, reason: "removed" },
+      ];
+      revoke(room, target.resume);
+      if (target.previousResume !== null) revoke(room, target.previousResume);
+      this.spend(target.resume);
+      return effects;
+    }
+    // Gone from the room but still able to resume: a dropped link, or a reload that raced this request.
+    const departed = [...this.departed.values()].find((d) => d.id === id && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
+    if (!departed) return [];
+    if (departed.wasHost) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "They're the host. The room goes back to them if they return." } }];
+    }
+    for (const token of departed.tokens) {
+      revoke(room, token);
+      this.departed.delete(token);
+    }
+    // A deliberate leave already told everyone they're gone and withdrew their ballots.
+    if (!departed.away) return [];
+    const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id, gone: true } }));
+    if (departed.voter !== null) effects.push(...this.withdrawOpenBallots(room, [departed.voter], now));
+    return effects;
   }
 
   updateState(conn: ConnId, state: MemberState): Effect[] {
@@ -512,6 +650,7 @@ export class Rooms {
       const rev = ballotRevOf(board, member.voter);
       return {
         board: toBase64(board.encoded), generation: board.generation, settled: receipts.get(writer) ?? null,
+        ...(board.cleared > 0 ? { cleared: board.cleared } : {}),
         ...(rev !== undefined ? { ballotRev: rev } : {}),
       };
     };
@@ -698,6 +837,7 @@ export class Rooms {
         board.compactedBytes = encoded.byteLength;
       } else for (const client of introduced) board.owners.set(client, writer);
       remember({ seq, generation, code: "ok" });
+      this.boards?.changed?.(room.id);
       if (compact) {
         board.staged.clear();
         const generation = ++board.generation;
@@ -710,6 +850,7 @@ export class Rooms {
               kind: "send", to: m.conn,
               msg: {
                 t: "board-snapshot", board: update, generation, settled: receipts.get(m.boardWriter) ?? null,
+                ...(board.cleared > 0 ? { cleared: board.cleared } : {}),
                 ...(rev !== undefined ? { ballotRev: rev } : {}),
               },
             };
@@ -791,6 +932,7 @@ export class Rooms {
       if (!delta) return [];
       for (const voter of withdrawn) bumpBallotRev(room.board, voter);
       room.board.encoded = Y.encodeStateAsUpdate(doc);
+      this.boards?.changed?.(room.id);
       const update = toBase64(delta);
       return room.members
         .filter((m) => m.conn !== except)
@@ -801,9 +943,9 @@ export class Rooms {
   }
 }
 
-function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof voteChangeProblem>[2]): { problem: BoardRejection } | { problem: null; polls: PollRecord[] } {
-  const invalid = { problem: { code: "board_invalid", message: "The board couldn't apply that change." } as const };
-  const full = (message: string) => ({ problem: { code: "board_full", message } as const });
+function boardStructureProblem(doc: Y.Doc): BoardRejection | null {
+  const invalid = { code: "board_invalid", message: "The board couldn't apply that change." } as const;
+  const full = (message: string): BoardRejection => ({ code: "board_full", message });
   if (doc.store.pendingStructs || doc.store.pendingDs) return invalid;
   for (const root of doc.share.keys()) if (root !== "items" && root !== "notes" && root !== "votes") return invalid;
 
@@ -848,7 +990,12 @@ function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof 
     if (text.length > MAX_ITEM_TEXT) return full(`An item can be ${MAX_ITEM_TEXT} characters long.`);
     ids.add(id);
   }
+  return null;
+}
 
+function boardCheck(doc: Y.Doc, before: PollRecord[], author: Parameters<typeof voteChangeProblem>[2]): { problem: BoardRejection } | { problem: null; polls: PollRecord[] } {
+  const structure = boardStructureProblem(doc);
+  if (structure) return { problem: structure };
   const polls = readPolls(doc);
   if (!Array.isArray(polls)) return { problem: polls };
   const problem = voteChangeProblem(before, polls, author);
@@ -1112,6 +1259,44 @@ function compactBoard(doc: Y.Doc): { encoded: Uint8Array; client: number } {
   return { encoded, client };
 }
 
+/** The board compacted for keeping, or null when there's nothing on it. */
+export function boardToKeep(encoded: Uint8Array): Uint8Array | null {
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, encoded);
+    const blank = doc.getArray("items").length === 0 && doc.getText("notes").length === 0 && doc.getArray("votes").length === 0;
+    return blank ? null : compactBoard(doc).encoded;
+  } finally {
+    doc.destroy();
+  }
+}
+
+/**
+ * A kept board read back from storage, compacted under a fresh author, or null if it can't be trusted:
+ * too big, an incomplete Yjs update, or content the board would reject.
+ */
+export function restoredBoard(bytes: Uint8Array): { encoded: Uint8Array; client: number } | null {
+  if (bytes.byteLength > MAX_BOARD_STATE_BYTES) return null;
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, bytes);
+    if (boardStructureProblem(doc) || !Array.isArray(readPolls(doc))) return null;
+    // A restore starts a new room lifetime. Open ballots only count while the voter is present.
+    doc.transact(() => {
+      for (const vote of doc.getArray<Y.Map<unknown>>("votes").toArray()) {
+        if (vote.get("closed") === true) continue;
+        for (const key of vote.keys()) if (key.startsWith(BALLOT_PREFIX)) vote.delete(key);
+      }
+    });
+    const compacted = compactBoard(doc);
+    return compacted.encoded.byteLength > MAX_BOARD_STATE_BYTES ? null : compacted;
+  } catch {
+    return null;
+  } finally {
+    doc.destroy();
+  }
+}
+
 function publicInfo(m: Member): MemberInfo {
   return { id: m.id, name: m.name, state: m.state, session: m.session };
 }
@@ -1122,4 +1307,12 @@ function snapshot(room: Room): RoomInfo {
 
 function notJoined(conn: ConnId): Effect {
   return { kind: "send", to: conn, msg: { t: "error", code: "not_joined", message: "Join a room first." } };
+}
+
+/** Tokens a room refuses for the rest of its life. Bounded: the oldest go first, long after their grace has passed. */
+const MAX_REVOKED = 1024;
+
+function revoke(room: Room, token: string): void {
+  room.revoked.add(token);
+  if (room.revoked.size > MAX_REVOKED) room.revoked.delete(room.revoked.values().next().value!);
 }

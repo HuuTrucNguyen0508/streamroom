@@ -80,6 +80,41 @@ describe("shared Durable Object / Bun message handling", () => {
   });
 });
 
+describe("removing someone", () => {
+  it("removes a friend on the host's word, and answers their old token's reconnect as locked for older clients", () => {
+    const { rooms, a, b } = setup();
+    a.receive(join());
+    const joined = b.receive(join()).find((e) => e.kind === "send" && e.msg.t === "joined");
+    if (joined?.kind !== "send" || joined.msg.t !== "joined") throw new Error("no joined");
+    expect(b.receive(JSON.stringify({ t: "remove", id: rooms.memberOf("a") }))).toMatchObject([{ msg: { code: "not_host" } }]);
+    const fx = a.receive(JSON.stringify({ t: "remove", id: joined.msg.you }));
+    expect(fx).toContainEqual({ kind: "send", to: "b", msg: { t: "removed" } });
+    expect(fx).toContainEqual({ kind: "close", to: "b", reason: "removed" });
+    expect(fx).toContainEqual({ kind: "send", to: "a", msg: { t: "member-left", id: joined.msg.you, gone: true } });
+    expect(a.receive(JSON.stringify({ t: "remove", id: "not an id" }))).toMatchObject([{ msg: { code: "bad_request" } }]);
+    rooms.leave("b");
+    const back = new SignalingSession(rooms, "b2", room);
+    expect(back.receive(JSON.stringify({ t: "join", room, name: "Friend", state, resume: joined.msg.resume, keep: true }))).toEqual([
+      { kind: "send", to: "b2", msg: { t: "removed" } },
+      { kind: "send", to: "b2", msg: { t: "error", code: "locked", message: "The host removed you from the room." } },
+    ]);
+    expect(rooms.info(room)?.members).toHaveLength(1);
+  });
+
+  it("delivers the removal before closing the socket", () => {
+    const { rooms, a, b } = setup();
+    a.receive(join());
+    b.receive(join());
+    const log: string[] = [];
+    const socket = (name: string): EffectSocket => ({ readyState: 1, send: (d) => { log.push(`${name} ${JSON.parse(d).t}`); }, close: (code) => { log.push(`${name} close ${code}`); } });
+    const sockets = new Map([["a", socket("a")], ["b", socket("b")]]);
+    applyEffects(a.receive(JSON.stringify({ t: "remove", id: rooms.memberOf("b") })), sockets, rooms);
+    expect(log).toEqual(["b removed", "a member-left", "b close 4000"]);
+    expect(sockets.has("b")).toBe(false);
+    expect(rooms.info(room)?.members).toHaveLength(1);
+  });
+});
+
 describe("chat dispatch", () => {
   it("relays a valid chat message to the room and refuses a malformed one", () => {
     const { a, b } = setup();

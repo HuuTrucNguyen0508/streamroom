@@ -1,5 +1,7 @@
+import { MAX_BOARD_STATE_BYTES } from "../shared/board.ts";
 import { DEFAULT_SEATS, PING_INTERVAL_MS, SILENT_DROP_MS, cleanName, isDeliberateLeave, isRoomId, newRoomId, parseSeats, randomId, type RoomId } from "../shared/protocol.ts";
-import { Rooms, type Effect } from "../server/rooms.ts";
+import { KEPT_BOARD_MS, keptBoardMeta, keptBoardUsable, type KeptBoardMeta } from "../server/kept-boards.ts";
+import { Rooms, type BoardKeeper, type Effect } from "../server/rooms.ts";
 import { SignalingSession, applyEffects } from "../server/signaling.ts";
 import { cloudflareIce, type TurnSecrets } from "./turn.ts";
 
@@ -119,15 +121,42 @@ export default {
   },
 };
 
+const BOARD_CHUNK_BYTES = 128 * 1024;
+const MAX_BOARD_CHUNKS = Math.ceil(MAX_BOARD_STATE_BYTES / BOARD_CHUNK_BYTES);
+const BOARD_CHECKPOINT_MS = 30_000;
+const BOARD_META = "board:meta";
+const boardChunk = (i: number) => `board:${i}`;
+type StoredBoardMeta = KeptBoardMeta & { chunks: number };
+
 /** Ephemeral state, like Node: ordinary accepted sockets prevent hibernation. */
 export class Room {
   constructor(private readonly ctx: DurableObjectState) {}
   /** One room per object; its seat count lives in storage next to the expiry. */
   private seats = DEFAULT_SEATS;
-  private readonly rooms = new Rooms({ capacityOf: () => this.seats });
+  private permanent = false;
+  private boardDirty = false;
+  private nextBoardCheckpoint = 0;
+  private readonly boards: BoardKeeper = {
+    keeps: () => this.permanent,
+    restore: () => this.loadBoard(),
+    keep: (_id, board) => {
+      try { this.saveBoard(board); } catch (err) {
+        console.error("couldn't save a kept board", err instanceof Error ? err.name : "");
+      } finally {
+        if (this.rooms.roomCount === 0) this.boardDirty = false;
+      }
+    },
+    changed: () => {
+      if (!this.permanent) return;
+      this.boardDirty = true;
+      this.checkpointBoard();
+    },
+    clear: () => this.saveBoard(null),
+  };
+  private readonly rooms = new Rooms({ capacityOf: () => this.seats, boards: this.boards });
 
   async alarm(): Promise<void> {
-    if (await this.ctx.storage.get<boolean>("permanent")) return;
+    if (await this.ctx.storage.get<boolean>("permanent")) { await this.expireBoard(); return; }
     if (this.sockets.size > 0) { await this.touch(); return; }
     const expiry = await this.ctx.storage.get<number>("expires");
     if (expiry && expiry > Date.now()) { await this.ctx.storage.setAlarm(expiry); return; }
@@ -136,11 +165,106 @@ export class Room {
 
   /** Pushes the idle deadline back. A deleted room (no seats stored) stays deleted. */
   private async touch(): Promise<void> {
-    if (await this.ctx.storage.get<number>("seats") === undefined) return;
+    const { kv } = this.ctx.storage;
+    if (kv.get("permanent") === true || kv.get("seats") === undefined) return;
     const expires = Date.now() + ROOM_IDLE_MS;
     await this.ctx.storage.put("expires", expires);
     await this.ctx.storage.setAlarm(expires);
   }
+  private async expireBoard(): Promise<void> {
+    const { storage } = this.ctx;
+    const meta = storage.kv.get(BOARD_META);
+    if (meta === undefined) return;
+    if (this.rooms.roomCount > 0) {
+      this.rooms.keepBoards();
+    } else if (keptBoardUsable(meta, Date.now())) {
+      await storage.setAlarm(meta.visitedAt + KEPT_BOARD_MS);
+    } else {
+      this.deleteBoard();
+    }
+  }
+
+  private loadBoard(): Uint8Array | null {
+    this.boardDirty = false;
+    const { storage } = this.ctx;
+    const meta = storage.kv.get(BOARD_META);
+    if (meta === undefined) return null;
+    const now = Date.now();
+    const chunks = keptBoardUsable(meta, now) && "chunks" in meta ? meta.chunks : undefined;
+    if (typeof chunks !== "number" || !Number.isInteger(chunks) || chunks < 1 || chunks > MAX_BOARD_CHUNKS) {
+      if (this.deleteBoard()) this.scheduleBoardAlarm(null);
+      return null;
+    }
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for (let i = 0; i < chunks; i++) {
+      const part = storage.kv.get(boardChunk(i));
+      if (!(part instanceof Uint8Array) || part.byteLength === 0 || part.byteLength > BOARD_CHUNK_BYTES) {
+        if (this.deleteBoard()) this.scheduleBoardAlarm(null);
+        return null;
+      }
+      parts.push(part);
+      size += part.byteLength;
+    }
+    const board = new Uint8Array(size);
+    let at = 0;
+    for (const part of parts) {
+      board.set(part, at);
+      at += part.byteLength;
+    }
+    storage.kv.put(BOARD_META, { ...keptBoardMeta(now), chunks } satisfies StoredBoardMeta);
+    this.scheduleBoardAlarm(now + KEPT_BOARD_MS);
+    return board;
+  }
+
+  private checkpointBoard(): void {
+    if (this.rooms.roomCount === 0) {
+      this.boardDirty = false;
+      return;
+    }
+    const now = Date.now();
+    if (!this.boardDirty || now < this.nextBoardCheckpoint) return;
+    this.nextBoardCheckpoint = now + BOARD_CHECKPOINT_MS;
+    this.rooms.keepBoards();
+  }
+
+  private saveBoard(board: Uint8Array | null): void {
+    const { storage } = this.ctx;
+    if (!board) {
+      if (this.deleteBoard()) this.scheduleBoardAlarm(null);
+      this.boardDirty = false;
+      return;
+    }
+    if (board.byteLength > MAX_BOARD_STATE_BYTES) throw new RangeError("Kept board exceeds its storage limit");
+    const chunks = Math.ceil(board.byteLength / BOARD_CHUNK_BYTES);
+    const meta: StoredBoardMeta = { ...keptBoardMeta(Date.now()), chunks };
+    // These are SQLite Durable Objects. Commit metadata and chunks together before another event runs.
+    storage.transactionSync(() => {
+      for (let i = 0; i < chunks; i++) storage.kv.put(boardChunk(i), board.slice(i * BOARD_CHUNK_BYTES, (i + 1) * BOARD_CHUNK_BYTES));
+      for (let i = chunks; i < MAX_BOARD_CHUNKS; i++) storage.kv.delete(boardChunk(i));
+      storage.kv.put(BOARD_META, meta);
+    });
+    this.scheduleBoardAlarm(meta.visitedAt + KEPT_BOARD_MS);
+    this.boardDirty = false;
+  }
+
+  private deleteBoard(): boolean {
+    const { storage } = this.ctx;
+    const keys = [...storage.kv.list({ prefix: "board:" })].map(([key]) => key);
+    if (keys.length === 0) return false;
+    storage.transactionSync(() => {
+      for (const key of keys) storage.kv.delete(key);
+    });
+    return true;
+  }
+
+  private scheduleBoardAlarm(at: number | null): void {
+    const { storage } = this.ctx;
+    this.ctx.waitUntil((at === null ? storage.deleteAlarm() : storage.setAlarm(at)).catch((err) => {
+      console.error("couldn't update kept board alarm", err instanceof Error ? err.name : "");
+    }));
+  }
+
   private readonly sockets = new Map<string, WebSocket>();
   /** When each connection last sent anything; clients ping every PING_INTERVAL_MS. */
   private readonly lastHeard = new Map<string, number>();
@@ -154,6 +278,7 @@ export class Room {
       this.seats = parseSeats(url.searchParams.get("seats")) ?? DEFAULT_SEATS;
       await this.ctx.storage.put("seats", this.seats);
       if (url.searchParams.get("permanent") === "1") {
+        this.permanent = true;
         await this.ctx.storage.put("permanent", true);
         const name = cleanName(url.searchParams.get("name"));
         if (name) await this.ctx.storage.put("name", name);
@@ -162,13 +287,16 @@ export class Room {
       return json({ id: room });
     }
     if (url.pathname.startsWith("/delete/") && request.method === "POST") {
-      // People already inside keep their call; nobody new can join.
+      // People already inside keep their call; nobody new can join. Their board isn't kept any more.
+      this.permanent = false;
+      this.boardDirty = false;
       await this.ctx.storage.deleteAll();
       await this.ctx.storage.deleteAlarm();
       return new Response(null, { status: 204 });
     }
     const expires = await this.ctx.storage.get<number>("expires");
     const permanent = (await this.ctx.storage.get<boolean>("permanent")) === true;
+    this.permanent = permanent;
     this.seats = (await this.ctx.storage.get<number>("seats")) ?? DEFAULT_SEATS;
     if (!permanent && (!expires || (expires <= Date.now() && this.sockets.size === 0))) return new Response("Unknown room", { status: 404 });
     if (url.pathname !== "/ws") return json({ ...this.rooms.peek(room), permanent, name: (await this.ctx.storage.get<string>("name")) ?? null });
@@ -217,6 +345,7 @@ export class Room {
       close?.();
     }
     this.apply(this.rooms.sweep());
+    this.checkpointBoard();
   }
 
   private forget(conn: string): void {
