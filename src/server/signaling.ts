@@ -35,7 +35,7 @@ export class SignalingSession {
     }
     switch (msg.t) {
       case "join": {
-        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume, msg.keep === true, msg.boardWriter, msg.voter, msg.boardVersion ?? 1);
+        const result = this.rooms.join(this.conn, msg.room, msg.name, msg.state, msg.resume, msg.keep === true, msg.boardWriter, msg.voter, msg.boardVersion ?? 1, msg.boardClear === true);
         if (result.ok) return result.effects;
         if (result.error === "removed") {
           return [...result.effects, { kind: "send", to: this.conn, msg: { t: "removed" } }, { kind: "send", to: this.conn, msg: { t: "error", code: "locked", message: "The host removed you from the room." } }];
@@ -50,6 +50,7 @@ export class SignalingSession {
       case "signal": return this.rooms.signal(this.conn, msg.to, msg.data, msg.session);
       case "state": return this.rooms.updateState(this.conn, msg.state);
       case "lock": return this.rooms.setLocked(this.conn, msg.locked);
+      case "board-clear": return this.rooms.clearBoard(this.conn);
       case "remove": return this.rooms.remove(this.conn, msg.id);
       case "chat": return this.rooms.chat(this.conn, msg.body);
       case "board": return this.rooms.board(this.conn, msg);
@@ -59,7 +60,7 @@ export class SignalingSession {
 }
 
 export function closeCode(reason: string): number {
-  return reason === "rate limit" ? 1008 : reason === "message too large" ? 1009 : 4000;
+  return reason === "rate limit" ? 1008 : reason === "message too large" ? 1009 : reason === "board cleared" ? 1012 : 4000;
 }
 
 export interface EffectSocket {

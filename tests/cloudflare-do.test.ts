@@ -1,4 +1,6 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as Y from "yjs";
 import WebSocket from "ws";
 import { unstable_startWorker } from "wrangler";
@@ -153,6 +155,105 @@ describe("Cloudflare Durable Object board WebSocket", () => {
     } finally {
       for (const c of openClients) await c.close();
       await worker.dispose();
+    }
+  });
+
+  it("keeps a kept room's board after it empties, across the object restarting, until the host clears it", async () => {
+    mkdirSync("dist/web", { recursive: true });
+    const persist = mkdtempSync(join(tmpdir(), "streamroom-do-"));
+    const start = async () => {
+      const worker = await unstable_startWorker({
+        entrypoint: "src/cloudflare/worker.ts",
+        compatibilityDate: "2026-11-07",
+        bindings: {
+          ROOMS: { type: "durable_object_namespace", class_name: "Room" },
+          PERMANENT_ROOMS: { type: "durable_object_namespace", class_name: "PermanentRooms" },
+        },
+        dev: {
+          server: { hostname: "127.0.0.1", port: 0 },
+          inspector: false,
+          liveReload: false,
+          // Storage on disk, so a second worker sees what the first one saved.
+          persist,
+          logLevel: "error",
+        } as NonNullable<Parameters<typeof unstable_startWorker>[0]["dev"]>,
+      });
+      await worker.ready;
+      return { worker, base: (await worker.url).href.replace(/\/$/, "") };
+    };
+    const openClients: Client[] = [];
+    const joinAs = async (wsUrl: string, room: RoomId, name: string) => {
+      const client = await connect(wsUrl);
+      openClients.push(client);
+      client.ws.send(JSON.stringify({ t: "join", room, name, resume: null, state, boardVersion: BOARD_PROTOCOL_VERSION, boardClear: true }));
+      return { client, joined: await nextOf(client, "joined") };
+    };
+    const notesOf = (board: string) => {
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, fromBase64(board)!);
+      const notes = doc.getText("notes").toString();
+      doc.destroy();
+      return notes;
+    };
+    const emptied = async (base: string, room: RoomId) => {
+      for (let i = 0; i < 50; i++) {
+        const peek = (await (await fetch(`${base}/api/rooms/${room}`)).json()) as { members: number };
+        if (peek.members === 0) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error("room never emptied");
+    };
+
+    let running = await start();
+    try {
+      const created = await fetch(`${running.base}/api/rooms`, {
+        method: "POST",
+        headers: { Origin: running.base, "Content-Type": "application/json" },
+        body: JSON.stringify({ seats: 3, permanent: true, name: "Board club" }),
+      });
+      expect(created.ok).toBe(true);
+      const { id: room } = (await created.json()) as { id: RoomId };
+      const ws = (base: string) => `${base.replace(/^http/, "ws")}/ws?room=${room}`;
+
+      const ada = await joinAs(ws(running.base), room, "Ada");
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, fromBase64(ada.joined.board)!);
+      let update: Uint8Array | undefined;
+      doc.on("update", (u: Uint8Array) => { update = u; });
+      doc.getText("notes").insert(0, "kept on Cloudflare");
+      doc.destroy();
+      ada.client.ws.send(JSON.stringify({ t: "board", seq: 1, generation: 0, update: toBase64(update!) }));
+      expect(await nextOf(ada.client, "board-reply")).toEqual({ t: "board-reply", seq: 1, code: "ok" });
+      await running.worker.dispose();
+
+      // The room was occupied when the Worker stopped. The latest checkpoint survives.
+      running = await start();
+      const reopened = await joinAs(ws(running.base), room, "Reopened");
+      expect(notesOf(reopened.joined.board)).toBe("kept on Cloudflare");
+      await reopened.client.close();
+      await emptied(running.base, room);
+      const ben = await joinAs(ws(running.base), room, "Ben");
+      expect(notesOf(ben.joined.board)).toBe("kept on Cloudflare");
+      const cat = await joinAs(ws(running.base), room, "Cat");
+      expect(notesOf(cat.joined.board)).toBe("kept on Cloudflare");
+
+      cat.client.ws.send(JSON.stringify({ t: "board-clear" }));
+      expect(await nextOf(cat.client, "error")).toMatchObject({ code: "not_host" });
+      ben.client.ws.send(JSON.stringify({ t: "board-clear" }));
+      const cleared = await nextOf(ben.client, "board-snapshot");
+      expect(cleared.generation).toBe(1);
+      expect(notesOf(cleared.board)).toBe("");
+      expect(notesOf((await nextOf(cat.client, "board-snapshot")).board)).toBe("");
+      // A clear must survive a restart even if neither member leaves first.
+      await running.worker.dispose();
+
+      running = await start();
+      const dan = await joinAs(ws(running.base), room, "Dan");
+      expect(notesOf(dan.joined.board)).toBe("");
+    } finally {
+      for (const c of openClients) await c.close();
+      await running.worker.dispose();
+      rmSync(persist, { recursive: true, force: true });
     }
   });
 });

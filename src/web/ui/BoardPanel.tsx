@@ -18,8 +18,9 @@ function today(): string {
 
 const label = (item: BoardItem) => (item.text.trim() === "" ? "the empty item" : `“${item.text}”`);
 
-export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
-  call: Call; view: CallView; roomName: string | null; onClose: () => void; menuOpen: boolean;
+/** `kept`: a kept room, whose board stays for 7 days after everyone leaves. */
+export function BoardPanel({ call, view, roomName, kept, onClose, menuOpen }: {
+  call: Call; view: CallView; roomName: string | null; kept: boolean; onClose: () => void; menuOpen: boolean;
 }) {
   const panelRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -28,9 +29,23 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   const notesRef = useRef<HTMLTextAreaElement>(null);
   const mobile = useSidePanelFit(panelRef);
   const [draft, setDraft] = useState("");
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const canClear = kept && view.isHost && view.board.canClear;
+  const clearRef = useRef<HTMLButtonElement>(null);
+  const keepClearRef = useRef<HTMLButtonElement>(null);
   const notesComposing = useRef(false);
   const notesBase = useRef<{ text: string; start: number; end: number }>({ text: "", start: 0, end: 0 });
   const pendingNotes = useRef<NotesChange[]>([]);
+  const notesClearGeneration = useRef(view.board.clearGeneration);
+  const notesHadFocus = typeof document !== "undefined" && notesRef.current !== null && document.activeElement === notesRef.current;
+  useLayoutEffect(() => {
+    const cleared = notesClearGeneration.current !== view.board.clearGeneration;
+    const wasComposing = notesComposing.current;
+    notesClearGeneration.current = view.board.clearGeneration;
+    notesComposing.current = false;
+    pendingNotes.current = [];
+    if (cleared && notesHadFocus) (wasComposing ? closeRef.current : notesRef.current)?.focus();
+  }, [view.board.clearGeneration, notesHadFocus]);
   const composingItem = useRef<{ id: string; text: string; latest: string; start: number; end: number; el: HTMLInputElement } | null>(null);
   const addComposing = useRef(false);
   // What the panel last had to say (a refused edit, a finished export). Keyed, so saying it again reads it out again.
@@ -92,20 +107,23 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
   }, [items, focusedRow, call]);
 
   // Effects run after paint, so a listener closed over props would miss a menu that just closed.
-  const latest = useRef({ onClose, menuOpen, mobile });
-  latest.current = { onClose, menuOpen, mobile };
+  const latest = useRef({ onClose, menuOpen, mobile, confirmingClear, closeClear });
+  latest.current = { onClose, menuOpen, mobile, confirmingClear, closeClear };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || latest.current.menuOpen) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        latest.current.onClose();
+        if (latest.current.confirmingClear) latest.current.closeClear();
+        else latest.current.onClose();
       } else if (e.key === "Tab" && latest.current.mobile) {
         const active = document.activeElement;
-        const edge = e.shiftKey ? closeRef.current : downloadRef.current;
+        // The footer's last button: Download, or the host's Clear board and its check.
+        const last = [...panelRef.current?.querySelectorAll<HTMLElement>(".board-export button") ?? []].at(-1) ?? downloadRef.current;
+        const edge = e.shiftKey ? closeRef.current : last;
         if (active !== edge && panelRef.current?.contains(active)) return;
         e.preventDefault();
-        (e.shiftKey ? downloadRef.current : closeRef.current)?.focus();
+        (e.shiftKey ? last : closeRef.current)?.focus();
       }
     };
     window.addEventListener("keydown", key);
@@ -249,6 +267,29 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
     if (refused(call.board.remove(item.id))) return;
     say(`Removed ${label(item)}.`);
     refocus(next ? `[data-item="${CSS.escape(next.id)}"] .board-check` : ".board-add-input", () => addRef.current);
+  };
+
+  // The check opens on its safe answer. Closing it puts focus back on the button that opened it.
+  const wasConfirmingClear = useRef(false);
+  useEffect(() => {
+    if (!canClear) {
+      setConfirmingClear(false);
+      if (wasConfirmingClear.current && !panelRef.current?.contains(document.activeElement)) {
+        (downloadRef.current ?? addRef.current)?.focus();
+      }
+    } else if (confirmingClear) {
+      keepClearRef.current?.focus();
+    }
+    wasConfirmingClear.current = canClear && confirmingClear;
+  }, [canClear, confirmingClear]);
+  function closeClear() {
+    setConfirmingClear(false);
+    requestAnimationFrame(() => clearRef.current?.focus());
+  }
+  const clearBoard = () => {
+    call.clearBoard();
+    setConfirmingClear(false);
+    requestAnimationFrame(() => addRef.current?.focus());
   };
 
   const markdown = () => boardMarkdown(roomName ? `Board for ${roomName}, ${today()}` : `Streamroom board, ${today()}`, call.board.content);
@@ -419,10 +460,11 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
             )}
           </div>
           <textarea
+            key={view.board.clearGeneration}
             id="board-notes"
             ref={notesRef}
             class="board-notes"
-            value={notesComposing.current ? undefined : notes}
+            value={notesComposing.current && notesClearGeneration.current === view.board.clearGeneration ? undefined : notes}
             placeholder="Plans, links, scores. Everyone here can type at once."
             data-testid="board-notes"
             onCompositionStart={(e) => {
@@ -455,6 +497,24 @@ export function BoardPanel({ call, view, roomName, onClose, menuOpen }: {
         <button ref={downloadRef} class="btn btn-ghost btn-sm" data-testid="board-download" onClick={download}>
           <DownloadIcon width={16} height={16} /> Download .md
         </button>
+        {canClear && !confirmingClear && (
+          <button ref={clearRef} class="btn btn-ghost btn-sm board-clear" data-testid="board-clear" onClick={() => setConfirmingClear(true)}>
+            Clear board
+          </button>
+        )}
+        {canClear && confirmingClear && (
+          <div
+            class="board-clear-check"
+            role="group"
+            aria-labelledby="board-clear-text"
+            data-testid="board-clear-confirm"
+          >
+            <p id="board-clear-text" class="board-clear-text">Clear the board for everyone? Its votes, checklist and notes are deleted for good.</p>
+            <button ref={keepClearRef} class="btn btn-ghost btn-sm" data-testid="board-clear-cancel" onClick={closeClear}>Cancel</button>
+            <button class="btn btn-sm board-clear-yes" data-testid="board-clear-yes" onClick={clearBoard}>Clear board</button>
+          </div>
+        )}
+        {kept && view.board.canClear && <p class="board-kept" data-testid="board-kept">This board stays for 7 days after everyone leaves.</p>}
         {said && <p class="board-said" aria-hidden="true">{said.text}</p>}
         {view.board.notice && <p class="board-said" aria-hidden="true">{view.board.notice}</p>}
         <p class="board-said" role="status">{view.board.pending ? "Board changes are waiting to sync." : ""}</p>

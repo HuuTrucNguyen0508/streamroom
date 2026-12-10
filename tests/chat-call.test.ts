@@ -1998,4 +1998,19 @@ describe("board", () => {
     signal.events!.message({ t: "board-reply", seq: sent.seq, code: "ok" });
     expect(call.view.board.unsent).toBe(false);
   });
+
+  it("notices instead of silently dropping board-clear while offline", () => {
+    const call = new Call("AAAAAAAAAAAAAAAAAAAAAA" as RoomId, { relayOnly: false });
+    signal.events!.message({
+      t: "joined", you: member, resume: "token", chat: [],
+      board: "AAA=", boardEpoch: "epoch", boardGeneration: 0, boardSettled: null, boardCleared: 0,
+      room: { hostId: member, locked: false, members: [] },
+    });
+    expect(call.view.board.canClear).toBe(true);
+    signal.sent = [];
+    signal.events!.drop();
+    call.clearBoard();
+    expect(signal.sent).toEqual([]);
+    expect(call.view.board.notice).toBe("Reconnect to clear the board.");
+  });
 });

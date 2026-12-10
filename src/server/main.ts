@@ -3,8 +3,9 @@
 
 import type { Server, ServerWebSocket } from "bun";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { type RoomId, MAX_MESSAGE_BYTES, isDeliberateLeave, isRoomId, newRoomId, parseSeats, randomId } from "../shared/protocol.ts";
+import { BoardFiles } from "./board-files.ts";
 import { Rooms, type ConnId, type Effect } from "./rooms.ts";
 import { SignalingSession, applyEffects } from "./signaling.ts";
 import { iceServers } from "./turn.ts";
@@ -17,6 +18,9 @@ const attempts = new HostAttempts();
 // Ordinary rooms live in memory. Permanent rooms are also written here so they survive restarts.
 const ROOMS_FILE = resolve(env.ROOMS_FILE || "data/rooms.json");
 const invites = new RoomInvites(loadPermanentRooms());
+// A kept room's board outlives its members for 7 days after the last visit, in one file per room.
+const BOARDS_DIR = resolve(env.BOARDS_DIR || join(dirname(ROOMS_FILE), "boards"));
+const boards = new BoardFiles(BOARDS_DIR, (id) => invites.isPermanent(id));
 const PORT = Number(env.PORT ?? 8080);
 const HOST = env.HOST ?? "0.0.0.0";
 const TURN_SECRET = env.TURN_SECRET ?? "";
@@ -37,8 +41,13 @@ interface SocketData {
   heartbeat: ReturnType<typeof setInterval> | undefined;
 }
 
-const rooms = new Rooms({ capacityOf: (id) => invites.seats(id) });
+const rooms = new Rooms({ capacityOf: (id) => invites.seats(id), boards });
 const sockets = new Map<ConnId, ServerWebSocket<SocketData>>();
+const sweepBoards = () => {
+  try { boards.sweep((id) => rooms.peek(id).members > 0); } catch (err) { console.error("couldn't sweep kept boards", err); }
+};
+sweepBoards();
+setInterval(sweepBoards, 3600_000).unref();
 setInterval(() => invites.prune((id) => rooms.peek(id).members > 0), 60_000).unref();
 setInterval(() => apply(rooms.sweep()), 5_000).unref();
 
@@ -134,6 +143,7 @@ async function route(req: Request, server: Server<SocketData>): Promise<Response
     if (!host) return send(403, "Host session required");
     if (!isRoomId(deleting) || !invites.isPermanent(deleting)) return send(404, "Unknown room");
     invites.remove(deleting);
+    try { boards.clear(deleting); } catch (err) { console.error("couldn't delete a kept board", err); }
     try { savePermanentRooms(); } catch (err) { console.error("couldn't save permanent rooms", err); return send(500, "The room is deleted until the server restarts, but the change couldn't be saved."); }
     return send(204, "");
   }
@@ -279,6 +289,8 @@ const server = Bun.serve<SocketData>({
 console.log(`streamroom listening on http://${HOST}:${PORT} (static: ${PUBLIC_DIR}, turn: ${TURN_SECRET ? "on" : "off"}, permanent rooms: ${invites.permanent().length} in ${ROOMS_FILE})`);
 
 function shutdown(): void {
+  // Close handlers may not run before exit, so save kept boards first.
+  rooms.keepBoards();
   // 1012 (service restart), not 1001: friends shouldn't read a restart as everyone leaving on purpose.
   for (const ws of sockets.values()) ws.close(1012, "server restarting");
   void server.stop().then(() => process.exit(0));

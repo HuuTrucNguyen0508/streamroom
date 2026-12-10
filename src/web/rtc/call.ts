@@ -108,6 +108,8 @@ export interface CallView {
 }
 
 export interface BoardView extends BoardContent {
+  canClear: boolean;
+  clearGeneration: number;
   /** A friend changed the board while it was out of sight. */
   unseen: boolean;
   pending: boolean;
@@ -320,6 +322,7 @@ export class Call {
   private readonly voterKey: string;
   private boardOpen = false;
   private boardUnseen = false;
+  private boardCanClear = false;
   private boardNoticeSeq = -1;
   /** Pointers and pen strokes over shared screens. Changes reach `draw.subscribe`, not the view. */
   readonly draw = new Draw(() => this.selfId);
@@ -419,6 +422,8 @@ export class Call {
       transfers: this.transfers.view(),
       board: {
         ...this.board.content,
+        canClear: this.boardCanClear,
+        clearGeneration: this.board.clearGeneration,
         unseen: this.boardUnseen,
         pending: this.board.pending,
         unsent: this.board.unsent,
@@ -500,7 +505,7 @@ export class Call {
     this.drops = 0;
     if (!(await this.loadIceServers())) console.warn("could not load ICE servers; using what this tab had");
     // A live tab asks to keep its member id; a fresh page (no selfId yet) never does.
-    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, boardVersion: BOARD_PROTOCOL_VERSION, ...(this.selfId !== null ? { keep: true as const } : {}) });
+    this.sig.send({ t: "join", room: this.roomId, name: this.name, resume: this.resume, state: this.state, boardWriter: this.board.writerId, voter: this.voterSecret, boardVersion: BOARD_PROTOCOL_VERSION, boardClear: true, ...(this.selfId !== null ? { keep: true as const } : {}) });
   }
 
   /**
@@ -614,10 +619,12 @@ export class Call {
         this.lastSeq = history.at(-1)?.seq ?? 0;
         for (const entry of history) this.fetchPreview(entry);
         // Older servers have no board: it stays empty, and edits stay on this tab.
+        this.boardCanClear = typeof msg.boardCleared === "number";
         if (typeof msg.board === "string" && typeof msg.boardEpoch === "string" && typeof msg.boardGeneration === "number") {
           if (this.board.joined(msg.boardEpoch, {
             board: msg.board, generation: msg.boardGeneration, settled: msg.boardSettled,
             splitStaging: msg.boardSplitStaging === true,
+            ...(typeof msg.boardCleared === "number" ? { cleared: msg.boardCleared } : {}),
             ...(typeof msg.boardBallotRev === "number" ? { ballotRev: msg.boardBallotRev } : {}),
           })) this.boardUnseen = false;
         }
@@ -728,9 +735,9 @@ export class Call {
         this.board.reply(msg);
         return;
       case "error": {
-        // not_host answers a lock or removal request.
+        // not_host answers a lock or removal request. Host action errors don't settle chat sends.
         if (msg.code === "not_host") this.cancelRemovals();
-        else if (this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
+        else if (msg.code !== "board_clear_failed" && this.pendingChat[0]) this.settleChat(this.pendingChat[0], false);
         if (msg.code === "full" || msg.code === "locked") {
           // "Try again" reloads the page, which comes back as a new arrival anyway (its files go with
           // the old page), so drop the token and don't let the lobby promise a held seat. The server
@@ -1590,6 +1597,18 @@ export class Call {
 
   setLocked(locked: boolean): void {
     this.sig.send({ t: "lock", locked });
+  }
+
+  /** Host only. Everyone gets the empty board back as a new generation, like a compaction. */
+  clearBoard(): void {
+    if (!this.boardCanClear) return;
+    if (!this.online) {
+      this.notice = "Reconnect to clear the board.";
+      this.boardNoticeSeq = this.noticeSeq;
+      this.emit();
+      return;
+    }
+    this.sig.send({ t: "board-clear" });
   }
 
   /** Resolve with a toast once the server confirms the friend's departure. */
