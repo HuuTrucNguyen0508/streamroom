@@ -59,7 +59,12 @@ const results = (page: Page, question: string) => vote(page, question).getByTest
 async function startVote(page: Page, question: string, options: string[]): Promise<void> {
   await page.getByTestId("vote-new").click();
   await page.getByTestId("vote-question").fill(question);
-  for (let i = 2; i < options.length; i++) await page.getByTestId("vote-add-option").click();
+  for (let i = 2; i < options.length; i++) {
+    await page.getByTestId("vote-add-option").click();
+    // "Add option" focuses the new field a frame later. Wait for it: fill() focuses and then types in
+    // two steps, and that late focus landing in between would type an option into the wrong field.
+    await expect(page.getByTestId("vote-option").nth(i)).toBeFocused();
+  }
   for (const [i, text] of options.entries()) await page.getByTestId("vote-option").nth(i).fill(text);
   await page.getByTestId("vote-option").last().press("Enter");
   await expect(vote(page, question)).toBeVisible();
@@ -199,6 +204,9 @@ test("leaving withdraws open votes, and a refused 10th vote restores the form", 
 
   await startVote(ada, "Ada's tenth?", ["Alpha", "Beta"]);
   await expect(ada.getByTestId("vote")).toHaveCount(10);
+  // Ada's count is optimistic, and her board sends after a short debounce. Ben's queued vote must not
+  // reach the server first: wait until the server has accepted hers (her queue drains only on its "ok").
+  await expect.poll(() => ada.evaluate(() => (window as unknown as { __streamroom: { board: { unsent: boolean } } }).__streamroom.board.unsent)).toBe(false);
   await release(ben);
   await expect(ben.locator('[data-screen="call"][data-phase="in-call"]')).toBeVisible();
 

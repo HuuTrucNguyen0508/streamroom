@@ -86,6 +86,9 @@ test("on a fullscreen share, the newest problem shows, and a repeat shows again"
 
     await page.getByRole("button", { name: "Fullscreen" }).click();
     await expect.poll(() => page.evaluate(() => document.fullscreenElement?.className ?? null)).toBe("stage");
+    // The browser is fullscreen a moment before the app renders it, and a problem raised in between counts
+    // as already seen. Wait for the app's own fullscreen state.
+    await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeVisible();
     const notes = page.getByTestId("stage-notes");
     await pickSource();
     await expect(notes).toHaveText(sourceError);
