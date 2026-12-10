@@ -172,6 +172,8 @@ export type ClientMessage =
   | { t: "signal"; to: MemberId; data: SignalData; /** The target's `MemberInfo.session`, when known. */ session?: string }
   | { t: "state"; state: MemberState }
   | { t: "lock"; locked: boolean }
+  /** Host only: take a friend out of the room, as if they pressed Leave. */
+  | { t: "remove"; id: MemberId }
   | { t: "chat"; body: ChatBody }
   | BoardUpdate
   | { t: "ping" };
@@ -208,6 +210,11 @@ export type ServerMessage =
   | { t: "member-joined"; member: MemberInfo }
   /** `gone`: they pressed Leave, so they aren't coming straight back. Absent after a drop, and from older servers. */
   | { t: "member-left"; id: MemberId; gone?: true }
+  /**
+   * The host removed you; the socket closes next. Older clients ignore it and reconnect, and their
+   * join is refused as `locked`, which they already treat as the end.
+   */
+  | { t: "removed" }
   | { t: "member-state"; id: MemberId; state: MemberState }
   | { t: "room"; hostId: MemberId | null; locked: boolean }
   | { t: "signal"; from: MemberId; data: SignalData }
@@ -372,6 +379,8 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     }
     case "lock":
       return typeof v.locked === "boolean" ? { t: "lock", locked: v.locked } : null;
+    case "remove":
+      return isMemberId(v.id) ? { t: "remove", id: v.id } : null;
     case "chat": {
       const body = parseChatBody(v.body);
       return body === null ? null : { t: "chat", body };

@@ -168,6 +168,7 @@ interface Room {
   members: Member[];
   hostId: MemberId | null;
   locked: boolean;
+  revoked: Set<string>;
   /** Oldest first. Lives only as long as the room has members. */
   chat: { entry: ChatEntry; bytes: number }[];
   chatBytes: number;
@@ -218,7 +219,7 @@ export interface RoomsOptions {
   makeId?: (bytes: number) => string;
 }
 
-export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError | "slow_down"; effects: Effect[] };
+export type JoinOutcome = { ok: true; memberId: MemberId; effects: Effect[] } | { ok: false; error: JoinError | "slow_down" | "removed"; effects: Effect[] };
 
 export class Rooms {
   private readonly rooms = new Map<RoomId, Room>();
@@ -270,6 +271,9 @@ export class Rooms {
    * `voterSecret` stays with the browser across tabs and reloads; ballots are keyed by a hash of it.
    */
   join(conn: ConnId, roomId: RoomId, name: string, state: MemberState, resume: string | null, keep = false, boardWriter = `:${conn}`, voterSecret?: string, boardVersion = BOARD_PROTOCOL_VERSION): JoinOutcome {
+    if (resume !== null && this.rooms.get(roomId)?.revoked.has(resume)) {
+      return { ok: false, error: "removed", effects: [] };
+    }
     const expired = this.pruneDeparted();
     const now = this.now();
     let connState = this.connBuckets.get(conn);
@@ -337,7 +341,7 @@ export class Rooms {
       if (room.locked && !mayPassLock) return { ok: false, error: "locked", effects };
     } else {
       room = {
-        id: roomId, members: [], hostId: null, locked: false, chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
+        id: roomId, members: [], hostId: null, locked: false, revoked: new Set(), chat: [], chatBytes: 0, nextSeq: 1, instance: this.makeId(9),
         board: {
           encoded: Uint8Array.of(0, 0), compactedBytes: 0, generation: 0, receipts: new Map(), owners: new Map(), staged: new Map(),
           ballotSeq: 0, voterBallotRev: new Map(), ballotRevEvicted: false,
@@ -456,6 +460,48 @@ export class Rooms {
     if (room.locked === locked) return [];
     room.locked = locked;
     return this.broadcastRoom(room);
+  }
+
+  /**
+   * The host takes someone out: a Leave on their behalf, so no resume grace and no seat left behind.
+   * Someone already away is dropped from the grace too. Their token can't bring them back.
+   */
+  remove(conn: ConnId, id: MemberId): Effect[] {
+    const entry = this.byConn.get(conn);
+    if (!entry) return [notJoined(conn)];
+    const { room, member } = entry;
+    if (room.hostId !== member.id) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "Only the host can remove someone." } }];
+    }
+    if (id === member.id) return [];
+    const now = this.now();
+    const target = room.members.find((m) => m.id === id);
+    if (target) {
+      const effects: Effect[] = [
+        { kind: "send", to: target.conn, msg: { t: "removed" } },
+        ...this.leaveMember(target.conn, true),
+        { kind: "close", to: target.conn, reason: "removed" },
+      ];
+      revoke(room, target.resume);
+      if (target.previousResume !== null) revoke(room, target.previousResume);
+      this.spend(target.resume);
+      return effects;
+    }
+    // Gone from the room but still able to resume: a dropped link, or a reload that raced this request.
+    const departed = [...this.departed.values()].find((d) => d.id === id && d.roomId === room.id && d.instance === room.instance && d.expiresAt > now);
+    if (!departed) return [];
+    if (departed.wasHost) {
+      return [{ kind: "send", to: conn, msg: { t: "error", code: "not_host", message: "They're the host. The room goes back to them if they return." } }];
+    }
+    for (const token of departed.tokens) {
+      revoke(room, token);
+      this.departed.delete(token);
+    }
+    // A deliberate leave already told everyone they're gone and withdrew their ballots.
+    if (!departed.away) return [];
+    const effects: Effect[] = room.members.map((m) => ({ kind: "send", to: m.conn, msg: { t: "member-left", id, gone: true } }));
+    if (departed.voter !== null) effects.push(...this.withdrawOpenBallots(room, [departed.voter], now));
+    return effects;
   }
 
   updateState(conn: ConnId, state: MemberState): Effect[] {
@@ -1122,4 +1168,12 @@ function snapshot(room: Room): RoomInfo {
 
 function notJoined(conn: ConnId): Effect {
   return { kind: "send", to: conn, msg: { t: "error", code: "not_joined", message: "Join a room first." } };
+}
+
+/** Tokens a room refuses for the rest of its life. Bounded: the oldest go first, long after their grace has passed. */
+const MAX_REVOKED = 1024;
+
+function revoke(room: Room, token: string): void {
+  room.revoked.add(token);
+  if (room.revoked.size > MAX_REVOKED) room.revoked.delete(room.revoked.values().next().value!);
 }
