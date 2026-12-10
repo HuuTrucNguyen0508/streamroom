@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { PRESET_IDS, type MemberId, type PresetId } from "../../shared/protocol.ts";
+import { PRESET_IDS, sharePreset, type MemberId, type PresetId } from "../../shared/protocol.ts";
 import type { Call, CallView } from "../rtc/call.ts";
 import type { Draw } from "../rtc/draw.ts";
 import { glassCommand, type Glass, type GlassState } from "../rtc/glass.ts";
@@ -57,8 +57,8 @@ interface Share {
 }
 
 function sharesOf(view: CallView): Share[] {
-  const remote = view.members.flatMap((m) => (m.state.share ? [{ id: m.id, name: m.name, stream: m.screen, preset: m.state.share.preset, hasAudio: m.state.share.hasAudio, volume: m.shareVolume }] : []));
-  const own = view.localScreen && view.self.share ? [{ id: "self" as const, name: "You", stream: view.localScreen, preset: view.self.share.preset, hasAudio: false, volume: 0 }] : [];
+  const remote = view.members.flatMap((m) => (m.state.share ? [{ id: m.id, name: m.name, stream: m.screen, preset: sharePreset(m.state.share), hasAudio: m.state.share.hasAudio, volume: m.shareVolume }] : []));
+  const own = view.localScreen && view.self.share ? [{ id: "self" as const, name: "You", stream: view.localScreen, preset: sharePreset(view.self.share), hasAudio: false, volume: 0 }] : [];
   return [...remote, ...own];
 }
 
@@ -240,6 +240,9 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
   const postSnapshot = (file: File) => {
     if (call.shareFiles([file]).length === 0) setToast("Snapshot posted to chat");
   };
+  // A friend sends their screen's picture only while it's on your stage, popped out and fullscreen included.
+  const watching = stage && stage.id !== "self" ? (view.members.find((m) => m.id === stage.id)?.state.share?.streamId ?? null) : null;
+  useEffect(() => call.setWatching(watching), [call, watching]);
   // A lamp only marks a share you haven't looked at, so it goes out on stage and when the share ends.
   useEffect(() => {
     setUnseen((now) => {
@@ -410,7 +413,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
         {/* Keyed, so the same friend pinging again is read out again. */}
         <div role="status" data-testid="ping-announcer">{pingSaid && <span key={pingSaid.n}>{pingSaid.text}</span>}</div>
         <div role="status">{view.mutedTalking ? mutedHint(typeof document !== "undefined" && !!fullscreenElement()) : null}</div>
-        <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, view.self.share.preset) : null}</div>
+        <div role="status">{view.shareStrain && view.self.share ? strainNote(view.shareStrain, sharePreset(view.self.share)) : null}</div>
         {/* Keyed by the raise, so the same problem raised again is new content and is read out again. */}
         <div role="alert" data-testid="problem-announcer">{announced.current.text && <span key={announced.current.raises}>{announced.current.text}</span>}</div>
       </div>
@@ -471,7 +474,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
 
       <main class="floor">
         {stage ? (
-          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={shownNotice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} onSnapshot={postSnapshot} draw={call.draw} glass={call.glass} view={view} />
+          <Stage share={stage} shares={shares} unseen={unseen} toast={toast} notice={shownNotice} onPick={pickStage} onShareVolume={(id, v) => call.setShareVolume(id, v)} onSnapshot={postSnapshot} onError={setError} draw={call.draw} glass={call.glass} view={view} />
         ) : (
           <div class="empty-stage">
             <p class="empty-title">{view.members.length === 0 ? "You're the first one here." : "Nobody is sharing."}</p>
@@ -584,7 +587,7 @@ export function CallScreen({ call, view }: { call: Call; view: CallView }) {
                 </button>
                 {menu === "share-quality" && (
                   <PresetMenu
-                    current={view.self.share.preset}
+                    current={sharePreset(view.self.share)}
                     onPick={(id) => {
                       setMenu(null);
                       void run(call.setSharePreset(id), "Couldn't change the quality. Stop sharing and share again to pick another.");
@@ -716,6 +719,7 @@ interface StageProps {
   onShareVolume: (id: MemberId, volume: number) => void;
   /** A still of the share with everyone's marks, to post in the chat. */
   onSnapshot: (file: File) => void;
+  onError: (message: string) => void;
   draw: Draw;
   glass: Glass;
   view: CallView;
@@ -723,10 +727,38 @@ interface StageProps {
 
 const canPopOut = typeof document !== "undefined" && document.pictureInPictureEnabled === true;
 
-function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, onSnapshot, draw, glass, view }: StageProps) {
+const FRAME_EVENTS = ["loadeddata", "canplay", "playing", "resize", "emptied", "loadstart"] as const;
+
+/** Stay within Chromium's transient activation window for picture-in-picture. */
+const FIRST_FRAME_TIMEOUT_MS = 3000;
+
+async function waitForVideoFrame(video: HTMLVideoElement, stream: MediaStream): Promise<boolean> {
+  const ready = () => video.srcObject === stream && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+    && video.videoWidth > 0 && video.videoHeight > 0;
+  if (ready()) return true;
+  return new Promise<boolean>((resolve) => {
+    const finish = (ok: boolean) => {
+      clearTimeout(timer);
+      for (const type of FRAME_EVENTS) video.removeEventListener(type, check);
+      resolve(ok);
+    };
+    // A share's sound keeps the element playing while its picture is paused, so the first frame can
+    // arrive as a resize alone. Another share taking the element ends the wait at once.
+    const check = () => {
+      if (video.srcObject !== stream) finish(false);
+      else if (ready()) finish(true);
+    };
+    const timer = setTimeout(() => finish(ready()), FIRST_FRAME_TIMEOUT_MS);
+    for (const type of FRAME_EVENTS) video.addEventListener(type, check);
+  });
+}
+
+function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, onSnapshot, onError, draw, glass, view }: StageProps) {
   // Fullscreen takes the whole stage, so the screen tabs and the room's notes come along.
   const stageRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const stageStream = useRef(share.stream);
+  stageStream.current = share.stream;
   const [drawing, setDrawing] = useState(false);
   const [poppedOut, setPoppedOut] = useState(false);
   const [full, setFull] = useState(false);
@@ -756,11 +788,33 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
       document.removeEventListener("webkitfullscreenchange", sync);
     };
   }, []);
-  const popOut = () => {
+  const waitForStageFrame = async (video: HTMLVideoElement, stream: MediaStream) => {
+    const ready = await waitForVideoFrame(video, stream);
+    // The video element is reused across shares. Drop the action if the viewer switched again.
+    if (videoRef.current !== video || stageStream.current !== stream) return false;
+    if (!ready) onError("The screen hasn't loaded yet. Try again when you see it.");
+    return ready;
+  };
+  const poppingOut = useRef(false);
+  const popOut = async () => {
     const video = videoRef.current;
-    if (!video) return;
-    if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => undefined);
-    else { onPick(share.id); void video.requestPictureInPicture().catch(() => undefined); }
+    const stream = share.stream;
+    if (!video || !stream) return;
+    if (document.pictureInPictureElement === video) {
+      void document.exitPictureInPicture().catch(() => undefined);
+      return;
+    }
+    if (poppingOut.current) return;
+    poppingOut.current = true;
+    try {
+      onPick(share.id);
+      if (!await waitForStageFrame(video, stream)) return;
+      await video.requestPictureInPicture();
+    } catch {
+      onError("Couldn't pop out the screen. Try again.");
+    } finally {
+      poppingOut.current = false;
+    }
   };
   const fullscreen = () => {
     if (fullscreenElement()) { exitFullscreen(); return; }
@@ -802,17 +856,17 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
   const snapping = useRef(false);
   const snapshot = async () => {
     const video = videoRef.current;
-    // The video element is reused across screens: right after a switch it can still show the last one.
-    if (snapping.current || !video || !owner || video.srcObject !== share.stream || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth === 0 || video.videoHeight === 0) return;
+    const stream = share.stream;
+    if (snapping.current || !video || !stream || !owner) return;
     snapping.current = true;
     try {
-      await capture(video, owner);
+      onPick(share.id);
+      if (await waitForStageFrame(video, stream)) await capture(video, owner);
     } finally {
       snapping.current = false;
     }
   };
   const capture = async (video: HTMLVideoElement, owner: MemberId) => {
-    onPick(share.id);
     const shrink = Math.min(1, SNAPSHOT_MAX_SIDE / video.videoWidth, SNAPSHOT_MAX_SIDE / video.videoHeight);
     const w = Math.round(video.videoWidth * shrink);
     const h = Math.round(video.videoHeight * shrink);
@@ -876,7 +930,7 @@ function Stage({ share, shares, unseen, toast, notice, onPick, onShareVolume, on
             <ShareVolume key={share.id} name={share.name} volume={share.volume} levels={unmuteLevels.current} id={share.id} onVolume={(v) => onShareVolume(share.id as MemberId, v)} />
           )}
           {canPopOut && share.stream && (
-            <button class="btn btn-ghost btn-sm" aria-pressed={poppedOut} data-testid="pop-out" onClick={popOut} aria-label={poppedOut ? "Put the screen back" : "Pop out into a floating window"} title={poppedOut ? "Put back" : "Pop out"}>
+            <button class="btn btn-ghost btn-sm" aria-pressed={poppedOut} data-testid="pop-out" onClick={() => void popOut()} aria-label={poppedOut ? "Put the screen back" : "Pop out into a floating window"} title={poppedOut ? "Put back" : "Pop out"}>
               <PopOutIcon width={16} height={16} />
             </button>
           )}
@@ -1115,7 +1169,7 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
   // call on another device keeps it out.
   const callCaptured = sharingSystemAudio && view.callInDisplayAudio && !replayer && playingOn === speakers.defaultLabel;
   const strain = view.shareStrain;
-  const preset = view.self.share?.preset;
+  const preset = view.self.share && sharePreset(view.self.share);
   // The note goes away under the button just pressed, or by itself; hand focus to the quality menu's button.
   const keepFocus = () => document.querySelector<HTMLElement>('[data-testid="share-quality"]')?.focus();
   const strainRef = useRef<HTMLDivElement>(null);
@@ -1135,7 +1189,7 @@ function ShareAudio({ call, view, onError }: { call: Call; view: CallView; onErr
         <p class="share-audio-warning">{strainNote(strain, preset)}</p>
         <div class="share-strain-actions">
           {strain.lower.map((lower) => (
-            // One way down is the obvious move; two (from Max) are equal choices.
+            // One way down is the obvious move; two (from Max or Motion) are equal choices.
             <button key={lower} class={strain.lower.length === 1 ? "btn btn-primary btn-sm" : "btn btn-sm"} data-testid={`share-strain-${lower}`} disabled={busy} onClick={() => {
               keepFocus();
               setBusy(true); void call.setSharePreset(lower).catch(() => onError("Couldn't change the quality. Stop sharing and share again to pick another.")).finally(() => setBusy(false));

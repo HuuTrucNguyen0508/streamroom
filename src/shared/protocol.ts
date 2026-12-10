@@ -85,17 +85,38 @@ export function newRoomId(): RoomId {
   return randomId(16) as RoomId;
 }
 
-export const PRESET_IDS = ["text", "motion", "max"] as const;
+/** Lightest first, as the share menu lists them. */
+const LEGACY_PRESET_IDS = ["text", "motion", "max"] as const;
+export const PRESET_IDS = ["saver", ...LEGACY_PRESET_IDS] as const;
 export type PresetId = (typeof PRESET_IDS)[number];
+
+export interface ShareState {
+  streamId: string;
+  /** Fallback for older clients and servers. */
+  preset: (typeof LEGACY_PRESET_IDS)[number];
+  quality?: PresetId;
+  hasAudio: boolean;
+}
+
+/** The preset a share runs at. Tabs read server messages unparsed, so a quality from a newer release falls back. */
+export function sharePreset(share: ShareState): PresetId {
+  return PRESET_IDS.find((id) => id === share.quality) ?? LEGACY_PRESET_IDS.find((id) => id === share.preset) ?? "text";
+}
 
 /** What a member tells the room about itself. Media flows peer-to-peer; this is just presence. */
 export interface MemberState {
   muted: boolean;
   hasMic: boolean;
   /** MediaStream id of the member's screen share (matches the remote stream id), or null. */
-  share: { streamId: string; preset: PresetId; hasAudio: boolean } | null;
+  share: ShareState | null;
   /** Hears nothing from the room (and is muted). Absent from older clients, which means false. */
   deafened?: boolean;
+  /**
+   * The stream id of the friend's share on this member's stage, or null for none or their own. A
+   * sharer sends its screen's picture only to friends watching it. Absent from older clients, which
+   * means every share.
+   */
+  watching?: string | null;
 }
 
 export interface MemberInfo {
@@ -272,20 +293,23 @@ export function parseChatBody(v: unknown): ChatBody | null {
 function parseState(v: unknown): MemberState | null {
   if (!isObject(v)) return null;
   // Older clients also send `music`; extra fields are ignored.
-  const { muted, hasMic, share, deafened } = v;
+  const { muted, hasMic, share, deafened, watching } = v;
   if (typeof muted !== "boolean" || typeof hasMic !== "boolean") return null;
   let parsedShare: MemberState["share"] = null;
   if (share !== null && share !== undefined) {
     if (!isObject(share)) return null;
-    const { streamId, preset, hasAudio } = share;
+    const { streamId, hasAudio } = share;
     if (typeof streamId !== "string" || streamId.length === 0 || streamId.length > 128) return null;
-    if (!PRESET_IDS.includes(preset as PresetId)) return null;
+    const preset = LEGACY_PRESET_IDS.find((id) => id === share.preset);
+    if (preset === undefined) return null;
     if (typeof hasAudio !== "boolean") return null;
-    parsedShare = { streamId, preset: preset as PresetId, hasAudio };
+    const quality = PRESET_IDS.find((id) => id === share.quality);
+    parsedShare = { streamId, preset, hasAudio, ...(quality === undefined ? {} : { quality }) };
   }
   if (deafened !== undefined && typeof deafened !== "boolean") return null;
+  if (watching !== undefined && watching !== null && (typeof watching !== "string" || watching.length === 0 || watching.length > 128)) return null;
   // Deafened always means muted too; a state claiming otherwise is read as not deafened.
-  return { muted, hasMic, share: parsedShare, ...(deafened === true && muted ? { deafened: true } : {}) };
+  return { muted, hasMic, share: parsedShare, ...(deafened === true && muted ? { deafened: true } : {}), ...(watching !== undefined ? { watching } : {}) };
 }
 
 const DESCRIPTION_TYPES = new Set(["offer", "answer", "rollback", "pranswer"]);
