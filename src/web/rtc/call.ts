@@ -170,6 +170,10 @@ const FIRST_OFFER_WAIT_MS = 1500;
 /** A friend whose connection blips leaves and comes straight back; wait this long before chiming "left". */
 const LEAVE_CUE_DELAY_MS = 3000;
 const CHAT_CUE_GAP_MS = 1500;
+/** A draw channel that closed on its own is opened again after this long, backing off if it keeps failing. */
+const DRAW_REOPEN_MS = 250;
+const DRAW_REOPEN_MAX_MS = 5000;
+const DRAW_REOPEN_RESET_MS = 15_000;
 /** Pings on our share make at most one tone this often. */
 const PING_CUE_GAP_MS = 1000;
 /**
@@ -199,6 +203,7 @@ export class Call {
   private readonly sampler = new StatsSampler();
   private readonly remotes = new Map<MemberId, Remote>();
   private readonly senders = new Map<PeerLink, LinkSenders>();
+  private readonly drawReopen = new Map<PeerLink, { delay: number; at: number }>();
   private readonly listeners = new Set<(v: CallView) => void>();
   private iceServers: RTCIceServer[] = [];
   /** Refetches TURN credentials before they expire: a relay allocation is cut soon after its credentials do. */
@@ -324,9 +329,13 @@ export class Call {
   private boardUnseen = false;
   private boardCanClear = false;
   private boardNoticeSeq = -1;
-  /** Pointers and pen strokes over shared screens. Changes reach `draw.subscribe`, not the view. */
-  readonly draw = new Draw(() => this.selfId);
-  /** Our own share's marks, drawn on our real desktop by Streamroom Glass when it's turned on. */
+  /** Pointers, pings and ink over shared screens. Changes reach `draw.subscribe`, not the view. */
+  readonly draw = new Draw({
+    selfId: () => this.selfId,
+    reopen: (id) => this.reopenDraw(id),
+    maxMessageSize: (id) => this.remotes.get(id)?.link?.maxMessageSize ?? 0,
+  });
+  /** Our own share's marks on our real desktop, and our pen there, through Streamroom Glass when it's turned on. */
   readonly glass = new Glass({
     draw: this.draw,
     names: () => {
@@ -382,7 +391,9 @@ export class Call {
 
   private emit(): void {
     this.view = this.buildView();
-    this.glass.update(this.screen, this.selfId);
+    // Who shares which stream decides whose ink shows where; Glass snapshots our share's ink, so it goes second.
+    this.draw.sync(this.selfId, this.state.share?.streamId ?? null, new Map([...this.remotes.values()].map((r) => [r.info.id, r.info.state.share?.streamId ?? null])));
+    this.glass.update(this.state.share ? this.screen : null, this.selfId);
     for (const fn of this.listeners) fn(this.view);
   }
 
@@ -820,6 +831,25 @@ export class Call {
     else attach();
   }
 
+  /**
+   * The draw channel to a friend closed while the link may still be up (a snapshot that couldn't be
+   * sent closes it). Like at the start, the impolite side opens the new one, with bounded backoff.
+   */
+  private reopenDraw(id: MemberId): void {
+    const remote = this.remotes.get(id);
+    const link = remote?.link;
+    if (!remote || !link || link.polite) return;
+    const now = Date.now();
+    const prev = this.drawReopen.get(link);
+    const delay = prev && now - prev.at < DRAW_REOPEN_RESET_MS ? Math.min(DRAW_REOPEN_MAX_MS, prev.delay * 2) : DRAW_REOPEN_MS;
+    this.drawReopen.set(link, { delay, at: now });
+    setTimeout(() => {
+      if (remote.link !== link || !link.alive || this.draw.has(id)) return;
+      const dc = link.openChannel(DRAW_LABEL);
+      if (dc) this.draw.channel(id, dc);
+    }, delay);
+  }
+
   private dropRemote(id: MemberId): void {
     const remote = this.remotes.get(id);
     if (!remote) return;
@@ -832,6 +862,7 @@ export class Call {
     const id = remote.info.id;
     if (remote.link) {
       this.senders.delete(remote.link);
+      this.drawReopen.delete(remote.link);
       remote.link.close();
       remote.link = null;
       this.transfers.linkClosed(id);

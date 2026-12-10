@@ -1,11 +1,13 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { MemberId } from "../../shared/protocol.ts";
-import { PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type VisibleMarks } from "../rtc/draw.ts";
+import { PING_FADE_MS, PING_MS, colorFor, contentRect, type Draw, type Gesture, type Scene } from "../rtc/draw.ts";
 
-/** Pointer moves go out at most this often; pen points go out as they come. */
+/** Pointer moves go out at most this often. */
 const MOVE_EVERY_MS = 33;
+/** Pen line points go out at most this often (matching Glass), keeping high-refresh mice under INK_RATE. */
+export const LINE_EVERY_MS = 8;
 /** Pen points closer than this (fraction of the picture) to the last one are skipped. */
-const MIN_STEP = 0.0015;
+export const MIN_STEP = 0.0015;
 /** A ping's ring grows to full size over this long. */
 const PING_GROW_MS = 450;
 /** A fainter echo rolls out from the ring this often, as long as it can finish before the ping is gone. */
@@ -41,7 +43,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
   const onPingRef = useRef(onPing);
   onPingRef.current = onPing;
 
-  // Paint whenever the board changes, and keep painting while anything is still fading.
+  // Paint whenever the board changes, and keep painting only while a pointer or ping is still on its way out.
   useEffect(() => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
@@ -49,7 +51,7 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
     let frame = 0;
     const paint = () => {
       frame = 0;
-      const marks = draw.board.visible(share, performance.now());
+      const scene = draw.scene(share, performance.now());
       const dpr = window.devicePixelRatio || 1;
       const w = Math.round(canvas.clientWidth * dpr);
       const h = Math.round(canvas.clientHeight * dpr);
@@ -60,8 +62,8 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       ctx.clearRect(0, 0, w, h);
       const v = video.current;
       const rect = contentRect(w, h, v?.videoWidth ?? 0, v?.videoHeight ?? 0);
-      paintMarks(ctx, marks, (x, y) => [rect.x + x * rect.w, rect.y + y * rect.h], dpr, namesRef.current, selfRef.current);
-      if (marks.length > 0) frame = requestAnimationFrame(paint);
+      paintMarks(ctx, scene, (x, y) => [rect.x + x * rect.w, rect.y + y * rect.h], dpr, namesRef.current, selfRef.current);
+      if (scene.live) frame = requestAnimationFrame(paint);
     };
     const wake = () => {
       if (!frame) frame = requestAnimationFrame(paint);
@@ -84,9 +86,12 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !active) return;
-    let pen = false;
+    /** Our stroke in progress, paced at LINE_EVERY_MS with the last held point flushed on up. */
+    const pen = new PenPacer({
+      onLine: (g, x, y) => draw.penLine(g, x, y),
+      onUp: (g) => draw.penUp(g),
+    });
     let inside = false;
-    let last: { x: number; y: number } | null = null;
     let lastMoveAt = 0;
     let pendingMove: ReturnType<typeof setTimeout> | null = null;
 
@@ -95,12 +100,13 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       if (pendingMove) clearTimeout(pendingMove);
       pendingMove = null;
     };
+    /** A stroke always ends with "up" (flushing any held final point), so it never hangs open for everyone. */
+    const endStroke = () => pen.end();
     const leave = () => {
       cancelMove();
-      if (inside || pen) draw.send({ t: "leave", s: share });
+      endStroke();
+      if (inside) draw.send({ t: "leave", s: share });
       inside = false;
-      pen = false;
-      last = null;
     };
 
     const onDown = (ev: PointerEvent) => {
@@ -108,20 +114,20 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       const p = locate(ev, false);
       if (!p) return;
       ev.preventDefault();
-      canvas.setPointerCapture(ev.pointerId);
       cancelMove();
-      pen = true;
+      endStroke();
       inside = true;
-      last = p;
-      draw.send({ t: "down", s: share, ...p });
+      // Refused (the ink is full) or not reachable (reconnecting): the controls say which, and nothing is drawn.
+      const res = draw.penDown(share, p.x, p.y);
+      if (!res.ok) return;
+      canvas.setPointerCapture(ev.pointerId);
+      pen.start(res.gesture, p.x, p.y);
     };
     const onMove = (ev: PointerEvent) => {
-      if (pen) {
+      if (pen.active) {
         const p = locate(ev, true);
         if (!p) return;
-        if (last && Math.hypot(p.x - last.x, p.y - last.y) < MIN_STEP) return;
-        last = p;
-        draw.send({ t: "line", s: share, ...p });
+        pen.move(p.x, p.y);
         return;
       }
       const p = locate(ev, false);
@@ -141,11 +147,9 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
       else pendingMove = setTimeout(send, wait);
     };
     const onUp = (ev: PointerEvent) => {
-      if (!pen) return;
-      pen = false;
-      last = null;
+      if (!pen.active) return;
       if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
-      draw.send({ t: "up", s: share });
+      endStroke();
     };
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
@@ -159,14 +163,16 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
     canvas.addEventListener("pointerdown", onDown);
     canvas.addEventListener("pointermove", onMove);
     canvas.addEventListener("pointerup", onUp);
-    canvas.addEventListener("pointercancel", onUp);
+    canvas.addEventListener("pointercancel", endStroke);
+    canvas.addEventListener("lostpointercapture", endStroke);
     canvas.addEventListener("pointerleave", leave);
     window.addEventListener("keydown", onKey);
     return () => {
       canvas.removeEventListener("pointerdown", onDown);
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerup", onUp);
-      canvas.removeEventListener("pointercancel", onUp);
+      canvas.removeEventListener("pointercancel", endStroke);
+      canvas.removeEventListener("lostpointercapture", endStroke);
       canvas.removeEventListener("pointerleave", leave);
       window.removeEventListener("keydown", onKey);
       leave();
@@ -231,6 +237,89 @@ export function DrawLayer({ draw, share, selfId, video, names, active, onExit, o
   return <canvas ref={canvasRef} class={active ? "draw-layer is-active" : "draw-layer"} data-testid="draw-layer" aria-hidden="true" />;
 }
 
+export interface PenPacerDeps {
+  onLine(gesture: Gesture, x: number, y: number): void;
+  onUp(gesture: Gesture): void;
+  now?(): number;
+  setTimeout?(fn: () => void, ms: number): unknown;
+  clearTimeout?(id: unknown): void;
+}
+
+/** Paces pen `line` sends at LINE_EVERY_MS, skips sub-MIN_STEP jitter, and flushes the last held point on end. */
+export class PenPacer {
+  private gesture: Gesture | null = null;
+  private lastSent: { x: number; y: number } | null = null;
+  private lastAt = 0;
+  private held: { x: number; y: number } | null = null;
+  private timer: unknown = null;
+
+  constructor(private readonly deps: PenPacerDeps) {}
+
+  get active(): boolean {
+    return this.gesture !== null;
+  }
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : performance.now();
+  }
+
+  start(gesture: Gesture, x: number, y: number): void {
+    this.end();
+    this.gesture = gesture;
+    this.lastSent = { x, y };
+    this.lastAt = this.now();
+    this.held = null;
+  }
+
+  move(x: number, y: number): void {
+    if (!this.gesture) return;
+    const now = this.now();
+    const wait = LINE_EVERY_MS - (now - this.lastAt);
+    if (wait <= 0) {
+      this.clearTimer();
+      this.held = null;
+      this.emit(x, y, now);
+    } else {
+      this.held = { x, y };
+      if (this.timer === null) {
+        this.timer = (this.deps.setTimeout ?? setTimeout)(() => {
+          this.timer = null;
+          this.flush();
+        }, wait);
+      }
+    }
+  }
+
+  end(): void {
+    this.clearTimer();
+    this.flush();
+    if (this.gesture) this.deps.onUp(this.gesture);
+    this.gesture = null;
+    this.lastSent = null;
+    this.held = null;
+  }
+
+  private flush(): void {
+    if (!this.gesture || !this.held) return;
+    const { x, y } = this.held;
+    this.held = null;
+    this.emit(x, y, this.now());
+  }
+
+  private emit(x: number, y: number, now: number): void {
+    if (!this.gesture) return;
+    if (this.lastSent && Math.hypot(x - this.lastSent.x, y - this.lastSent.y) < MIN_STEP) return;
+    this.lastSent = { x, y };
+    this.lastAt = now;
+    this.deps.onLine(this.gesture, x, y);
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) (this.deps.clearTimeout ?? clearTimeout)(this.timer as number);
+    this.timer = null;
+  }
+}
+
 /** The pointer as a fraction of the picture, or null over the letterbox bars. */
 function locateOn(canvas: HTMLCanvasElement, v: HTMLVideoElement | null, ev: MouseEvent, clampToPicture: boolean): { x: number; y: number } | null {
   const box = canvas.getBoundingClientRect();
@@ -250,39 +339,34 @@ const reducedMotion = typeof matchMedia === "function" ? matchMedia("(prefers-re
  */
 export function paintMarks(
   ctx: CanvasRenderingContext2D,
-  marks: readonly VisibleMarks[],
+  scene: Scene,
   at: (x: number, y: number) => readonly [number, number],
   scale: number,
   names: ReadonlyMap<MemberId, string>,
   selfId: MemberId | null,
 ): void {
   const reduce = reducedMotion?.matches ?? false;
-  for (const m of marks) {
-    const color = colorFor(m.author);
-    const name = names.get(m.author) ?? "";
-    for (const stroke of m.strokes) paintStroke(ctx, stroke.points, stroke.alpha, color, scale, at);
-    for (const ping of m.pings) {
-      const [px, py] = at(ping.x, ping.y);
-      paintPing(ctx, px, py, ping.age, color, name, scale, reduce);
-    }
-    if (m.pointer && m.author !== selfId) {
-      const [px, py] = at(m.pointer.x, m.pointer.y);
-      paintPointer(ctx, px, py, color, name, scale);
-    }
+  for (const stroke of scene.strokes) paintStroke(ctx, stroke.points, colorFor(stroke.author), scale, at);
+  for (const ping of scene.pings) {
+    const [px, py] = at(ping.x, ping.y);
+    paintPing(ctx, px, py, ping.age, colorFor(ping.author), names.get(ping.author) ?? "", scale, reduce);
+  }
+  for (const pointer of scene.pointers) {
+    if (pointer.author === selfId) continue;
+    const [px, py] = at(pointer.x, pointer.y);
+    paintPointer(ctx, px, py, colorFor(pointer.author), names.get(pointer.author) ?? "", scale);
   }
 }
 
 function paintStroke(
   ctx: CanvasRenderingContext2D,
   points: readonly number[],
-  alpha: number,
   color: string,
   dpr: number,
   at: (x: number, y: number) => readonly [number, number],
 ): void {
   if (points.length < 2) return;
   ctx.save();
-  ctx.globalAlpha = alpha;
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   ctx.beginPath();

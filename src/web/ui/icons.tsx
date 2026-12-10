@@ -114,9 +114,18 @@ export const CameraIcon = (p: P) => (
     <circle cx="12" cy="12.5" r="3.5" />
   </Svg>
 );
-export const EraserIcon = (p: P) => (
+/** A bin: clear ink. */
+export const TrashIcon = (p: P) => (
   <Svg {...p}>
-    <path d="M8.5 20H20M4.6 14.6l8.8-8.8a2 2 0 0 1 2.8 0l2.8 2.8a2 2 0 0 1 0 2.8L11 19.4a2 2 0 0 1-1.4.6H8.3a2 2 0 0 1-1.4-.6l-2.3-2.3a2 2 0 0 1 0-2.5zM9 10.2l5 5" />
+    <path d="M4.5 7h15M9.5 7V5.2a1.2 1.2 0 0 1 1.2-1.2h2.6a1.2 1.2 0 0 1 1.2 1.2V7" />
+    <path d="M6.5 7l.8 11.6a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4L17.5 7M10 10.5v6M14 10.5v6" />
+  </Svg>
+);
+/** A hooked arrow back: undo the last stroke. */
+export const UndoIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M8.5 5.5L4.5 9.5l4 4" />
+    <path d="M4.5 9.5h9.5a5.5 5.5 0 0 1 0 11H10" />
   </Svg>
 );
 export const SpeakerIcon = (p: P) => (

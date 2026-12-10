@@ -117,6 +117,12 @@ describe("parseClientMessage", () => {
     expect(cleanName("x".repeat(50))).toHaveLength(32);
   });
 
+  it("replaces lone UTF-16 surrogates in names with U+FFFD while keeping valid surrogate pairs", () => {
+    expect(cleanName("Alice\ud800")).toBe("Alice\ufffd");
+    expect(cleanName("\udc00Bob\ud800x")).toBe("\ufffdBob\ufffdx");
+    expect(cleanName("Ada😀\ud800")).toBe("Ada😀\ufffd");
+  });
+
   it("parses valid split metadata on board updates and rejects malformed split metadata", () => {
     const valid = parseClientMessage(JSON.stringify({
       t: "board", seq: 1, generation: 0, update: "AAA=", split: { id: "split_1234", index: 0, count: 3 },
